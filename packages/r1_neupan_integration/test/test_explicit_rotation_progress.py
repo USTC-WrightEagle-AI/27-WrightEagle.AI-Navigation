@@ -103,7 +103,7 @@ def test_recorded_path_and_wrap():
     a.set_initial_path(shifted)
     assert a.point_index == 1
     b = path_obj([point(0, 0), point(1, 0), point(1, 90)])
-    b.closest_point(np.array([[0.], [0.], [np.pi/2]]))
+    b.closest_point(np.array([[.8], [0.], [np.pi/2]]))
     assert b.point_index == 0
     assert b.pending_rotation(state) is None
     assert np.isclose(InitialPath._angle_delta(0, -np.pi), -np.pi)

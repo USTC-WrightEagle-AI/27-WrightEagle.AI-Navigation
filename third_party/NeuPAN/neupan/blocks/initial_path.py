@@ -324,6 +324,8 @@ class InitialPath:
             if index > start and self._is_rotation(index - 1):
                 break
             dis = distance(state[0:2], self.cur_curve[index][0:2])
+            if index > start and self._is_rotation(index) and dis >= threshold:
+                break  # A later turn activates when tracking reaches its anchor.
 
             if dis < min_dis:
                 min_dis = dis
