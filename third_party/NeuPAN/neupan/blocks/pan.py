@@ -201,7 +201,7 @@ class PAN(torch.nn.Module):
         self, nom_s: torch.Tensor, nom_u: torch.Tensor, ref_s: torch.Tensor, ref_us: torch.Tensor,
         obs_points: torch.Tensor = None, point_velocities: torch.Tensor = None,
         measured_velocity: torch.Tensor = None, point_heights: torch.Tensor = None,
-        point_scope: torch.Tensor = None,
+        point_scope: torch.Tensor = None, saturate_clearance: bool = False,
     ):
         """
         input:
@@ -249,7 +249,7 @@ class PAN(torch.nn.Module):
                 
             nom_s, nom_u, nom_distance = self.nrmp_layer(
                 nom_s, nom_u, ref_s, ref_us, mu_list, lam_list, sort_point_list,
-                measured_velocity,
+                measured_velocity, saturate_clearance=saturate_clearance,
             )
 
             if self.stop_criteria(nom_s, nom_u, mu_list, lam_list):

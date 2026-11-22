@@ -122,6 +122,7 @@ class NRMP(torch.nn.Module):
         lam_list: Optional[List[torch.Tensor]] = None,
         point_list: Optional[List[torch.Tensor]] = None,
         measured_velocity: Optional[torch.Tensor] = None,
+        saturate_clearance: bool = False,
     ):
         """
         nom_s: nominal state, 3 * (T+1)
@@ -144,6 +145,10 @@ class NRMP(torch.nn.Module):
             nom_s, nom_u, ref_s, ref_us, mu_list, lam_list, point_list,
             measured_velocity
         )
+
+        if saturate_clearance and not self.no_obs:
+            # Distance above d_min has no additional reward for ordinary travel.
+            parameter_values[-2] = torch.minimum(self.d_max, self.d_min)
 
         solutions = self.nrmp_layer(*parameter_values, solver_args={"solve_method": self.solver}) # see cvxpylayers and cvxpy for more details
         opt_solution_state = solutions[0].type(tensor_dtype)

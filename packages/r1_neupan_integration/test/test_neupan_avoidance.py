@@ -574,3 +574,39 @@ def test_clear_original_route_beats_cached_reverse_detour():
     assert info['avoidance_candidates'][0]['side'] == 0
     assert info['avoidance_candidates'][0]['selected']
     assert info['avoidance_candidates'][0]['min_distance'] > .19
+
+
+def test_articulated_corridor_follows_the_route_through_replanning():
+    core = planner()
+    core.set_dynamic_geometry([[[.49, -.40], [.70, -.40], [.70, -.31], [.49, -.31]]])
+    core.preferred_avoidance_side = -1
+    core.preferred_avoidance_mode = 'reverse'
+    x = np.linspace(.58, 2.35, 14)
+    points = np.vstack((np.r_[x, x + .19], np.r_[np.full_like(x, .58), np.full_like(x, -.70)]))
+    state = np.zeros((3, 1))
+    velocity = np.array([[.15], [0.]])
+    for _ in range(25):
+        action, info = core(state, points, measured_velocity=velocity)
+        assert not info['stop'] and action[0, 0] > .01
+        sweep = core._rollout_controls(state, action, subdivisions=3)
+        assert np.max(np.abs(sweep[1])) < .08
+        assert np.min(core._candidate_distances(sweep, points, None)) > .19
+        state, velocity = sweep[:, -1:], action
+        if state[0, 0] >= 2.8:
+            break
+    assert state[0, 0] >= 2.8
+
+
+def test_retreat_is_not_progress_if_it_leads_back_to_the_same_wall():
+    core = planner()
+    state = np.zeros((3, 1))
+    controls = torch.zeros((2, core.T))
+    controls[0] = -.1
+    points = np.vstack((np.full(11, .63), np.linspace(-.32, .32, 11)))
+    scene = (points, None, None, None)
+    end = np.array([4., 0.])
+    tangent = np.array([1., 0.])
+    baseline = core._forward_reach(state, end, 1, tangent, .7, *scene)
+    candidate = {'result': (None, controls, None)}
+    assert core._checked_route_retreat(
+        candidate, state, 1, tangent, end, .7, np.zeros((2, 1)), scene, baseline) is None

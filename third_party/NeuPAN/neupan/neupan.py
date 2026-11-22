@@ -774,22 +774,33 @@ class neupan(torch.nn.Module):
         return (float(tracking + speed + obstacle_cost + continuity + direction_cost), minimum, float(obstacle_cost),
                 feasible, escaping, initial_minimum, initial_penetration, final_penetration)
 
-    def _avoidance_seed(self, state, original_ref, ref_speed, side, reverse_first=True, retreat_only=False, turn_first=False):
+    def _avoidance_seed(self, state, original_ref, ref_speed, side, reverse_first=True, retreat_only=False, turn_first=False, deficit=None):
         # Generate an initial hypothesis inside NeuPAN, not a steering command.
         # Its scale follows the configured robot width and optimizer distance.
         extent = float(np.ptp(np.asarray(self.robot.vertices)[1, :]))
         d_max = float(self.pan.nrmp_layer.d_max.detach().cpu().item())
-        amplitude = extent + d_max
+        amplitude = (extent + d_max if deficit is None else
+                     min(extent, max(self.ipath.close_threshold, float(deficit))))
         route = original_ref[:2, -1] - np.asarray(state[:2, 0])
         heading = np.array([np.cos(state[2, 0]), np.sin(state[2, 0])])
         alignment = float(np.dot(route, heading))
         reference_sign = (-1.0 if alignment < 0.0 else 1.0)
+        if deficit is not None:
+            moving = ref_speed[np.abs(ref_speed) > 1e-6]
+            if moving.size:
+                reference_sign = float(np.sign(moving[0]))
         # Keep reverse bypass seeds offset through the shorter horizon:
         # returning to the center before clearing the obstacle causes stalling.
         phase = np.linspace(0.0, np.pi / 2.0 if reference_sign < 0 else np.pi, self.T + 1)
         ref = original_ref.copy()
-        ref[0] -= side * amplitude * np.sin(phase) * np.sin(original_ref[2])
-        ref[1] += side * amplitude * np.sin(phase) * np.cos(original_ref[2])
+        heading_ref = np.vstack((np.cos(original_ref[2]), np.sin(original_ref[2])))
+        tangent = heading_ref
+        if deficit is not None:
+            displacement = np.gradient(original_ref[:2], axis=1) * reference_sign
+            length = np.linalg.norm(displacement, axis=0)
+            tangent = np.divide(displacement, length, out=heading_ref.copy(), where=length > 1e-9)
+        ref[0] -= side * amplitude * np.sin(phase) * tangent[1]
+        ref[1] += side * amplitude * np.sin(phase) * tangent[0]
         ref[2, 0] = original_ref[2, 0]
         # Gear changes rewrite path metadata; infer goal direction from path
         # geometry so a temporary reverse does not invert the bypass itself.
@@ -851,6 +862,90 @@ class neupan(torch.nn.Module):
                                           point_heights, point_scope, times, padding=desired)
         return distances is None or float(np.min(distances)) >= desired
 
+    def _opposes_travel(self, controls, direction, measured_speed):
+        # Decelerating from existing motion is part of following the route.
+        # Distinguish it from actually planning a new movement against it.
+        step = float(self.robot.acce_bound[0, 0])
+        settling = np.minimum(0., direction * measured_speed + step * np.arange(1, self.T + 1))
+        intent = direction * controls[0] - settling
+        movement = intent[np.abs(intent) > .02]
+        return bool(movement.size and movement[0] < 0.)
+
+    def _forward_reach(self, state, route_end, direction, route_direction, speed,
+                       points, velocities, point_heights, point_scope, *, prediction_time=0.):
+        """Measure verified progress from rest with the current body orientation."""
+        step = float(self.robot.acce_bound[0, 0])
+        heading = np.array([np.cos(state[2, 0]), np.sin(state[2, 0])]) * direction
+        alignment = float(np.dot(heading, route_direction))
+        if alignment <= 0.:
+            return 0.
+        distance_left = float(np.dot(route_end - state[:2, 0], route_direction)) / alignment
+        controls = np.zeros((2, self.T))
+        previous = 0.
+        for i in range(self.T):
+            remaining = max(0., distance_left)
+            desired = min(speed, remaining / self.dt, np.sqrt(2. * step / self.dt * remaining))
+            previous = float(np.clip(desired, previous - step, previous + step))
+            controls[0, i] = direction * previous
+            distance_left -= previous * self.dt
+        dense = self._rollout_controls(state, controls, subdivisions=3)
+        times = prediction_time + np.arange(dense.shape[1]) * self.dt / 3
+        distances = self._sweep_distances(dense, points, velocities, point_heights, point_scope, times)
+        stop = dense.shape[1] - 1
+        if distances is not None:
+            conflicts = np.flatnonzero(np.min(distances, axis=1) < -1e-6)
+            if conflicts.size:
+                stop = max(0, int(conflicts[0]) - 1)
+        return float(np.dot(dense[:2, stop] - state[:2, 0], route_direction))
+
+    def _checked_route_retreat(self, candidate, state, direction, route_direction, route_end, speed,
+                               measured_velocity, scene, baseline_reach):
+        """Try a short stopped retreat and check that it lets the next drive go further."""
+        controls = tensor_to_np(candidate["result"][1])
+        previous = (controls[:, 0] if measured_velocity is None else
+                    np.asarray(measured_velocity).reshape(2))
+        step = np.asarray(self.robot.acce_bound).reshape(2)
+        commands = np.zeros_like(controls)
+        drive_steps = max(1, self.T // 5)  # The same retreat prefix used by the existing seed.
+        for i in range(self.T):
+            desired = controls[:, i] if i < drive_steps else np.zeros(2)
+            cap = step * (self.T - i - 1)
+            previous = np.clip(np.clip(desired, -cap, cap), previous - step, previous + step)
+            commands[:, i] = previous
+        if np.any(np.abs(commands[:, -1]) > 1e-7):
+            return None
+        dense = self._rollout_controls(state, commands, subdivisions=3)
+        times = np.arange(dense.shape[1]) * self.dt / 3
+        distances = self._sweep_distances(dense, *scene, times)
+        if distances is None:
+            distances = np.full((dense.shape[1], 1),
+                                float(self.pan.nrmp_layer.d_max.detach().cpu().item()))
+        feasible, escaping, initial, initial_pen, final_pen = self._candidate_feasibility(distances)
+        if not feasible:
+            return None
+
+        stopped = int(np.flatnonzero(np.all(np.abs(commands) <= 1e-7, axis=0) &
+                                    (np.arange(self.T) >= drive_steps - 1))[0]) + 1
+        end = dense[:, stopped * 3:stopped * 3 + 1]
+        displacement = float(np.dot(end[:2, 0] - state[:2, 0], route_direction))
+        if displacement >= -1e-5:
+            return None
+        reach = self._forward_reach(end, route_end, direction, route_direction, speed,
+                                    *scene, prediction_time=stopped * self.dt)
+        gain = displacement + reach - baseline_reach
+        candidate["retreat_forward_gain_m"] = gain
+        # Different starting poses shift the sweep sample grid. A gain
+        # within one sample's travel cannot establish a better approach.
+        if gain <= speed * self.dt / 3:
+            return None
+        d_max = float(self.pan.nrmp_layer.d_max.detach().cpu().item())
+        knots = np.minimum(d_max, np.min(distances[3::3], axis=1)).reshape(1, -1)
+        candidate.update(result=(np_to_tensor(dense[:, ::3]), np_to_tensor(commands), np_to_tensor(knots)),
+                         minimum=float(np.min(distances)), escaping=escaping, initial_minimum=initial,
+                         initial_penetration=initial_pen, final_penetration=final_pen,
+                         progress=displacement)
+        return candidate
+
     def _solve_candidates(self, state, nominal, points, velocities, measured_velocity, point_heights=None,
                           point_scope=None, full_points=None, full_heights=None, full_scope=None,
                           heading_delta=None, ordinary_translation=True, full_velocities=None):
@@ -862,7 +957,19 @@ class neupan(torch.nn.Module):
         ref_dist = (self._candidate_distances(ref_s, points, velocities, point_heights=point_heights, point_scope=point_scope)
                     if obstacle is not None else np.empty((0, 0)))
         d_max = float(self.pan.nrmp_layer.d_max.detach().cpu().item())
-        explore = bool(ref_dist.size and float(np.min(ref_dist)) < d_max)
+        desired = float(self.pan.nrmp_layer.d_min.detach().cpu().item())
+        moving_ref = ref_us[np.abs(ref_us) > 1e-6]
+        route_mode = ordinary_translation and heading_delta is None and moving_ref.size > 0
+        route_sign = int(np.sign(moving_ref[0])) if route_mode else 0
+        observed_ref_dist = ref_dist
+        if route_mode and full_points is not None:
+            checked = self._sweep_distances(
+                ref_s, full_points, full_velocities, full_heights, full_scope,
+                np.arange(ref_s.shape[1]) * self.dt, padding=d_max)
+            observed_ref_dist = np.empty((0, 0)) if checked is None else checked
+        reference_clearance = (float(np.min(observed_ref_dist)) if observed_ref_dist.size else float("inf"))
+        route_blocked = reference_clearance < -1e-6
+        explore = reference_clearance < d_max
         observed_v = 0.0 if measured_velocity is None else float(np.asarray(measured_velocity).reshape(-1)[0])
         previous_side = self.preferred_avoidance_side
         reverse_first = not (previous_side in (-1, 1) and observed_v >= 0.0)
@@ -878,7 +985,14 @@ class neupan(torch.nn.Module):
                 seen.add(key)
                 seed_s, seed_u, seed_ref, seed_speed = self._avoidance_seed(
                     state, ref_s, ref_us, side, reverse_first=(mode == "reverse"),
-                    retreat_only=(mode == "retreat"), turn_first=(mode == "turn"))
+                    retreat_only=(mode == "retreat"), turn_first=(mode == "turn"),
+                    deficit=(max(0.0, desired - reference_clearance)
+                             if route_mode and not route_blocked else None))
+                if route_mode and not route_blocked:
+                    # Seed the linearization on the alternate geometry while
+                    # every solve still optimizes toward the original route.
+                    seed_s = seed_ref.copy()
+                    seed_s[:, 0] = state[:3, 0]
                 queue.append((side, mode, seed_s, seed_u, seed_ref, seed_speed))
 
         initial_mode = "reverse" if reverse_first else "forward"
@@ -896,18 +1010,23 @@ class neupan(torch.nn.Module):
                 # side if progress is not achieved.
                 if previous_side in (-1,1):
                     side = previous_side
-                else:
+                elif ref_dist.size:
                     row,col = np.unravel_index(np.argmin(ref_dist),ref_dist.shape)
                     dx=points[0,col]-ref_s[0,row]
                     dy=points[1,col]-ref_s[1,row]
                     lateral=-np.sin(ref_s[2,row])*dx+np.cos(ref_s[2,row])*dy
                     side = (-1 if lateral > 0. else 1) if abs(lateral)>1.e-9 else (
                         1 if self.candidate_search_cursor % 2 == 0 else -1)
+                else:
+                    side = 1 if self.candidate_search_cursor % 2 == 0 else -1
                 sides=(side,)
             else:
                 sides = ((previous_side,) if previous_side in (-1, 1) else (1, -1))
             for side in sides:
-                if articulated:
+                if route_mode:
+                    initial_seeds.extend(seed for seed in ((side, "forward"), (-side, "forward"))
+                                         if seed not in initial_seeds)
+                elif articulated:
                     initial_seeds.extend(((side, "forward"), (side, "reverse")))
                 else:
                     enqueue(side, "forward")
@@ -915,9 +1034,10 @@ class neupan(torch.nn.Module):
         # Re-solve the last selected avoidance hypothesis first on a new scan.
         # It is still checked against the current full geometry below.
         if articulated and explore and heading_delta is None and previous_side in (-1, 1) and self.preferred_avoidance_mode in ("forward", "reverse", "turn", "retreat"):
-            enqueue(previous_side, self.preferred_avoidance_mode)
-            queue.insert(1 if ordinary_translation else 0, queue.pop())
-            initial_seeds = [seed for seed in initial_seeds if seed not in seen]
+            if not route_mode or self.preferred_avoidance_mode == "forward":
+                enqueue(previous_side, self.preferred_avoidance_mode)
+                queue.insert(1 if route_mode else 0, queue.pop())
+                initial_seeds = [seed for seed in initial_seeds if seed not in seen]
         elif articulated and heading_delta is not None:
             # A useful heading hypothesis can avoid a separate nominal solve.
             queue.insert(0, queue.pop(1))
@@ -945,6 +1065,18 @@ class neupan(torch.nn.Module):
                            else np.array([np.cos(state[2, 0]), np.sin(state[2, 0])]))
         footprint_width = float(np.ptp(np.asarray(self.robot.vertices)[1, :]))
         useful_progress = min(footprint_width, route_length * 0.25)
+        scene = ((full_points, full_velocities, full_heights, full_scope) if full_points is not None
+                 else (points, velocities, point_heights, point_scope))
+        route_end = ref_s[:2, -1]
+        speed = float(np.max(np.abs(moving_ref))) if route_mode else 0.
+        baseline = None
+        if route_mode and route_blocked:
+            baseline = self._forward_reach(
+                state, route_end, route_sign, route_direction, speed, *scene)
+            # A composite seed can already contain the return to forward travel.
+            # Try it after the plain bypass hypotheses when those fail to pass.
+            retreat_sides = sides if articulated else (first_side, -first_side)
+            initial_seeds.extend((side, "reverse") for side in retreat_sides)
         index = 0
         fallback_added = False
         try_opposite_heading = (obstacle is not None and heading_delta is not None
@@ -954,12 +1086,15 @@ class neupan(torch.nn.Module):
             side, mode, seed_s, seed_u, seed_ref, seed_speed = queue[index]
             index += 1
             result_candidate = None
+            follow_original = route_mode and (mode is None or not route_blocked)
             try:
                 result = self.pan(np_to_tensor(seed_s), np_to_tensor(seed_u),
-                                  np_to_tensor(seed_ref), np_to_tensor(seed_speed),
+                                  np_to_tensor(ref_s if follow_original else seed_ref),
+                                  np_to_tensor(ref_us if follow_original else seed_speed),
                                   obstacle, velocity, measured,
                                   None if point_heights is None else np_to_tensor(point_heights),
-                                  None if point_scope is None else to_device(torch.as_tensor(point_scope)))
+                                  None if point_scope is None else to_device(torch.as_tensor(point_scope)),
+                                  saturate_clearance=route_mode and not route_blocked)
                 planned, controls, _ = result
                 control_np = tensor_to_np(controls)
                 planned_np = tensor_to_np(planned)
@@ -969,20 +1104,15 @@ class neupan(torch.nn.Module):
                      initial_penetration, final_penetration) = self._candidate_cost(
                         state, rollout, control_np, ref_s, ref_us, points, velocities, measured_velocity, point_heights, point_scope)
                     geometry = getattr(self.pan, "dynamic_geometry", None)
-                    if (geometry is not None and feasible and velocities is None and
-                            full_points is not None and full_points.shape[1] > 0):
+                    if geometry is not None and feasible and full_points is not None:
                         dense = self._rollout_controls(state, control_np, subdivisions=3)
-                        possible = geometry.trajectory_collision_candidates(
-                            dense, full_points, point_heights=full_heights, point_scope=full_scope,
-                            sample_times=np.arange(dense.shape[1])*self.dt/3)
-                        if np.any(possible):
-                            exact = self._candidate_distances(
-                                dense,full_points[:,possible],sample_dt=self.dt/3,
-                                point_heights=None if full_heights is None else full_heights[possible],
-                                point_scope=None if full_scope is None else full_scope[possible])
+                        exact = self._sweep_distances(
+                            dense, full_points, full_velocities, full_heights, full_scope,
+                            np.arange(dense.shape[1]) * self.dt / 3)
+                        if exact is not None:
                             (feasible, escaping, initial_minimum, initial_penetration,
                              final_penetration) = self._candidate_feasibility(exact)
-                            minimum = min(minimum,float(np.min(exact)))
+                            minimum = min(minimum, float(np.min(exact)))
                     if np.isfinite(cost) and not np.isnan(minimum):
                         linearization_error = float(np.max(np.linalg.norm(
                             rollout[:2] - planned_np[:2], axis=0)))
@@ -1003,6 +1133,9 @@ class neupan(torch.nn.Module):
                             dune_points=self.pan.dune_layer.obstacle_points,
                             nrmp_points=self.pan.nrmp_layer.obstacle_points,
                             nom_values=self.pan.current_nom_values)
+                        if route_mode:
+                            result_candidate["opposes_route"] = self._opposes_travel(
+                                control_np, route_sign, observed_v)
                         if heading_goal is not None:
                             error = np.arctan2(np.sin(heading_goal - rollout[2]),
                                                np.cos(heading_goal - rollout[2]))
@@ -1047,7 +1180,7 @@ class neupan(torch.nn.Module):
                             nominal_candidate["minimum"] >= desired and
                             nominal_candidate["progress"] >= useful_progress and
                             nominal_candidate["first_effort"] > 0.05)
-                if priority and ordinary_translation and heading_delta is None:
+                if priority and route_mode:
                     priority = self._verified_route_tracking(
                         state, nominal_candidate, ref_s, ref_us, measured_velocity,
                         full_points, full_velocities, full_heights, full_scope, desired)
@@ -1062,8 +1195,10 @@ class neupan(torch.nn.Module):
             # A trajectory that merely waits in front of the obstacle is not
             # a useful bypass. Try alternative seeds if every feasible candidate
             # makes little progress along the original route horizon.
-            viable_progress = any(c["feasible"] and c["progress"] >= useful_progress
-                                  and c["first_effort"] > 0.05 for c in candidates)
+            search_progress = max(useful_progress, baseline) if baseline is not None else useful_progress
+            viable_progress = any(c["feasible"] and c["progress"] >= search_progress
+                                  and c["first_effort"] > 0.05 and not c.get("opposes_route", False)
+                                  for c in candidates)
             if (articulated and heading_delta is None and index == 1 and mode is not None
                     and result_candidate is not None and result_candidate["feasible"]
                     and result_candidate["progress"] >= useful_progress
@@ -1075,10 +1210,16 @@ class neupan(torch.nn.Module):
                     and (result_candidate["heading_progress"] > self.ipath.yaw_arrive_threshold
                          or result_candidate["progress"] >= useful_progress > 0.0)):
                 queue = queue[:index]
-            if explore and index == len(queue) and not viable_progress and initial_seeds:
+            passed_obstruction = route_blocked and baseline is not None and any(
+                c["feasible"] and c["progress"] > baseline + 1e-5 and
+                c["first_effort"] > 0.05 and c.get("opposes_route", False)
+                for c in candidates)
+            if (explore and index == len(queue) and not viable_progress and initial_seeds
+                    and (not passed_obstruction or not articulated)):
                 seed_side, seed_mode = initial_seeds.pop(0)
                 enqueue(seed_side, seed_mode)
-            elif explore and index == len(queue) and not viable_progress and not fallback_added:
+            elif (explore and index == len(queue) and not viable_progress and
+                  not passed_obstruction and not fallback_added):
                 # Keep planning within the command freshness window. Search
                 # one additional hypothesis per cycle and rotate alternatives
                 # across cycles rather than blocking on every possible seed.
@@ -1093,6 +1234,41 @@ class neupan(torch.nn.Module):
                 raise last_error
             raise RuntimeError("NeuPAN candidate optimization produced no finite result")
         nonoverlap = [candidate for candidate in candidates if candidate["feasible"]]
+        if route_mode:
+            along_route = [c for c in nonoverlap if not c.get("opposes_route", False)]
+            advancing = [c for c in along_route
+                         if c["progress"] > 1e-5 and c["first_effort"] > 0.05]
+            has_retreat = any(c.get("opposes_route", False) for c in nonoverlap)
+            passes_obstruction = (baseline is None or
+                                  any(c["progress"] > baseline + 1e-5 for c in advancing))
+            if advancing and (passes_obstruction or not has_retreat):
+                nonoverlap = advancing
+            elif has_retreat:
+                if baseline is None:
+                    baseline = self._forward_reach(
+                        state, route_end, route_sign, route_direction, speed, *scene)
+                opposing = sorted((c for c in nonoverlap if c.get("opposes_route", False)),
+                                  key=lambda c: c["cost"])
+                # A collision-free composite can already prove the return to
+                # travel. Compare it with solved alternatives over the same
+                # horizon, before testing a standalone retreat from rest.
+                direct_progress = max((c["progress"] for c in advancing), default=0.)
+                composite = []
+                for candidate in opposing:
+                    gain = candidate["progress"] - direct_progress
+                    if route_blocked and gain > 1e-5:
+                        candidate["retreat_forward_gain_m"] = gain
+                        composite.append(candidate)
+                verified = []
+                if not composite:
+                    for candidate in opposing:
+                        retreat = self._checked_route_retreat(
+                            candidate, state, route_sign, route_direction, route_end, speed,
+                            measured_velocity, scene, baseline)
+                        if retreat is not None:
+                            verified.append(retreat)
+                            break
+                nonoverlap = composite or verified or along_route
         best_progress = max((candidate["progress"] for candidate in nonoverlap), default=0.0)
         progress_goal = max(useful_progress, best_progress * 0.8)
         progressing = [candidate for candidate in nonoverlap
@@ -1176,7 +1352,8 @@ class neupan(torch.nn.Module):
                  feasible=c["feasible"], escaping=c["escaping"], initial_minimum=c["initial_minimum"] if np.isfinite(c["initial_minimum"]) else None,
                  initial_penetration=c["initial_penetration"], final_penetration=c["final_penetration"],
                  progress=c["progress"], heading_progress_rad=c.get("heading_progress"),
-                 first_effort=c["first_effort"],
+                 first_effort=c["first_effort"], opposes_route=c.get("opposes_route"),
+                 retreat_forward_gain_m=c.get("retreat_forward_gain_m"),
                  linearization_error=c["linearization_error"], selected=c is best)
             for c in candidates]
         if "explicit_rotation_candidate" in self.info:
