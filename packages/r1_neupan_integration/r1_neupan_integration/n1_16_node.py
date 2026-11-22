@@ -1555,7 +1555,7 @@ class N116Node(N115Node):
                     "active_gear": active_gear,
                     "requested_gear": requested_gear,
                     "gear_transition_pending": gear_transition_pending,
-                    "gear_values": [int(value) for value in path[3, :].tolist()],
+                    "gear_values": record.get("semantic", {}).get("gear_values", []),
                 })
                 # Keep the same complete numeric evidence in the durable bridge
                 # record and on the semantic topic consumed by the N2 audit.

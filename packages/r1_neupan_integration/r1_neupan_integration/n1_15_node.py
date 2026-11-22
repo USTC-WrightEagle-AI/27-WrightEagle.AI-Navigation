@@ -771,9 +771,11 @@ class N115Node(Node):
             np.asarray([value[0] for value in coordinates]),
             np.asarray([value[1] for value in coordinates]),
             np.asarray([value[2] for value in coordinates]),
-            np.full(len(coordinates), 1 if self.independent_reference_direction else self.active_gear, dtype=np.float64),
         ]).astype(np.float64)
-        sanitized_matrix = collapse_invalid_stationary_prefix(matrix)
+        if not self.independent_reference_direction:
+            matrix = np.vstack([matrix, np.full(len(coordinates), self.active_gear, dtype=np.float64)])
+        sanitized_matrix = (matrix if self.independent_reference_direction
+                            else collapse_invalid_stationary_prefix(matrix))
         if sanitized_matrix.shape[1] != matrix.shape[1]:
             self.get_logger().warn(
                 "Collapsed inconsistent stationary prefix in NeuPAN input path: "
@@ -990,7 +992,7 @@ class N115Node(Node):
             "active_gear": active_gear,
             "requested_gear": requested_gear,
             "gear_transition_pending": gear_transition_pending,
-            "gear_values": [int(value) for value in path[3, :].tolist()],
+            "gear_values": record.get("semantic", {}).get("gear_values", []),
         }
         timing_record = {
             "schema": N115_SCHEMA,

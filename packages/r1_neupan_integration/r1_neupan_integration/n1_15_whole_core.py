@@ -743,8 +743,20 @@ def _pack_tensor(value: Any) -> dict[str, Any]:
     return _pack_array(value)
 
 
-def _set_path(planner: Any, path_matrix: np.ndarray) -> np.ndarray:
-    path_matrix = normalize_path_matrix(path_matrix)
+def _resolve_route_gears(path_matrix: np.ndarray) -> np.ndarray:
+    """Infer travel direction from geometry and chassis yaw only when absent."""
+    path = np.asarray(path_matrix, dtype=np.float64)
+    if path.ndim != 2 or path.shape[0] != 3:
+        return normalize_path_matrix(path)
+    path = normalize_path_matrix(path)
+    from neupan.blocks.initial_path import infer_route_gears
+    path[3] = infer_route_gears(path)
+    return path
+
+
+def _set_path(planner: Any, path_matrix: np.ndarray, *, resolved: bool = False) -> np.ndarray:
+    path_matrix = (normalize_path_matrix(path_matrix, allow_multiple=True) if resolved
+                   else _resolve_route_gears(path_matrix))
     path = [
         path_matrix[:, index:index + 1]
         for index in range(path_matrix.shape[1])
@@ -912,6 +924,7 @@ def _planner_semantics(planner: Any) -> dict[str, Any]:
         return value.T.tolist()
     return {
         "initial_path": _pack_array(path),
+        "gear_values": [int(value) for value in path[3]] if path.shape[0] > 3 else [],
         "planner_step_time_sec": float(getattr(planner, "dt", 0.0)),
         "point_index": int(getattr(ipath, "point_index", -1)),
         "curve_index": int(getattr(ipath, "curve_index", -1)),
@@ -1099,7 +1112,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                               else normalize_path_matrix(_unpack_array(request["path"]))[:3, -1:])
             same_goal = same_terminal_pose(active_goal_pose, next_goal_pose)
             if requested_path_version > path_version:
-                next_path = normalize_path_matrix(_unpack_array(request["path"]))
+                next_path = _resolve_route_gears(_unpack_array(request["path"]))
                 previous_path = _planner_path_matrix(planner)
                 # A gear change or a reversed route is a new direction-bearing
                 # request even when the endpoint is unchanged.
@@ -1118,7 +1131,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                 # A version bump with identical geometry must retain progress.
                 same_path = same_goal and np.array_equal(previous_path, next_path)
                 previous_progress = (planner.ipath.curve_index, planner.ipath.point_index) if same_path else None
-                _set_path(planner, next_path)
+                _set_path(planner, next_path, resolved=True)
                 planner.reset()
                 if previous_progress is not None:
                     planner.ipath.curve_index, planner.ipath.point_index = previous_progress

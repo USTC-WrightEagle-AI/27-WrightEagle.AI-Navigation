@@ -35,7 +35,7 @@ def navigation_loop(mode: str) -> bool:
     return validate_navigation_mode(mode) == "cyclic"
 
 
-def normalize_path_matrix(path_matrix: np.ndarray, default_gear: int = DEFAULT_GEAR) -> np.ndarray:
+def normalize_path_matrix(path_matrix: np.ndarray, default_gear: int = DEFAULT_GEAR, *, allow_multiple: bool = False) -> np.ndarray:
     """Return a finite 4xN path with explicit, auditable gear values."""
     array = np.asarray(path_matrix, dtype=np.float64)
     if array.ndim != 2 or array.shape[0] not in (3, 4) or array.shape[1] < 2:
@@ -48,7 +48,7 @@ def normalize_path_matrix(path_matrix: np.ndarray, default_gear: int = DEFAULT_G
     else:
         gears = np.asarray([validate_gear(value) for value in array[3]], dtype=np.float64)
         transitions = int(np.count_nonzero(np.diff(gears)))
-        if transitions > 1:
+        if transitions > 1 and not allow_multiple:
             raise ValueError("path contains more than one gear transition")
         array = array.copy()
         array[3] = gears

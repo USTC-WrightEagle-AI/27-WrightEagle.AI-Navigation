@@ -25,6 +25,34 @@ from gctl import curve_generator
 from neupan.util import WrapToPi, distance
 import math
 
+def infer_route_gears(path):
+    """Infer segment gears using displacement and both neighboring chassis yaws.
+
+    Ambiguous or stationary segments inherit the nearest reliable direction.
+    A 0.25 cosine deadband avoids flips for nearly perpendicular samples.
+    """
+    delta = np.diff(path[:2], axis=1)
+    length = np.linalg.norm(delta, axis=0)
+    directions = np.zeros(delta.shape[1], dtype=np.float64)
+    for i, distance_m in enumerate(length):
+        if distance_m <= 1.0e-3:
+            continue
+        unit = delta[:, i] / distance_m
+        yaw = path[2, i:i + 2]
+        alignment = float(np.mean(unit[0] * np.cos(yaw) + unit[1] * np.sin(yaw)))
+        if abs(alignment) > 0.25:
+            directions[i] = 1.0 if alignment > 0 else -1.0
+    reliable = np.flatnonzero(directions)
+    if reliable.size:
+        directions[:reliable[0]] = directions[reliable[0]]
+        for i in range(reliable[0] + 1, len(directions)):
+            if directions[i] == 0:
+                directions[i] = directions[i - 1]
+    else:
+        directions[:] = 1.0
+    return np.r_[directions, directions[-1]]
+
+
 class InitialPath:
     """
     generate initial path from the given waypoints
