@@ -241,7 +241,8 @@ def _planner_exact_state(planner: Any) -> dict[str, Any]:
     return {
         "planner": _state_attrs(
             planner,
-            ("T", "dt", "ref_speed", "collision_threshold", "cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode", "candidate_search_cursor", "last_valid_avoidance_seed", "motion_intent"),
+            ("T", "dt", "ref_speed", "collision_threshold", "cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode", "candidate_search_cursor", "last_valid_avoidance_seed",
+             "motion_intent", "_explicit_escape_preference"),
         ),
         "ipath": _state_attrs(
             ipath,
@@ -259,7 +260,9 @@ def _planner_exact_state(planner: Any) -> dict[str, Any]:
         "dune": None if dune is None else _state_attrs(dune, ("obstacle_points", "min_distance")),
         "nrmp": None if nrmp is None else _state_attrs(nrmp, ("obstacle_points",)),
         "state_contract": {
-            "planner": ["cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode", "candidate_search_cursor", "last_valid_avoidance_seed", "motion_intent"],
+            "planner": ["cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode",
+                        "candidate_search_cursor", "last_valid_avoidance_seed", "motion_intent",
+                        "_explicit_escape_preference"],
             "initial_path": [
                 "initial_path", "curve_list", "curve_index", "point_index",
                 "waypoints", "interval", "loop", "arrive_flag",
@@ -314,7 +317,7 @@ def _restore_planner_state(planner: Any, snapshot: dict[str, Any]) -> None:
     if planner_state.get("candidate_search_cursor") is not None:
         planner.candidate_search_cursor = planner_state["candidate_search_cursor"]
 
-    for name in ("last_valid_avoidance_seed", "motion_intent"):
+    for name in ("last_valid_avoidance_seed", "motion_intent", "_explicit_escape_preference"):
         if name in planner_state:
             setattr(planner, name, _as_numpy_tree(planner_state[name]))
 
@@ -1123,6 +1126,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                 previous_side = getattr(planner, "preferred_avoidance_side", 0) if retain_intent else 0
                 previous_cursor = getattr(planner, "candidate_search_cursor", 0) if retain_intent else 0
                 previous_mode = getattr(planner, "preferred_avoidance_mode", None) if retain_intent else None
+                previous_escape = (getattr(planner, "_explicit_escape_preference", None)
+                                   if retain_intent else None)
                 # A refreshed path to the same endpoint is not a new motion
                 # task. Retain the shifted velocity warm start, while clearing
                 # obstacle-dependent optimizer state below.
@@ -1135,6 +1140,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                 planner.reset()
                 if retain_intent:
                     planner.ipath.curve_index, planner.ipath.point_index = progress
+                    planner._explicit_escape_preference = previous_escape
                 if (previous_velocity is not None and
                         previous_velocity.shape == planner.cur_vel_array.shape and
                         np.isfinite(previous_velocity).all()):

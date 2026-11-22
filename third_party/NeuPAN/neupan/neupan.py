@@ -100,6 +100,7 @@ class neupan(torch.nn.Module):
         self.preferred_avoidance_side = 0
         self.preferred_avoidance_mode = None
         self.last_valid_avoidance_seed = None
+        self._explicit_escape_preference = None
         self.motion_intent = [0, 0]
         self.candidate_search_cursor = 0
         self.info = {"stop": False, "arrive": False, "collision": False}
@@ -170,6 +171,7 @@ class neupan(torch.nn.Module):
         self.info.pop("candidate_infeasible", None)
         self.info.pop("explicit_rotation_candidate", None)
         if self.ipath.check_arrive(state):
+            self._explicit_escape_preference = None
             self.info["arrive"] = True
             self.info["stop"] = False
             return np.zeros((2, 1)), self.info
@@ -236,13 +238,25 @@ class neupan(torch.nn.Module):
         direct = (self._explicit_rotation_candidate(state, explicit[1],
                     full_points, full_velocities, measured_velocity, full_heights, full_scope)
                   if explicit is not None else None)
+        if explicit is None:
+            self._explicit_escape_preference = None
+        elif direct is not None:
+            self._explicit_escape_preference = None
+        else:
+            direct = self._explicit_rotation_escape(
+                state, explicit[1], full_points, full_velocities, measured_velocity,
+                full_heights, full_scope)
         if direct is not None:
             opt_state_tensor, opt_vel_tensor, opt_distance_tensor = direct
         elif compare_candidates and (heading_delta is not None or
                                    (points is not None and points.shape[1])):
+            escape_diagnostics = (self.info.get('avoidance_candidates', [])[1:]
+                                  if explicit is not None else [])
             opt_state_tensor, opt_vel_tensor, opt_distance_tensor = self._solve_candidates(
                 state, nom_input_np, points, velocities, measured_velocity, point_heights, point_scope,
                 full_points, full_heights, full_scope, heading_delta=heading_delta)
+            if escape_diagnostics:
+                self.info['avoidance_candidates'][1:1] = escape_diagnostics
         else:
             opt_state_tensor, opt_vel_tensor, opt_distance_tensor = self.pan(
                 *nom_input_tensor, obstacle_points_tensor, point_velocities_tensor,
@@ -450,6 +464,23 @@ class neupan(torch.nn.Module):
         return (feasible, escaping, float(np.min(initial)),
                 float(penetration[0]), float(penetration[-1]))
 
+    def _sweep_distances(self, dense, points, velocities, point_heights, point_scope, times):
+        if points is None or not points.shape[1]:
+            return None
+        selected = np.ones(points.shape[1], dtype=bool)
+        geometry = getattr(self.pan, 'dynamic_geometry', None)
+        if geometry is not None and velocities is None:
+            selected = geometry.trajectory_collision_candidates(
+                dense, points, point_heights=point_heights, point_scope=point_scope,
+                sample_times=times)
+        if not np.any(selected):
+            return None
+        return self._candidate_distances(
+            dense, points[:, selected], None if velocities is None else velocities[:, selected],
+            sample_times=times,
+            point_heights=None if point_heights is None else point_heights[selected],
+            point_scope=None if point_scope is None else point_scope[selected])
+
     def _rotation_trajectory(self, state, remaining, points, velocities, measured_velocity,
                              point_heights, point_scope, *, prediction_time=0.0):
         """Roll out and check a bounded rotation without changing planner state."""
@@ -464,22 +495,11 @@ class neupan(torch.nn.Module):
         minimum = float('inf')
         feasible, escaping, initial, initial_pen, final_pen = True, False, float('inf'), 0., 0.
         knot_min = np.full(self.T, d_max)
-        if points is not None and points.shape[1]:
-            selected = np.ones(points.shape[1], dtype=bool)
-            geometry = getattr(self.pan, 'dynamic_geometry', None)
-            if geometry is not None and velocities is None:
-                selected = geometry.trajectory_collision_candidates(
-                    dense, points, point_heights=point_heights, point_scope=point_scope,
-                    sample_times=times)
-            if np.any(selected):
-                distances = self._candidate_distances(
-                    dense, points[:, selected], None if velocities is None else velocities[:, selected],
-                    sample_times=times,
-                    point_heights=None if point_heights is None else point_heights[selected],
-                    point_scope=None if point_scope is None else point_scope[selected])
-                feasible, escaping, initial, initial_pen, final_pen = self._candidate_feasibility(distances)
-                minimum = float(np.min(distances))
-                knot_min = np.minimum(d_max, np.min(distances[3::3], axis=1))
+        distances = self._sweep_distances(dense, points, velocities, point_heights, point_scope, times)
+        if distances is not None:
+            feasible, escaping, initial, initial_pen, final_pen = self._candidate_feasibility(distances)
+            minimum = float(np.min(distances))
+            knot_min = np.minimum(d_max, np.min(distances[3::3], axis=1))
         diagnostic = dict(side=int(np.sign(remaining)), seed_mode='explicit_rotation', cost=0.,
                           min_distance=minimum if np.isfinite(minimum) else None, obstacle_cost=0.,
                           feasible=feasible, escaping=escaping,
@@ -508,6 +528,119 @@ class neupan(torch.nn.Module):
         self.pan.dune_layer.obstacle_points = None
         self.pan.nrmp_layer.obstacle_points = None
         self.pan.current_nom_values = [None, None, None, None]
+        return np_to_tensor(rollout), np_to_tensor(controls), np_to_tensor(knot_min.reshape(1, -1))
+
+    def _explicit_rotation_escape(self, state, remaining, points, velocities,
+                                  measured_velocity, point_heights, point_scope):
+        """Check the reposition and the possible remaining turn from its stopped end."""
+        if points is None or not points.shape[1]:
+            return None
+        direct = self.info["explicit_rotation_candidate"]
+        baseline = direct["min_distance"]
+        baseline = float("inf") if baseline is None else baseline
+        step = np.asarray(self.robot.acce_bound, dtype=float).reshape(2)
+        limits = np.asarray(self.robot.max_speed, dtype=float).reshape(2)
+        reverse_limit = -float(np.asarray(self.robot.speed_lower_bound).reshape(-1)[0])
+        previous = (np.zeros(2) if measured_velocity is None else
+                    np.asarray(measured_velocity, dtype=float).reshape(2))
+        target = float(state[2, 0]) + remaining
+        turn_direction = int(np.sign(remaining))
+        preference = self._explicit_escape_preference
+        preferred_mode = None
+        if preference is not None:
+            previous_target, previous_direction, previous_mode = preference
+            target_change = abs(np.arctan2(np.sin(target - previous_target),
+                                          np.cos(target - previous_target)))
+            if turn_direction == previous_direction and target_change <= self.ipath.yaw_arrive_threshold:
+                preferred_mode = previous_mode
+
+        width = float(np.ptp(np.asarray(self.robot.vertices)[1, :]))
+        duration = self.T * self.dt
+        # From rest, consider shifting by at most one third of the chassis
+        # width in this horizon. Existing actuator bounds govern braking first.
+        speed = width / (3.0 * duration)
+        curve_speed = min(limits[1], 2.0 / (3.0 * duration))
+        times = np.arange(self.T * 3 + 1) * self.dt / 3
+        d_max = float(self.pan.nrmp_layer.d_max.detach().cpu().item())
+        modes = [(-1, 0), (1, 0), (-1, 1), (-1, -1), (1, 1), (1, -1)]
+        if preferred_mode is not None:
+            modes.remove(preferred_mode)
+            modes.insert(0, preferred_mode)
+        diagnostics = [direct]
+        candidates = []
+        for direction, curve in modes:
+            if curve and candidates:
+                break
+            mode = (direction, curve)
+            linear_limit = limits[0] if direction > 0 else reverse_limit
+            desired = np.array([direction * min(speed, linear_limit), curve * curve_speed])
+            controls = np.zeros((2, self.T))
+            control = previous.copy()
+            for i in range(self.T):
+                braking_bound = step * (self.T - 1 - i)
+                target_control = np.clip(desired, -braking_bound, braking_bound)
+                control = np.clip(target_control, control - step, control + step)
+                controls[:, i] = control
+            if np.max(np.abs(controls[:, -1])) > 1e-7:
+                continue
+            dense = self._rollout_controls(state, controls, subdivisions=3)
+            rollout = dense[:, ::3]
+            distances = self._sweep_distances(dense, points, velocities, point_heights, point_scope, times)
+            if distances is None:
+                distances = np.full((dense.shape[1], 1), d_max)
+                minimum, initial = None, None
+                feasible, escaping, initial_pen, final_pen = True, False, 0., 0.
+            else:
+                feasible, escaping, initial, initial_pen, final_pen = self._candidate_feasibility(distances)
+                minimum = float(np.min(distances))
+            end = rollout[:, -1:]
+            displacement = float(np.linalg.norm(end[:2] - state[:2]))
+            diagnostic = dict(side=direction, seed_mode="explicit_escape", cost=0.,
+                              min_distance=minimum, obstacle_cost=0., feasible=feasible,
+                              escaping=escaping, initial_minimum=initial,
+                              initial_penetration=initial_pen, final_penetration=final_pen,
+                              progress=displacement, heading_progress_rad=0.,
+                              first_effort=float(np.max(np.abs(controls[:, 0]) / np.maximum(step, 1e-9))),
+                              linearization_error=0., selected=False, escape_mode=list(mode))
+            diagnostics.append(diagnostic)
+            if not feasible or displacement <= 1e-4:
+                continue
+            end_remaining = remaining - float(end[2, 0] - state[2, 0])
+            _, _, _, preview = self._rotation_trajectory(
+                end, end_remaining, points, velocities, controls[:, -1:],
+                point_heights, point_scope, prediction_time=duration)
+            clearance = preview["min_distance"]
+            pivot = preview["feasible"] and (preview["heading_progress_rad"] > 1e-6 or
+                                             abs(end_remaining) <= self.ipath.yaw_arrive_threshold)
+            diagnostic.update(preview_feasible=pivot, preview_clearance=clearance)
+            clearance = float("inf") if clearance is None else clearance
+            improved = clearance > baseline + 1e-4
+            if pivot or improved:
+                candidates.append((pivot, clearance, displacement, mode, controls, rollout, distances, diagnostic))
+                if mode == preferred_mode and improved:
+                    candidates = candidates[-1:]
+                    break
+
+        self.info["avoidance_candidates"] = diagnostics
+        if not candidates:
+            self._explicit_escape_preference = None
+            return None
+        viable = [candidate for candidate in candidates if candidate[0]]
+        if viable:
+            best = min(viable, key=lambda candidate: (candidate[2], -candidate[1]))
+        else:
+            best = max(candidates, key=lambda candidate: (candidate[1], -candidate[2]))
+        _, _, _, mode, controls, rollout, distances, diagnostic = best
+        self._explicit_escape_preference = (target, turn_direction, mode)
+        diagnostic["selected"] = True
+        self.info["candidate_infeasible"] = False
+        self.info["avoidance_side"] = mode[0]
+        self.pan.dune_layer.min_distance = (float("inf") if diagnostic["min_distance"] is None
+                                            else diagnostic["min_distance"])
+        self.pan.dune_layer.obstacle_points = None
+        self.pan.nrmp_layer.obstacle_points = None
+        self.pan.current_nom_values = [None, None, None, None]
+        knot_min = np.minimum(d_max, np.min(distances[3::3], axis=1))
         return np_to_tensor(rollout), np_to_tensor(controls), np_to_tensor(knot_min.reshape(1, -1))
 
     def _heading_target(self, state, ref, ref_speed):
@@ -1131,6 +1264,7 @@ class neupan(torch.nn.Module):
 
 
     def reset(self):
+        self._explicit_escape_preference = None
         self.ipath.point_index = 0
         self.ipath.curve_index = 0
         self.ipath.arrive_flag = False
@@ -1150,6 +1284,7 @@ class neupan(torch.nn.Module):
         path: list of [x, y, theta, gear] 4x1 vector, gear is -1 (back gear) or 1 (forward gear)
         '''
 
+        self._explicit_escape_preference = None
         self.info["arrive"] = False
         self.ipath.set_initial_path(path)
 
