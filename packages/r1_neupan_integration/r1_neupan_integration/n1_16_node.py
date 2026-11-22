@@ -424,51 +424,6 @@ class N116Node(N115Node):
                      default=mono_now)
         return (*result,oldest)
 
-    def _dynamic_result_is_valid(self, solved_snapshot, outputs, record, scan_points, scan_stamp):
-        """Use NeuPAN's own geometry to recheck a plan when arms moved in flight."""
-        from neupan.dynamic_validation import validate_dynamic_candidate
-        with self.state_lock:
-            current = self._arm_geometry_snapshot
-            previous = self._arm_geometry_previous
-        if current is None:
-            return False
-        age=current.age(self.get_clock().now().nanoseconds)
-        if age is None or age > self.dynamic_mesh_components_timeout_sec:
-            return False
-        if current.components == solved_snapshot.components or record.get("info",{}).get("arrive"):
-            return True
-        if not self._robot_transform():
-            return False
-        with self.state_lock:
-            state=None if self.robot_state is None else self.robot_state.copy()
-            pose=getattr(self,"base_pose_world",None)
-            pose=None if pose is None else pose.copy()
-            base_z=float(getattr(self,"base_height_map",0.))
-            current=self._arm_geometry_snapshot
-            previous=self._arm_geometry_previous
-        if state is None or current is None:
-            return False
-        age=current.age(self.get_clock().now().nanoseconds)
-        if age is None or age > self.dynamic_mesh_components_timeout_sec:
-            return False
-        scene,heights,scope,_,_=self._make_arm_obstacle_scene(
-            scan_points,scan_stamp,current,base_z,pose)
-        ext=self.planner_base_extents
-        base=[[-ext["base_rear_m"],-ext["base_right_m"]],
-              [ext["base_front_m"],-ext["base_right_m"]],
-              [ext["base_front_m"],ext["base_left_m"]],
-              [-ext["base_rear_m"],ext["base_left_m"]]]
-        controls=outputs.get("optimized_velocity")
-        step=record.get("semantic",{}).get("planner_step_time_sec",0.)
-        try:
-            valid=validate_dynamic_candidate([base,*current.planner_components(previous)],
-                state,controls,step,scene,heights,scope,source_age_sec=age)
-        except (ValueError,TypeError,OverflowError):
-            return False
-        with self.state_lock:
-            latest=self._arm_geometry_snapshot
-            return bool(valid and latest is not None and latest.components==current.components)
-
     @staticmethod
     def _continuation_context(source):
         return tuple(source[key] for key in ("authority_boot_id", "controller_boot_id",
@@ -520,15 +475,7 @@ class N116Node(N115Node):
                              make_trajectory_proof(parent, Continuation(**result), sequence, now))
                 with self.state_lock:
                     current = self._execution_store.active
-                    geometry_compatible = True
-                    if getattr(self, "_dynamic_neupan_geometry_enabled", False):
-                        from .arm_geometry_snapshot import ArmGeometrySnapshot
-                        supplied = event.get("geometry")
-                        latest = self._arm_geometry_snapshot
-                        geometry_compatible = bool(supplied and latest and
-                            ArmGeometrySnapshot.decode(supplied["snapshot"],
-                                supplied["received_monotonic"]).components == latest.components)
-                    if (proof is not None and geometry_compatible and self._continuation_parent is parent and
+                    if (proof is not None and self._continuation_parent is parent and
                             self._continuation_context_is_live(parent, current) and
                             (event.get("outcome") == "obstacle_conflict" or
                              self.scan_counter == event["scan_counter"])):
@@ -1107,7 +1054,6 @@ class N116Node(N115Node):
                 gear_transition_pending = self.pending_gear is not None
                 previous_scan = int(self.last_processed_scan)
                 self.last_processed_scan = scan_counter
-            original_scan_points = points
             point_heights = point_scope = None
             dynamic_scene_complete = False
             if getattr(self, "_dynamic_neupan_geometry_enabled", False):
@@ -1223,15 +1169,6 @@ class N116Node(N115Node):
                              cycle_id=cycle_id, scan_counter=scan_counter)
                 # Do not publish either the old result or a zero from an old
                 # context. The active grant owns command handover and revoke.
-                return
-
-            if (getattr(self,"_dynamic_neupan_geometry_enabled",False) and
-                    not self._dynamic_result_is_valid(
-                        geometry_snapshot,outputs,record,original_scan_points,scan_stamp)):
-                # A stale/invalid candidate does not become a new zero command.
-                # The existing verified source retains its original validity.
-                self._trace_wait_state("arm_geometry_changed_during_solve")
-                self._planner_input_updated()
                 return
 
             self._solve_budget.success()

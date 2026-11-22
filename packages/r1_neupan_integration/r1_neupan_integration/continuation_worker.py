@@ -59,8 +59,7 @@ def _run(conn, config_path, checkpoint_path):
                            "scan_receive_monotonic": scene["scan_received_monotonic"],
                            "pose_receive_monotonic": scene["pose_received_monotonic"],
                            "validation_started_monotonic": scene["now"],
-                           "validated_monotonic": finished,
-                           "geometry": geometry})
+                           "validated_monotonic": finished})
             except Exception as exc:
                 conn.send({"type": "error", "epoch": job["epoch"], "sequence": job["sequence"],
                            "error": type(exc).__name__ + ": " + str(exc)})

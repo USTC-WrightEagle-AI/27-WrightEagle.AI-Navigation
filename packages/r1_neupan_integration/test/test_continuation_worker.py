@@ -44,7 +44,7 @@ class ContinuationWorkerTest(unittest.TestCase):
         self.assertEqual(result['completed_sequence'],sequence,result)
         self.assertIsNone(result['result'])
         self.assertEqual(result['event']['outcome'],'obstacle_conflict')
-        self.assertEqual(result['event']['geometry']['snapshot']['sequence'],1)
+        self.assertEqual(result['event']['scan_counter'],2)
 
     def test_new_wall_and_cancel_do_not_reuse_previous_result(self):
         worker=ContinuationWorker(ROOT/'packages/navigation_neupan_bridge/config/planner_r1_hw1.yaml',
