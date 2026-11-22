@@ -159,7 +159,7 @@ class neupan(torch.nn.Module):
             return np.zeros((2, 1)), self.info
         self.info["arrive"] = False
         nom_input_np = self.ipath.generate_nom_ref_state(
-            state, self.cur_vel_array, self.ref_speed)
+            state, self.cur_vel_array, self.ref_speed, measured_velocity)
 
         # The 3-D observation can contain tens of thousands of returns. Limit
         # repeated candidate solves to real samples selected against the whole
@@ -209,11 +209,17 @@ class neupan(torch.nn.Module):
         measured_velocity_tensor = (
             np_to_tensor(measured_velocity) if measured_velocity is not None else None
         )
-        if (self.candidate_avoidance_enabled and self.robot.kinematics == "diff" and
-                points is not None and points.shape[1] and not self.pan.no_obs):
+        compare_candidates = (self.candidate_avoidance_enabled and
+                              self.robot.kinematics == "diff" and not self.pan.no_obs)
+        heading_delta = self._heading_target(state, nom_input_np[2]) if compare_candidates else None
+        if heading_delta is None and self.preferred_avoidance_mode == "heading":
+            self.preferred_avoidance_side = 0
+            self.preferred_avoidance_mode = None
+        if compare_candidates and (heading_delta is not None or
+                                   (points is not None and points.shape[1])):
             opt_state_tensor, opt_vel_tensor, opt_distance_tensor = self._solve_candidates(
                 state, nom_input_np, points, velocities, measured_velocity, point_heights, point_scope,
-                full_points, full_heights, full_scope)
+                full_points, full_heights, full_scope, heading_delta=heading_delta)
         else:
             opt_state_tensor, opt_vel_tensor, opt_distance_tensor = self.pan(
                 *nom_input_tensor, obstacle_points_tensor, point_velocities_tensor,
@@ -421,32 +427,78 @@ class neupan(torch.nn.Module):
         return (feasible, escaping, float(np.min(initial)),
                 float(penetration[0]), float(penetration[-1]))
 
+    def _heading_target(self, state, ref):
+        # Explicit stationary path segments already have their own progress model.
+        if self.ipath._is_rotation(self.ipath.point_index):
+            return None
+        # Track the outgoing local heading. The end of the prediction may
+        # already lie beyond a later bend, while the robot still has a straight
+        # segment to drive. Path poses already encode the signed travel mode.
+        target = float(ref[2, min(1, ref.shape[1] - 1)])
+        endpoint = self.ipath.cur_curve[-1]
+        near_terminal = (self.ipath.curve_index + 1 == self.ipath.curve_number and
+                         np.linalg.norm(state[:2] - endpoint[:2]) < self.ipath.arrive_threshold)
+        if near_terminal:
+            target = float(endpoint[2, 0])
+        delta = np.arctan2(np.sin(target - state[2, 0]), np.cos(target - state[2, 0]))
+        if (abs(delta) > np.pi - 0.1 and self.preferred_avoidance_mode == "heading"
+                and self.preferred_avoidance_side in (-1, 1)
+                and np.sign(delta) != self.preferred_avoidance_side):
+            delta += self.preferred_avoidance_side * 2 * np.pi
+        threshold = (self.ipath.yaw_arrive_threshold if (self.preferred_avoidance_mode == "heading" or near_terminal)
+                     else np.pi / 4)
+        return float(delta) if abs(delta) > threshold else None
+
+    def _heading_seed(self, state, delta, measured_velocity, ref_speed):
+        controls = np.zeros((2, self.T), dtype=float)
+        previous = (np.zeros(2) if measured_velocity is None else
+                    np.asarray(measured_velocity, dtype=float).reshape(2))
+        step = np.asarray(self.robot.acce_bound).reshape(2)
+        limit = float(np.asarray(self.robot.max_speed).reshape(-1)[1])
+        remaining = delta
+        for i in range(self.T):
+            desired = np.sign(remaining) * min(limit, np.sqrt(max(0., 2 * step[1] / self.dt * abs(remaining))))
+            previous = np.clip(np.array([0., desired]), previous - step, previous + step)
+            controls[:, i] = previous
+            remaining -= previous[1] * self.dt
+        rollout = self._rollout_controls(state, controls)
+        ref = np.repeat(state[:3], self.T + 1, axis=1)
+        ref[2] = rollout[2]
+        return rollout, controls, ref, np.zeros_like(ref_speed)
+
     def _candidate_cost(self, state, rollout, controls, ref, ref_speed, points, velocities, measured_velocity=None, point_heights=None, point_scope=None):
         # Evaluate between optimizer knots too, so small obstacles are not
         # skipped when the robot translates or rotates over one solver step.
         subdivisions = 3
         dense = self._rollout_controls(state, controls, subdivisions=subdivisions)
-        point_tensor = np_to_tensor(points)
-        velocity_tensor = (torch.zeros_like(point_tensor) if velocities is None
-                           else np_to_tensor(velocities))
-        indices = self.pan.select_obstacle_indices(np_to_tensor(dense), point_tensor,
-                    velocity_tensor, self.pan.dune_max_num, self.dt / subdivisions,
-                    robot_geometry=getattr(self.pan, 'dynamic_geometry', None) or (self.robot.G, self.robot.h),
-                    point_heights=None if point_heights is None else np_to_tensor(point_heights),
-                    point_scope=None if point_scope is None else to_device(torch.as_tensor(point_scope))).cpu().numpy()
-        sampled_velocities = None if velocities is None else velocities[:, indices]
-        distances = self._candidate_distances(dense, points[:, indices], sampled_velocities,
-                                               sample_dt=self.dt / subdivisions,
-                                               point_heights=None if point_heights is None else point_heights[indices],
-                                               point_scope=None if point_scope is None else point_scope[indices])
-        k = min(self.pan.nrmp_max_num, distances.shape[1])
-        nearest = np.partition(distances, k - 1, axis=1)[:, :k]
-        feasible, escaping, initial_minimum, initial_penetration, final_penetration = (
-            self._candidate_feasibility(distances))
-        minimum = float(np.min(distances))
-        d_min = float(self.pan.nrmp_layer.d_min.detach().cpu().item())
-        violation = np.maximum(d_min - nearest, 0.0)
-        obstacle_cost = 0.5 * float(self.pan.nrmp_layer.ro_obs) * np.square(violation).sum()
+        if points is None or points.shape[1] == 0:
+            minimum, obstacle_cost = float("inf"), 0.0
+            feasible, escaping = True, False
+            initial_minimum = float("inf")
+            initial_penetration = final_penetration = 0.0
+            d_min = float(self.pan.nrmp_layer.d_min.detach().cpu().item())
+        else:
+            point_tensor = np_to_tensor(points)
+            velocity_tensor = (torch.zeros_like(point_tensor) if velocities is None
+                               else np_to_tensor(velocities))
+            indices = self.pan.select_obstacle_indices(np_to_tensor(dense), point_tensor,
+                        velocity_tensor, self.pan.dune_max_num, self.dt / subdivisions,
+                        robot_geometry=getattr(self.pan, 'dynamic_geometry', None) or (self.robot.G, self.robot.h),
+                        point_heights=None if point_heights is None else np_to_tensor(point_heights),
+                        point_scope=None if point_scope is None else to_device(torch.as_tensor(point_scope))).cpu().numpy()
+            sampled_velocities = None if velocities is None else velocities[:, indices]
+            distances = self._candidate_distances(dense, points[:, indices], sampled_velocities,
+                                                   sample_dt=self.dt / subdivisions,
+                                                   point_heights=None if point_heights is None else point_heights[indices],
+                                                   point_scope=None if point_scope is None else point_scope[indices])
+            k = min(self.pan.nrmp_max_num, distances.shape[1])
+            nearest = np.partition(distances, k - 1, axis=1)[:, :k]
+            feasible, escaping, initial_minimum, initial_penetration, final_penetration = (
+                self._candidate_feasibility(distances))
+            minimum = float(np.min(distances))
+            d_min = float(self.pan.nrmp_layer.d_min.detach().cpu().item())
+            violation = np.maximum(d_min - nearest, 0.0)
+            obstacle_cost = 0.5 * float(self.pan.nrmp_layer.ro_obs) * np.square(violation).sum()
         q = self.pan.nrmp_layer.q_s.detach().cpu().numpy().reshape(-1)
         if q.size == 1:
             q = np.repeat(q, 3)
@@ -523,20 +575,25 @@ class neupan(torch.nn.Module):
         return self._rollout_controls(state, controls), controls, ref, candidate_speed
 
     def _solve_candidates(self, state, nominal, points, velocities, measured_velocity, point_heights=None,
-                          point_scope=None, full_points=None, full_heights=None, full_scope=None):
+                          point_scope=None, full_points=None, full_heights=None, full_scope=None,
+                          heading_delta=None):
         from diffcp.cone_program import SolverError
         nom_s, nom_u, ref_s, ref_us = nominal
         measured = None if measured_velocity is None else np_to_tensor(measured_velocity)
-        obstacle = np_to_tensor(points)
+        obstacle = None if points is None or points.shape[1] == 0 else np_to_tensor(points)
         velocity = None if velocities is None else np_to_tensor(velocities)
-        ref_dist = self._candidate_distances(ref_s, points, velocities, point_heights=point_heights, point_scope=point_scope)
+        ref_dist = (self._candidate_distances(ref_s, points, velocities, point_heights=point_heights, point_scope=point_scope)
+                    if obstacle is not None else np.empty((0, 0)))
         d_max = float(self.pan.nrmp_layer.d_max.detach().cpu().item())
-        explore = float(np.min(ref_dist)) < d_max
+        explore = bool(ref_dist.size and float(np.min(ref_dist)) < d_max)
         observed_v = 0.0 if measured_velocity is None else float(np.asarray(measured_velocity).reshape(-1)[0])
         previous_side = self.preferred_avoidance_side
         reverse_first = not (previous_side in (-1, 1) and observed_v >= 0.0)
         queue = [(0, None, nom_s, nom_u, ref_s, ref_us)]
         seen = set()
+        if heading_delta is not None:
+            heading_seed = self._heading_seed(state, heading_delta, measured_velocity, ref_us)
+            queue.append((int(np.sign(heading_delta)), "heading", *heading_seed))
 
         def enqueue(side, mode):
             key = (side, mode)
@@ -548,7 +605,7 @@ class neupan(torch.nn.Module):
                 queue.append((side, mode, seed_s, seed_u, seed_ref, seed_speed))
 
         initial_mode = "reverse" if reverse_first else "forward"
-        if previous_side in (-1, 1) and self.preferred_avoidance_mode is not None:
+        if previous_side in (-1, 1) and self.preferred_avoidance_mode in ("forward", "reverse", "turn", "retreat"):
             initial_mode = self.preferred_avoidance_mode
         if explore:
             # Compare both initial longitudinal directions in the same solve.
@@ -590,9 +647,13 @@ class neupan(torch.nn.Module):
         useful_progress = min(footprint_width, route_length * 0.25)
         index = 0
         fallback_added = False
+        try_opposite_heading = (obstacle is not None and heading_delta is not None
+                                and abs(heading_delta) >= np.pi - 0.1)
+        heading_goal = None if heading_delta is None else float(state[2, 0]) + heading_delta
         while index < len(queue):
             side, mode, seed_s, seed_u, seed_ref, seed_speed = queue[index]
             index += 1
+            result_candidate = None
             try:
                 result = self.pan(np_to_tensor(seed_s), np_to_tensor(seed_u),
                                   np_to_tensor(seed_ref), np_to_tensor(seed_speed),
@@ -621,7 +682,7 @@ class neupan(torch.nn.Module):
                                 point_scope=None if full_scope is None else full_scope[possible])
                             feasible = bool(self._candidate_feasibility(exact)[0])
                             minimum = min(minimum,float(np.min(exact)))
-                    if np.isfinite(cost) and np.isfinite(minimum):
+                    if np.isfinite(cost) and not np.isnan(minimum):
                         linearization_error = float(np.max(np.linalg.norm(
                             rollout[:2] - planned_np[:2], axis=0)))
                         # Expose the dynamically rolled trajectory that was
@@ -631,7 +692,7 @@ class neupan(torch.nn.Module):
                         step_bound = np.asarray(self.robot.acce_bound).reshape(2)
                         first_effort = float(np.max(np.abs(control_np[:, 0]) /
                                                     np.maximum(step_bound, 1e-9)))
-                        candidates.append(dict(side=side, mode=mode, result=evaluated_result,
+                        result_candidate = dict(side=side, mode=mode, result=evaluated_result,
                             cost=cost, minimum=minimum, obstacle_cost=obstacle_cost,
                             feasible=feasible, escaping=escaping, initial_minimum=initial_minimum,
                             initial_penetration=initial_penetration, final_penetration=final_penetration,
@@ -640,9 +701,29 @@ class neupan(torch.nn.Module):
                             dune_min=self.pan.dune_layer.min_distance,
                             dune_points=self.pan.dune_layer.obstacle_points,
                             nrmp_points=self.pan.nrmp_layer.obstacle_points,
-                            nom_values=self.pan.current_nom_values))
+                            nom_values=self.pan.current_nom_values)
+                        if heading_goal is not None:
+                            error = np.arctan2(np.sin(heading_goal - rollout[2]),
+                                               np.cos(heading_goal - rollout[2]))
+                            result_candidate["heading_progress"] = float(abs(error[0]) - abs(error[-1]))
+                        candidates.append(result_candidate)
             except SolverError as error:
                 last_error = error
+            if mode == "heading" and try_opposite_heading:
+                # Near a half turn, both directions approach the same yaw.
+                # Try the other only if the first cannot make progress.
+                try_opposite_heading = False
+                # Optimizing around a blocked sweep can make the first
+                # candidate feasible by moving sideways or retreating. A
+                # different turn direction may still fit at this position.
+                translation = (0.0 if result_candidate is None else float(np.max(
+                    np.linalg.norm(rollout[:2] - seed_s[:2], axis=0))))
+                if (result_candidate is None or not result_candidate["feasible"] or
+                        result_candidate["heading_progress"] <= self.ipath.yaw_arrive_threshold or
+                        translation > self.ipath.arrive_threshold):
+                    alternate_delta = heading_delta - np.copysign(2 * np.pi, heading_delta)
+                    alternate_seed = self._heading_seed(state, alternate_delta, measured_velocity, ref_us)
+                    queue.insert(index, (-side, "heading", *alternate_seed))
             # If the nominal solution already meets the configured desired
             # clearance and advances, extra seed solves cannot improve basic
             # feasibility. Avoid spending the freshness budget on redundant
@@ -654,12 +735,12 @@ class neupan(torch.nn.Module):
                         nominal_candidate["minimum"] >= desired and
                         nominal_candidate["progress"] >= useful_progress and
                         nominal_candidate["first_effort"] > 0.05):
-                    queue = queue[:1]
+                    queue = queue[:2] if heading_delta is not None else queue[:1]
                     explore = False
             # A reference may appear clear while its dynamically feasible
             # rollout approaches an obstacle. Also try alternate seeds after
             # a failed nominal solve instead of immediately aborting.
-            if not explore and index == len(queue):
+            if obstacle is not None and not explore and index == len(queue):
                 explore = (not candidates or candidates[-1]["minimum"] < 0.0)
             # A trajectory that merely waits in front of the obstacle is not
             # a useful bypass. Try alternative seeds if every feasible candidate
@@ -687,14 +768,38 @@ class neupan(torch.nn.Module):
                        if candidate["progress"] >= progress_goal and candidate["first_effort"] > 0.05] if explore else []
         moving = [candidate for candidate in nonoverlap if candidate["first_effort"] > 0.05]
         pool = progressing or moving or nonoverlap or candidates
-        best = min(pool, key=lambda candidate: candidate["cost"])
+        if heading_delta is not None and nonoverlap:
+            # A stopped rotation is not useful if a feasible turn or bypass
+            # measurably improves the pose within the same horizon.
+            advancing = [candidate for candidate in moving
+                         if (candidate["heading_progress"] > self.ipath.yaw_arrive_threshold or
+                             candidate["progress"] >= useful_progress > 0.0)]
+            pool = advancing or moving or nonoverlap
+
+            def heading_cost(candidate):
+                trajectory = tensor_to_np(candidate["result"][0])
+                error = np.arctan2(np.sin(heading_goal - trajectory[2]),
+                                   np.cos(heading_goal - trajectory[2]))
+                translation = trajectory[:2] - state[:2]
+                controls = tensor_to_np(candidate["result"][1])
+                previous = (controls[:, :1] if measured_velocity is None else
+                            np.asarray(measured_velocity).reshape(2, 1))
+                continuity = self.robot.smooth_weight * np.square(np.diff(np.hstack((previous, controls)), axis=1)).sum()
+                return float(np.square(error).sum() + 4.0 * np.square(translation).sum()
+                             + candidate["obstacle_cost"] + continuity)
+            best = min(pool, key=heading_cost)
+        else:
+            best = min(pool, key=lambda candidate: candidate["cost"])
         previous_matches = [candidate for candidate in pool
                             if candidate["side"] == previous_side and candidate["side"] != 0
                             and candidate["mode"] == self.preferred_avoidance_mode]
         previous = min(previous_matches, key=lambda candidate: candidate["cost"], default=None)
-        if previous is not None and previous["cost"] <= best["cost"] + abs(best["cost"]) * 0.1:
+        if heading_delta is None and previous is not None and previous["cost"] <= best["cost"] + abs(best["cost"]) * 0.1:
             best = previous
-        if best["side"]:
+        if heading_delta is not None and best["mode"] == "heading" and best["feasible"]:
+            self.preferred_avoidance_side = best["side"]
+            self.preferred_avoidance_mode = "heading"
+        elif best["side"] and best["mode"] != "heading":
             self.preferred_avoidance_side = best["side"]
             self.preferred_avoidance_mode = best["mode"]
         elif not explore:
@@ -711,10 +816,11 @@ class neupan(torch.nn.Module):
         self.pan.current_nom_values = best["nom_values"]
         self.info["avoidance_candidates"] = [
             dict(side=c["side"], seed_mode=c["mode"], cost=c["cost"],
-                 min_distance=c["minimum"], obstacle_cost=c["obstacle_cost"],
-                 feasible=c["feasible"], escaping=c["escaping"], initial_minimum=c["initial_minimum"],
+                 min_distance=c["minimum"] if np.isfinite(c["minimum"]) else None, obstacle_cost=c["obstacle_cost"],
+                 feasible=c["feasible"], escaping=c["escaping"], initial_minimum=c["initial_minimum"] if np.isfinite(c["initial_minimum"]) else None,
                  initial_penetration=c["initial_penetration"], final_penetration=c["final_penetration"],
-                 progress=c["progress"], first_effort=c["first_effort"],
+                 progress=c["progress"], heading_progress_rad=c.get("heading_progress"),
+                 first_effort=c["first_effort"],
                  linearization_error=c["linearization_error"], selected=c is best)
             for c in candidates]
         self.info["avoidance_side"] = best["side"]

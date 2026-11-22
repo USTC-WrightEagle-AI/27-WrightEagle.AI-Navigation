@@ -58,6 +58,7 @@ class InitialPath:
         self.ind_range = kwargs.get("ind_range", 10)
         self.arrive_index_threshold = kwargs.get("arrive_index_threshold", 1)
         self.arrive_flag = False
+        self.yaw_arrive_threshold = 0.05
 
         self.cg = curve_generator()
         # initial path and gear
@@ -66,7 +67,7 @@ class InitialPath:
         
 
     def generate_nom_ref_state(self, state: np.ndarray, cur_vel_array: np.ndarray,
-                               ref_speed: float):
+                               ref_speed: float, measured_velocity=None):
         """
         state: current state of the robot, shape (3, 1)
         cur_vel_array: current velocity array of the robot, shape (2, T)
@@ -83,6 +84,11 @@ class InitialPath:
 
         assert self.cur_point.shape[0] >= 4
         gear_list = [self.cur_point[-1, 0]] * self.T
+        started_rotation = self._is_rotation(ref_index)
+        if started_rotation:
+            ref_state[2, 0] = state[2, 0]
+        angular_speed = float(cur_vel_array[1, 0] if measured_velocity is None
+                              else np.asarray(measured_velocity).reshape(-1)[1])
 
         for t in range(self.T):
             pre_state = self.motion_predict_model(
@@ -91,13 +97,47 @@ class InitialPath:
             state_pre_list.append(pre_state)
 
             ref_speed_forward = speed_profile[t] * self.dt
-            if ref_speed_forward > 0.0:
+            if self._is_rotation(ref_index):
+                angular_limit = float(np.asarray(self.robot.max_speed).reshape(-1)[1])
+                angular_step = float(np.asarray(self.robot.acce_bound).reshape(-1)[1])
+                target = float(self.cur_curve[ref_index + 1][2, 0])
+                delta = self._angle_delta(float(self.cur_curve[ref_index][2, 0]), target)
+                remaining = delta - self._angle_delta(float(self.cur_curve[ref_index][2, 0]), float(ref_state[2, 0]))
+                direction = np.sign(delta)
+                # acce_bound is the per-step velocity change used by NRMP.
+                braking_distance = abs(remaining)
+                lookahead = ref_index + 1
+                while self._is_rotation(lookahead):
+                    next_delta = self._angle_delta(float(self.cur_curve[lookahead][2, 0]),
+                                                   float(self.cur_curve[lookahead + 1][2, 0]))
+                    if np.sign(next_delta) != direction:
+                        break
+                    braking_distance += abs(next_delta)
+                    lookahead += 1
+                braking_speed = math.sqrt(max(0.0, 2 * angular_step / self.dt * braking_distance))
+                desired = direction * min(angular_limit, braking_speed)
+                angular_speed = float(np.clip(desired, angular_speed - angular_step, angular_speed + angular_step))
+                advance = angular_speed * self.dt
+                if direction * advance >= abs(remaining):
+                    ref_state = self.cur_curve[ref_index + 1][0:3].copy()
+                    ref_index += 1
+                    if not self._is_rotation(ref_index):
+                        angular_speed = 0.0
+                else:
+                    ref_state = ref_state.copy()
+                    ref_state[2, 0] += advance
+                gear_list[t] = 0
+            elif started_rotation:
+                # Hold the end of the turn until measured progress reaches it.
+                # Translation is introduced on the next tracking cycle.
+                gear_list[t] = 0
+            elif ref_speed_forward > 0.0:
                 # Preserve fractional waypoint progress. Integer truncation
                 # quantized 1.0 m/s down to 0.8 m/s with 0.1 m waypoints.
                 ref_state, ref_index = self.find_interaction_point(
                     ref_state, ref_index, ref_speed_forward
                 )
-                if ref_index >= len(self.cur_curve) - 1:
+                if ref_index >= len(self.cur_curve) - 1 or self._is_rotation(ref_index):
                     gear_list[t] = 0
 
             diff = ref_state[2, 0] - pre_state[2, 0]
@@ -128,7 +168,12 @@ class InitialPath:
             path: list of points, each point is a numpy array of shape (4, 1)
         '''
 
-        self.initial_path = path
+        # An identical refresh must not discard already consumed segments.
+        if self.initial_path is not None and len(path) == len(self.initial_path) and all(
+                np.array_equal(a, b) for a, b in zip(path, self.initial_path)):
+            return
+        self.initial_path = [point.copy() for point in path]
+        self.arrive_flag = False
         self.interval = self.cal_average_interval(path)
         self.split_path_with_gear()
         self.curve_index = 0
@@ -157,6 +202,27 @@ class InitialPath:
 
         return dist_sum / (n - 1)
 
+    @staticmethod
+    def _angle_delta(start, end):
+        raw = end - start
+        delta = math.atan2(math.sin(raw), math.cos(raw))
+        # Preserve the sign of an explicitly directed half turn.
+        if abs(abs(delta) - math.pi) < 1e-9:
+            return math.copysign(math.pi, raw)
+        return delta
+
+    def _is_rotation(self, index):
+        if getattr(self.robot, "kinematics", "diff") != "diff" or index >= len(self.cur_curve) - 1:
+            return False
+        a, b = self.cur_curve[index:index + 2]
+        return self._rotation_edge(a, b)
+
+    def _rotation_edge(self, a, b):
+        if getattr(self.robot, "kinematics", "diff") != "diff":
+            return False
+        return (np.linalg.norm(a[:2] - b[:2]) <= 1e-3 and
+                abs(self._angle_delta(float(a[2, 0]), float(b[2, 0]))) > 1e-6)
+
     def closest_point(self, state, threshold=0.1, ind_range=10):
 
         min_dis = inf
@@ -166,6 +232,9 @@ class InitialPath:
         end = min(cur_index + ind_range, len(self.cur_curve))
 
         for index in range(start, end):
+            # Never search past an unconsumed stationary turn.
+            if index > start and self._is_rotation(index - 1):
+                break
             dis = distance(state[0:2], self.cur_curve[index][0:2])
 
             if dis < min_dis:
@@ -174,6 +243,17 @@ class InitialPath:
                 if dis < threshold:
                     break
 
+        while self._is_rotation(self.point_index):
+            a, b = self.cur_curve[self.point_index:self.point_index + 2]
+            if np.linalg.norm(state[:2] - a[:2]) >= threshold:
+                break
+            delta = self._angle_delta(float(a[2, 0]), float(b[2, 0]))
+            progress = self._angle_delta(float(a[2, 0]), float(state[2, 0]))
+            if (abs(self._angle_delta(float(state[2, 0]), float(b[2, 0]))) <= self.yaw_arrive_threshold
+                    or np.sign(delta) * progress >= abs(delta)):
+                self.point_index += 1
+            else:
+                break
         return min_dis
 
     def find_interaction_point(self, ref_state, ref_index, length):
@@ -183,11 +263,12 @@ class InitialPath:
         while True:
 
             if ref_index > len(self.cur_curve) - 2:
-                end_point = self.cur_curve[-1]
+                end_point = self.cur_curve[-1][0:3].copy()
                 end_point[2] = WrapToPi(end_point[2])
+                return end_point, ref_index
 
-                return end_point[0:3], ref_index
-
+            if self._is_rotation(ref_index):
+                return self.cur_curve[ref_index][0:3].copy(), ref_index
             cur_point = self.cur_curve[ref_index]
             next_point = self.cur_curve[ref_index + 1]
             segment = [np.squeeze(cur_point[0:2]), np.squeeze(next_point[0:2])]
@@ -280,10 +361,11 @@ class InitialPath:
         final_point = self.cur_curve[-1][0:2]
         arrive_distance = np.linalg.norm(state[0:2] - final_point)
 
-        return(
-            arrive_distance < arrive_threshold
-            and self.point_index >= (len(self.cur_curve) - arrive_index_threshold - 2)
-        )
+        pending_rotation = any(self._is_rotation(i) for i in range(self.point_index, len(self.cur_curve) - 1))
+        final_yaw_ok = (getattr(self.robot, "kinematics", "diff") != "diff" or self.curve_index + 1 < self.curve_number or
+                        abs(self._angle_delta(float(state[2, 0]), float(self.cur_curve[-1][2, 0]))) <= self.yaw_arrive_threshold)
+        return (arrive_distance < arrive_threshold and not pending_rotation and final_yaw_ok
+                and self.point_index >= (len(self.cur_curve) - arrive_index_threshold - 2))
 
     def split_path_with_gear(self):
         """
@@ -299,10 +381,18 @@ class InitialPath:
 
         for point in self.initial_path:
             if point[-1] != current_gear:
+                # Retain a stationary turn that crosses a gear boundary.
+                if current_curve and self._rotation_edge(current_curve[-1], point):
+                    boundary = point.copy()
+                    boundary[-1] = current_gear
+                    current_curve.append(boundary)
                 self.curve_list.append(current_curve)
                 current_curve = []
                 current_gear = point[-1]
 
+            # Exact duplicate samples do not interrupt a continuous turn.
+            if current_curve and np.array_equal(current_curve[-1], point):
+                continue
             current_curve.append(point)
 
         # Append the last curve

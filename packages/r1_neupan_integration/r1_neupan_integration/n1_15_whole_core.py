@@ -1090,8 +1090,14 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                 # obstacle-dependent optimizer state below.
                 previous_velocity = (np.asarray(planner.cur_vel_array).copy()
                                      if same_goal else None)
+                # A version bump with identical geometry must retain progress.
+                previous_path = _planner_path_matrix(planner)
+                same_path = same_goal and np.array_equal(previous_path, next_path)
+                previous_progress = (planner.ipath.curve_index, planner.ipath.point_index) if same_path else None
                 _set_path(planner, next_path)
                 planner.reset()
+                if previous_progress is not None:
+                    planner.ipath.curve_index, planner.ipath.point_index = previous_progress
                 if (previous_velocity is not None and
                         previous_velocity.shape == planner.cur_vel_array.shape and
                         np.isfinite(previous_velocity).all()):
