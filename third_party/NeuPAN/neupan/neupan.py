@@ -724,6 +724,17 @@ class neupan(torch.nn.Module):
                     alternate_delta = heading_delta - np.copysign(2 * np.pi, heading_delta)
                     alternate_seed = self._heading_seed(state, alternate_delta, measured_velocity, ref_us)
                     queue.insert(index, (-side, "heading", *alternate_seed))
+            # A useful, clear turn and the nominal solve are enough for this
+            # cycle. Save the articulated-geometry budget for the next scan
+            # instead of solving translation bypasses after a successful turn.
+            if (mode == "heading" and getattr(self.pan, "dynamic_geometry", None) is not None and
+                    result_candidate is not None and result_candidate["feasible"] and
+                    not result_candidate["escaping"] and
+                    result_candidate["heading_progress"] > self.ipath.yaw_arrive_threshold and
+                    result_candidate["first_effort"] > 0.05 and
+                    (index == len(queue) or queue[index][1] != "heading")):
+                queue = queue[:index]
+                explore = False
             # If the nominal solution already meets the configured desired
             # clearance and advances, extra seed solves cannot improve basic
             # feasibility. Avoid spending the freshness budget on redundant
