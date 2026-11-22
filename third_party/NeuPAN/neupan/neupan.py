@@ -1079,10 +1079,17 @@ class neupan(torch.nn.Module):
                 else:
                     enqueue(side, "forward")
                     enqueue(side, "reverse")
+        cached_seed = (self.last_valid_avoidance_seed
+                       if articulated and route_mode and full_points is not None else None)
+        cached_route = cached_seed if route_blocked else None
+        if cached_route is not None:
+            enqueue(*cached_route)
+            queue.insert(0, queue.pop())
+            initial_seeds = [seed for seed in initial_seeds if seed not in seen]
         # Re-solve the last selected avoidance hypothesis first on a new scan.
         # It is still checked against the current full geometry below.
         if articulated and explore and heading_delta is None and previous_side in (-1, 1) and self.preferred_avoidance_mode in ("forward", "reverse", "turn", "retreat"):
-            if not route_mode or self.preferred_avoidance_mode == "forward":
+            if (not route_mode or self.preferred_avoidance_mode == "forward") and cached_route is None:
                 enqueue(previous_side, self.preferred_avoidance_mode)
                 queue.insert(1 if route_mode else 0, queue.pop())
                 initial_seeds = [seed for seed in initial_seeds if seed not in seen]
@@ -1124,9 +1131,25 @@ class neupan(torch.nn.Module):
             # A composite seed can already contain the return to forward travel.
             # Try it after the plain bypass hypotheses when those fail to pass.
             retreat_sides = sides if articulated else (first_side, -first_side)
-            initial_seeds.extend((side, "reverse") for side in retreat_sides)
+            composite_seeds = [(side, "reverse") for side in retreat_sides]
+            if articulated and baseline <= 0.:
+                # A startup overlap prevents a straight departure. A seed
+                # that starts by making room also tests the return to travel.
+                initial_seeds = composite_seeds + initial_seeds
+            else:
+                initial_seeds.extend(composite_seeds)
         index = 0
         fallback_added = False
+        if cached_route is not None:
+            # Rotate one untried bypass hypothesis per frame. The next scan
+            # revisits the search with fresh geometry if this one cannot pass.
+            alternatives = list(dict.fromkeys(initial_seeds + fallbacks))
+            alternatives = [seed for seed in alternatives if seed not in seen]
+            if alternatives:
+                initial_seeds = [alternatives[self.candidate_search_cursor % len(alternatives)]]
+            else:
+                initial_seeds = []
+            fallback_added = True
         try_opposite_heading = (obstacle is not None and heading_delta is not None
                                 and abs(heading_delta) >= np.pi - 0.1)
         heading_goal = None if heading_delta is None else float(state[2, 0]) + heading_delta
@@ -1153,11 +1176,13 @@ class neupan(torch.nn.Module):
                      initial_penetration, final_penetration) = self._candidate_cost(
                         state, rollout, control_np, ref_s, ref_us, points, velocities, measured_velocity, point_heights, point_scope, point_indices, witness)
                     geometry = getattr(self.pan, "dynamic_geometry", None)
+                    full_sweep_checked = False
                     if geometry is not None and feasible and full_points is not None:
                         dense = self._rollout_controls(state, control_np, subdivisions=3)
                         exact = self._sweep_distances(
                             dense, full_points, full_velocities, full_heights, full_scope,
                             np.arange(dense.shape[1]) * self.dt / 3, witness_out=witness)
+                        full_sweep_checked = True
                         if exact is not None:
                             (feasible, escaping, initial_minimum, initial_penetration,
                              final_penetration) = self._candidate_feasibility(exact)
@@ -1174,7 +1199,7 @@ class neupan(torch.nn.Module):
                                                     np.maximum(step_bound, 1e-9)))
                         result_candidate = dict(side=side, mode=mode, result=evaluated_result,
                             cost=cost, minimum=minimum, obstacle_cost=obstacle_cost, conflict_witness=witness or None,
-                            feasible=feasible, escaping=escaping, initial_minimum=initial_minimum,
+                            feasible=feasible, full_sweep_checked=full_sweep_checked, escaping=escaping, initial_minimum=initial_minimum,
                             initial_penetration=initial_penetration, final_penetration=final_penetration,
                             progress=progress, first_effort=first_effort,
                             linearization_error=linearization_error,
@@ -1218,6 +1243,19 @@ class neupan(torch.nn.Module):
                     (index == len(queue) or queue[index][1] != "heading")):
                 queue = queue[:index]
                 explore = False
+            if (route_mode and mode is None and not route_blocked and cached_seed is not None
+                    and cached_seed not in seen and reference_clearance < desired
+                    and result_candidate is not None and not result_candidate["feasible"]):
+                # The geometric reference can fit while a dynamically reachable
+                # trajectory toward it overlaps. Re-test the last bypass now
+                # that the current rollout, rather than past preference, failed.
+                route_blocked = True
+                explore = True
+                baseline = self._forward_reach(
+                    state, route_end, route_sign, route_direction, speed, *scene)
+                cached_route = cached_seed
+                enqueue(*cached_route)
+                queue.insert(index, queue.pop())
             # If the nominal solution already meets the configured desired
             # clearance and advances, extra seed solves cannot improve basic
             # feasibility. Avoid spending the freshness budget on redundant
@@ -1248,7 +1286,13 @@ class neupan(torch.nn.Module):
             viable_progress = any(c["feasible"] and c["progress"] >= search_progress
                                   and c["first_effort"] > 0.05 and not c.get("opposes_route", False)
                                   for c in candidates)
-            if (articulated and heading_delta is None and index == 1 and mode is not None
+            if (cached_route == (side, mode) and result_candidate is not None
+                    and result_candidate["full_sweep_checked"] and result_candidate["feasible"]
+                    and baseline is not None and result_candidate["progress"] > baseline + 1e-5
+                    and result_candidate["first_effort"] > 0.05):
+                explore = False
+                break
+            if (articulated and not route_mode and heading_delta is None and index == 1 and mode is not None
                     and result_candidate is not None and result_candidate["feasible"]
                     and result_candidate["progress"] >= useful_progress
                     and result_candidate["first_effort"] > 0.05):

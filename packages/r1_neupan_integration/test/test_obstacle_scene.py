@@ -76,8 +76,12 @@ def test_future_arm_height_and_unknown_motion_preserve_observations():
     base=[[-.3,-.2],[.3,-.2],[.3,.2],[-.3,.2]]
     arm=dict(polygon_xy=[[.4,.4],[.7,.4],[.7,.6],[.4,.6]],z_min=1.,z_max=1.2,uncertainty_rate_mps=.2)
     cloud=np.array([[1.,1.],[.5,.5],[1.45,1.9]])
-    points,_,_,_=assemble_scene(np.empty((2,0)),cloud,arm_geometry=DynamicGeometry([base,arm]),horizon_sec=1.5)
+    counts = []
+    points, _, _, _ = assemble_scene(
+        np.empty((2,0)), cloud, arm_geometry=DynamicGeometry([base,arm]),
+        horizon_sec=1.5, source_counts=counts)
     assert points.shape[1] == 1
+    assert counts == [0, 1, 0]
     arm["uncertainty_rate_mps"]=None
     points,_,_,_=assemble_scene(np.empty((2,0)),cloud,arm_geometry=DynamicGeometry([base,arm]),horizon_sec=1.5)
     assert points.shape[1] == 2

@@ -564,6 +564,7 @@ def test_clear_original_route_beats_cached_reverse_detour():
     core.set_dynamic_geometry([[[.49, -.40], [.70, -.40], [.70, -.31], [.49, -.31]]])
     core.preferred_avoidance_side = -1
     core.preferred_avoidance_mode = 'reverse'
+    core.last_valid_avoidance_seed = (-1, 'reverse')
     x = np.linspace(.58, 2.35, 14)
     points = np.vstack((np.r_[x, x + .19], np.r_[np.full_like(x, .58), np.full_like(x, -.70)]))
     state = np.zeros((3, 1))
@@ -581,6 +582,7 @@ def test_articulated_corridor_follows_the_route_through_replanning():
     core.set_dynamic_geometry([[[.49, -.40], [.70, -.40], [.70, -.31], [.49, -.31]]])
     core.preferred_avoidance_side = -1
     core.preferred_avoidance_mode = 'reverse'
+    core.last_valid_avoidance_seed = (-1, 'reverse')
     x = np.linspace(.58, 2.35, 14)
     points = np.vstack((np.r_[x, x + .19], np.r_[np.full_like(x, .58), np.full_like(x, -.70)]))
     state = np.zeros((3, 1))
