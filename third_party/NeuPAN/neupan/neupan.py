@@ -29,6 +29,19 @@ import torch
 from neupan.configuration import np_to_tensor, tensor_to_np, to_device
 from math import cos, sin
 
+def _control_sequences(controls):
+    return [[int(np.sign(value)) for value in row if abs(value) > 0.02]
+            for row in controls[:, :3]]
+
+
+def _continuity_penalty(controls, intent, margin):
+    sequences = _control_sequences(controls)
+    reversals = sum(bool(seq) and old != 0 and seq[0] != old
+                    for old, seq in zip(intent, sequences))
+    switches = sum(sum(a != b for a, b in zip(seq, seq[1:])) for seq in sequences)
+    return margin * (reversals + 0.25 * switches)
+
+
 class neupan(torch.nn.Module):
 
     """
@@ -86,6 +99,8 @@ class neupan(torch.nn.Module):
         self.candidate_avoidance_enabled = bool(pan_kwargs.get("candidate_avoidance_enabled", False))
         self.preferred_avoidance_side = 0
         self.preferred_avoidance_mode = None
+        self.last_valid_avoidance_seed = None
+        self.motion_intent = [0, 0]
         self.candidate_search_cursor = 0
         self.info = {"stop": False, "arrive": False, "collision": False}
 
@@ -607,10 +622,12 @@ class neupan(torch.nn.Module):
         initial_mode = "reverse" if reverse_first else "forward"
         if previous_side in (-1, 1) and self.preferred_avoidance_mode in ("forward", "reverse", "turn", "retreat"):
             initial_mode = self.preferred_avoidance_mode
+        articulated = getattr(self.pan, "dynamic_geometry", None) is not None
+        initial_seeds = []
         if explore:
-            # Compare both initial longitudinal directions in the same solve.
+            # Prepare both longitudinal directions; solve them only as needed.
             # The execution gear is not evidence that a direction is blocked.
-            if getattr(self.pan, "dynamic_geometry", None) is not None:
+            if articulated:
                 # Explore one side per cycle for the larger articulated
                 # geometry. Choose the side away from the most relevant
                 # observed return; the rotating fallback explores the other
@@ -628,8 +645,29 @@ class neupan(torch.nn.Module):
             else:
                 sides = ((previous_side,) if previous_side in (-1, 1) else (1, -1))
             for side in sides:
-                enqueue(side, "forward")
-                enqueue(side, "reverse")
+                if articulated:
+                    initial_seeds.extend(((side, "forward"), (side, "reverse")))
+                else:
+                    enqueue(side, "forward")
+                    enqueue(side, "reverse")
+        # Re-solve the last selected avoidance hypothesis first on a new scan.
+        # It is still checked against the current full geometry below.
+        if articulated and explore and heading_delta is None and previous_side in (-1, 1) and self.preferred_avoidance_mode in ("forward", "reverse", "turn", "retreat"):
+            enqueue(previous_side, self.preferred_avoidance_mode)
+            queue.insert(0, queue.pop())
+            initial_seeds = [seed for seed in initial_seeds if seed not in seen]
+        elif articulated and heading_delta is not None:
+            # A useful heading hypothesis can avoid a separate nominal solve.
+            queue.insert(0, queue.pop(1))
+            cached = self.last_valid_avoidance_seed
+            if explore and cached is not None:
+                enqueue(*cached)
+                # Re-evaluate the chosen escape before replacing it with a
+                # different initial direction. Each new scan must still
+                # prove that the escape reduces overlap or advances the turn.
+                keep_escape = (self.preferred_avoidance_side, self.preferred_avoidance_mode) == cached
+                queue.insert(0 if keep_escape else 1, queue.pop())
+                initial_seeds = [seed for seed in initial_seeds if seed not in seen]
         # Try the other seed direction or bypass side when the first choice
         # is not feasible. These are optimization initializations only.
         first_side = previous_side if previous_side in (-1, 1) else 1
@@ -670,7 +708,7 @@ class neupan(torch.nn.Module):
                         state, rollout, control_np, ref_s, ref_us, points, velocities, measured_velocity, point_heights, point_scope)
                     geometry = getattr(self.pan, "dynamic_geometry", None)
                     if (geometry is not None and feasible and velocities is None and
-                            full_points is not None and full_points.shape[1] > points.shape[1]):
+                            full_points is not None and full_points.shape[1] > 0):
                         dense = self._rollout_controls(state, control_np, subdivisions=3)
                         possible = geometry.trajectory_collision_candidates(
                             dense, full_points, point_heights=full_heights, point_scope=full_scope,
@@ -680,7 +718,8 @@ class neupan(torch.nn.Module):
                                 dense,full_points[:,possible],sample_dt=self.dt/3,
                                 point_heights=None if full_heights is None else full_heights[possible],
                                 point_scope=None if full_scope is None else full_scope[possible])
-                            feasible = bool(self._candidate_feasibility(exact)[0])
+                            (feasible, escaping, initial_minimum, initial_penetration,
+                             final_penetration) = self._candidate_feasibility(exact)
                             minimum = min(minimum,float(np.min(exact)))
                     if np.isfinite(cost) and not np.isnan(minimum):
                         linearization_error = float(np.max(np.linalg.norm(
@@ -727,7 +766,7 @@ class neupan(torch.nn.Module):
             # A useful, clear turn and the nominal solve are enough for this
             # cycle. Save the articulated-geometry budget for the next scan
             # instead of solving translation bypasses after a successful turn.
-            if (mode == "heading" and getattr(self.pan, "dynamic_geometry", None) is not None and
+            if (mode == "heading" and articulated and
                     result_candidate is not None and result_candidate["feasible"] and
                     not result_candidate["escaping"] and
                     result_candidate["heading_progress"] > self.ipath.yaw_arrive_threshold and
@@ -739,7 +778,7 @@ class neupan(torch.nn.Module):
             # clearance and advances, extra seed solves cannot improve basic
             # feasibility. Avoid spending the freshness budget on redundant
             # candidates; a later scan can request alternatives again.
-            if index == 1 and candidates:
+            if index == 1 and mode is None and candidates:
                 nominal_candidate = candidates[-1]
                 desired = float(self.pan.nrmp_layer.d_min.detach().cpu().item())
                 if (nominal_candidate["feasible"] and
@@ -758,7 +797,21 @@ class neupan(torch.nn.Module):
             # makes little progress along the original route horizon.
             viable_progress = any(c["feasible"] and c["progress"] >= useful_progress
                                   and c["first_effort"] > 0.05 for c in candidates)
-            if explore and index == len(queue) and not viable_progress and not fallback_added:
+            if (articulated and heading_delta is None and index == 1 and mode is not None
+                    and result_candidate is not None and result_candidate["feasible"]
+                    and result_candidate["progress"] >= useful_progress
+                    and result_candidate["first_effort"] > 0.05):
+                queue = queue[:index]
+            if (articulated and heading_delta is not None and mode not in (None, "heading")
+                    and result_candidate is not None and result_candidate["feasible"]
+                    and result_candidate["first_effort"] > 0.05
+                    and (result_candidate["heading_progress"] > self.ipath.yaw_arrive_threshold
+                         or result_candidate["progress"] >= useful_progress > 0.0)):
+                queue = queue[:index]
+            if explore and index == len(queue) and not viable_progress and initial_seeds:
+                seed_side, seed_mode = initial_seeds.pop(0)
+                enqueue(seed_side, seed_mode)
+            elif explore and index == len(queue) and not viable_progress and not fallback_added:
                 # Keep planning within the command freshness window. Search
                 # one additional hypothesis per cycle and rotate alternatives
                 # across cycles rather than blocking on every possible seed.
@@ -798,21 +851,36 @@ class neupan(torch.nn.Module):
                 continuity = self.robot.smooth_weight * np.square(np.diff(np.hstack((previous, controls)), axis=1)).sum()
                 return float(np.square(error).sum() + 4.0 * np.square(translation).sum()
                              + candidate["obstacle_cost"] + continuity)
-            best = min(pool, key=heading_cost)
+            base_cost = heading_cost
         else:
-            best = min(pool, key=lambda candidate: candidate["cost"])
-        previous_matches = [candidate for candidate in pool
-                            if candidate["side"] == previous_side and candidate["side"] != 0
-                            and candidate["mode"] == self.preferred_avoidance_mode]
-        previous = min(previous_matches, key=lambda candidate: candidate["cost"], default=None)
-        if heading_delta is None and previous is not None and previous["cost"] <= best["cost"] + abs(best["cost"]) * 0.1:
-            best = previous
+            base_cost = lambda candidate: candidate["cost"]
+        # Use the optimizer's controls, not the seed name: seeds can converge
+        # to a different motion. Ignore tiny measured jitter near rest.
+        def control_signs(candidate):
+            return _control_sequences(tensor_to_np(candidate["result"][1]))
+        intent = list(self.motion_intent)
+        if measured_velocity is not None:
+            measured_controls = np.asarray(measured_velocity).reshape(2)
+            for axis, threshold in enumerate((0.08, 0.12)):
+                if abs(measured_controls[axis]) >= threshold:
+                    intent[axis] = int(np.sign(measured_controls[axis]))
+        raw_best = min(pool, key=base_cost)
+        margin = max(0.1, abs(base_cost(raw_best)) * 0.1)
+        def continuity_cost(candidate):
+            controls = tensor_to_np(candidate["result"][1])
+            return base_cost(candidate) + _continuity_penalty(controls, intent, margin)
+        best = min(pool, key=continuity_cost)
+        if best["feasible"]:
+            sequences = control_signs(best)
+            self.motion_intent = [seq[0] if seq else old for seq, old in zip(sequences, intent)]
         if heading_delta is not None and best["mode"] == "heading" and best["feasible"]:
             self.preferred_avoidance_side = best["side"]
             self.preferred_avoidance_mode = "heading"
         elif best["side"] and best["mode"] != "heading":
             self.preferred_avoidance_side = best["side"]
             self.preferred_avoidance_mode = best["mode"]
+            if best["feasible"]:
+                self.last_valid_avoidance_seed = (best["side"], best["mode"])
         elif not explore:
             self.preferred_avoidance_side = 0
             self.preferred_avoidance_mode = None
@@ -965,6 +1033,8 @@ class neupan(torch.nn.Module):
         self.cur_vel_array = np.zeros_like(self.cur_vel_array)
         self.preferred_avoidance_side = 0
         self.preferred_avoidance_mode = None
+        self.last_valid_avoidance_seed = None
+        self.motion_intent = [0, 0]
         self.candidate_search_cursor = 0
 
     def set_initial_path(self, path):

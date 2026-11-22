@@ -254,6 +254,8 @@ def test_planner_checkpoint_restores_avoidance_direction_and_search():
     core.preferred_avoidance_side = -1
     core.preferred_avoidance_mode = 'retreat'
     core.candidate_search_cursor = 3
+    core.motion_intent = [-1, 1]
+    core.last_valid_avoidance_seed = (-1, "retreat")
     core.cur_vel_array[:, 0] = [-.12, .2]
     snapshot = _planner_exact_state(core)
     core.reset()
@@ -261,6 +263,8 @@ def test_planner_checkpoint_restores_avoidance_direction_and_search():
     assert core.preferred_avoidance_side == -1
     assert core.preferred_avoidance_mode == 'retreat'
     assert core.candidate_search_cursor == 3
+    assert core.motion_intent == [-1, 1]
+    assert core.last_valid_avoidance_seed == (-1, "retreat")
     np.testing.assert_allclose(core.cur_vel_array[:, 0], [-.12, .2])
 
 def test_reverse_path_bypasses_obstacle_without_intersection():
@@ -533,3 +537,23 @@ def test_reverse_warm_start_can_recover_forward_and_compares_both_seeds():
     assert {"forward", "reverse"} <= modes
     assert not info["stop"]
     assert action[0,0] > 0, (action, info["avoidance_candidates"])
+
+
+def test_control_continuity_prefers_first_command_and_allows_necessary_reversal():
+    from neupan.neupan import _continuity_penalty
+    intent = [1, -1]
+    stable = np.array([[.08, .1, .1], [-.08, -.1, -.1]])
+    retreat_first = np.array([[-.075, .15, .2], [.075, -.15, -.2]])
+    assert 1.05 + _continuity_penalty(stable, intent, .1) < 1.0 + _continuity_penalty(retreat_first, intent, .1)
+    # When only the opposite direction is feasible, its finite penalty cannot veto it.
+    assert np.isfinite(_continuity_penalty(retreat_first, intent, .1))
+
+
+def test_route_refresh_accepts_resampling_but_detects_gear_change():
+    from r1_neupan_integration.n1_15_whole_core import _route_direction_matches
+    def path(xs, gears):
+        return np.array([xs, np.zeros(len(xs)), np.zeros(len(xs)), gears])
+    old = path([0, 1], [1, 1])
+    assert _route_direction_matches(old, path([0, .4, 1], [1, 1, 1]))
+    assert not _route_direction_matches(old, path([0, .4, 1], [-1, -1, -1]))
+    assert not _route_direction_matches(np.empty((0, 0)), old)

@@ -241,7 +241,7 @@ def _planner_exact_state(planner: Any) -> dict[str, Any]:
     return {
         "planner": _state_attrs(
             planner,
-            ("T", "dt", "ref_speed", "collision_threshold", "cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode", "candidate_search_cursor"),
+            ("T", "dt", "ref_speed", "collision_threshold", "cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode", "candidate_search_cursor", "last_valid_avoidance_seed", "motion_intent"),
         ),
         "ipath": _state_attrs(
             ipath,
@@ -259,7 +259,7 @@ def _planner_exact_state(planner: Any) -> dict[str, Any]:
         "dune": None if dune is None else _state_attrs(dune, ("obstacle_points", "min_distance")),
         "nrmp": None if nrmp is None else _state_attrs(nrmp, ("obstacle_points",)),
         "state_contract": {
-            "planner": ["cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode", "candidate_search_cursor"],
+            "planner": ["cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode", "candidate_search_cursor", "last_valid_avoidance_seed", "motion_intent"],
             "initial_path": [
                 "initial_path", "curve_list", "curve_index", "point_index",
                 "waypoints", "interval", "loop", "arrive_flag",
@@ -313,6 +313,10 @@ def _restore_planner_state(planner: Any, snapshot: dict[str, Any]) -> None:
         planner.preferred_avoidance_mode = planner_state["preferred_avoidance_mode"]
     if planner_state.get("candidate_search_cursor") is not None:
         planner.candidate_search_cursor = planner_state["candidate_search_cursor"]
+
+    for name in ("last_valid_avoidance_seed", "motion_intent"):
+        if name in planner_state:
+            setattr(planner, name, _as_numpy_tree(planner_state[name]))
 
     ipath_state = snapshot.get("ipath", {})
     for name in (
@@ -754,6 +758,20 @@ def _set_navigation_loop(planner: Any, loop: bool) -> None:
     planner.ipath.loop = bool(loop)
 
 
+def _route_direction_matches(old, new):
+    if old.shape[1] == 0 or new.shape[1] == 0:
+        return False
+    old_direction = old[:2, -1] - old[:2, 0]
+    new_direction = new[:2, -1] - new[:2, 0]
+    if np.dot(old_direction, new_direction) < 0:
+        return False
+    if old.shape[0] >= 4 and new.shape[0] >= 4:
+        def gears(path):
+            signs = np.sign(path[3])
+            return signs[np.r_[True, signs[1:] != signs[:-1]]]
+        return np.array_equal(gears(old), gears(new))
+    return True
+
 def _planner_path_matrix(planner: Any) -> np.ndarray:
     ipath = getattr(planner, "ipath", None)
     initial_path = getattr(ipath, "initial_path", None)
@@ -1082,16 +1100,22 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             same_goal = same_terminal_pose(active_goal_pose, next_goal_pose)
             if requested_path_version > path_version:
                 next_path = normalize_path_matrix(_unpack_array(request["path"]))
-                previous_side = getattr(planner, "preferred_avoidance_side", 0) if same_goal else 0
-                previous_cursor = getattr(planner, "candidate_search_cursor", 0) if same_goal else 0
-                previous_mode = getattr(planner, "preferred_avoidance_mode", None) if same_goal else None
+                previous_path = _planner_path_matrix(planner)
+                # A gear change or a reversed route is a new direction-bearing
+                # request even when the endpoint is unchanged.
+                same_direction = _route_direction_matches(previous_path, next_path)
+                retain_intent = same_goal and same_direction
+                previous_intent = list(getattr(planner, "motion_intent", [0, 0])) if retain_intent else [0, 0]
+                previous_seed = getattr(planner, "last_valid_avoidance_seed", None) if retain_intent else None
+                previous_side = getattr(planner, "preferred_avoidance_side", 0) if retain_intent else 0
+                previous_cursor = getattr(planner, "candidate_search_cursor", 0) if retain_intent else 0
+                previous_mode = getattr(planner, "preferred_avoidance_mode", None) if retain_intent else None
                 # A refreshed path to the same endpoint is not a new motion
                 # task. Retain the shifted velocity warm start, while clearing
                 # obstacle-dependent optimizer state below.
                 previous_velocity = (np.asarray(planner.cur_vel_array).copy()
-                                     if same_goal else None)
+                                     if retain_intent else None)
                 # A version bump with identical geometry must retain progress.
-                previous_path = _planner_path_matrix(planner)
                 same_path = same_goal and np.array_equal(previous_path, next_path)
                 previous_progress = (planner.ipath.curve_index, planner.ipath.point_index) if same_path else None
                 _set_path(planner, next_path)
@@ -1106,6 +1130,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     planner.preferred_avoidance_side = previous_side
                     planner.preferred_avoidance_mode = previous_mode
                     planner.candidate_search_cursor = previous_cursor
+                    planner.motion_intent = previous_intent
+                    planner.last_valid_avoidance_seed = previous_seed
                 planner.pan.current_nom_values = [None, None, None, None]
                 path_version = requested_path_version
             elif not same_goal:
