@@ -254,7 +254,8 @@ class neupan(torch.nn.Module):
                                   if explicit is not None else [])
             opt_state_tensor, opt_vel_tensor, opt_distance_tensor = self._solve_candidates(
                 state, nom_input_np, points, velocities, measured_velocity, point_heights, point_scope,
-                full_points, full_heights, full_scope, heading_delta=heading_delta)
+                full_points, full_heights, full_scope, heading_delta=heading_delta,
+                ordinary_translation=(explicit is None), full_velocities=full_velocities)
             if escape_diagnostics:
                 self.info['avoidance_candidates'][1:1] = escape_diagnostics
         else:
@@ -464,7 +465,7 @@ class neupan(torch.nn.Module):
         return (feasible, escaping, float(np.min(initial)),
                 float(penetration[0]), float(penetration[-1]))
 
-    def _sweep_distances(self, dense, points, velocities, point_heights, point_scope, times):
+    def _sweep_distances(self, dense, points, velocities, point_heights, point_scope, times, *, padding=0.0):
         if points is None or not points.shape[1]:
             return None
         selected = np.ones(points.shape[1], dtype=bool)
@@ -472,7 +473,7 @@ class neupan(torch.nn.Module):
         if geometry is not None and velocities is None:
             selected = geometry.trajectory_collision_candidates(
                 dense, points, point_heights=point_heights, point_scope=point_scope,
-                sample_times=times)
+                sample_times=times, padding=padding)
         if not np.any(selected):
             return None
         return self._candidate_distances(
@@ -816,9 +817,43 @@ class neupan(torch.nn.Module):
             candidate_speed = controls[0].copy()
         return self._rollout_controls(state, controls), controls, ref, candidate_speed
 
+    def _verified_route_tracking(self, state, candidate, ref_s, ref_us, measured_velocity,
+                                 points, velocities, point_heights, point_scope, desired):
+        """Check the fast path; failed checks leave all motion candidates available."""
+        if candidate["escaping"] or points is None:
+            return False
+        trajectory, controls = map(tensor_to_np, candidate["result"][:2])
+        direction = np.sign(ref_us[0])
+        if direction == 0 or np.any(direction * controls[0] < -1e-5):
+            return False
+        previous = (controls[:, :1] if measured_velocity is None else
+                    np.asarray(measured_velocity).reshape(2, 1))
+        changes = np.abs(np.diff(np.hstack((previous, controls)), axis=1))
+        if np.any(changes > np.asarray(self.robot.acce_bound).reshape(2, 1) + 1e-5):
+            return False
+
+        starts = ref_s[:2, :-1].T
+        segments = np.diff(ref_s[:2], axis=1).T
+        lengths = np.sum(segments * segments, axis=1)
+        offsets = trajectory[:2].T[:, None, :] - starts[None, :, :]
+        projection = np.clip(np.sum(offsets * segments, axis=2) /
+                             np.maximum(lengths, 1e-12), 0., 1.)
+        error = np.min(np.linalg.norm(offsets - projection[:, :, None] * segments, axis=2), axis=1)
+        tolerance = float(self.ipath.arrive_threshold)
+        if not (np.max(error) <= tolerance or
+                (error[0] > tolerance and error[-1] < error[0] and
+                 np.max(error) <= error[0] + tolerance)):
+            return False
+
+        dense = self._rollout_controls(state, controls, subdivisions=3)
+        times = np.arange(dense.shape[1]) * self.dt / 3
+        distances = self._sweep_distances(dense, points, velocities,
+                                          point_heights, point_scope, times, padding=desired)
+        return distances is None or float(np.min(distances)) >= desired
+
     def _solve_candidates(self, state, nominal, points, velocities, measured_velocity, point_heights=None,
                           point_scope=None, full_points=None, full_heights=None, full_scope=None,
-                          heading_delta=None):
+                          heading_delta=None, ordinary_translation=True, full_velocities=None):
         from diffcp.cone_program import SolverError
         nom_s, nom_u, ref_s, ref_us = nominal
         measured = None if measured_velocity is None else np_to_tensor(measured_velocity)
@@ -881,7 +916,7 @@ class neupan(torch.nn.Module):
         # It is still checked against the current full geometry below.
         if articulated and explore and heading_delta is None and previous_side in (-1, 1) and self.preferred_avoidance_mode in ("forward", "reverse", "turn", "retreat"):
             enqueue(previous_side, self.preferred_avoidance_mode)
-            queue.insert(0, queue.pop())
+            queue.insert(1 if ordinary_translation else 0, queue.pop())
             initial_seeds = [seed for seed in initial_seeds if seed not in seen]
         elif articulated and heading_delta is not None:
             # A useful heading hypothesis can avoid a separate nominal solve.
@@ -1008,10 +1043,15 @@ class neupan(torch.nn.Module):
             if index == 1 and mode is None and candidates:
                 nominal_candidate = candidates[-1]
                 desired = float(self.pan.nrmp_layer.d_min.detach().cpu().item())
-                if (nominal_candidate["feasible"] and
-                        nominal_candidate["minimum"] >= desired and
-                        nominal_candidate["progress"] >= useful_progress and
-                        nominal_candidate["first_effort"] > 0.05):
+                priority = (nominal_candidate["feasible"] and
+                            nominal_candidate["minimum"] >= desired and
+                            nominal_candidate["progress"] >= useful_progress and
+                            nominal_candidate["first_effort"] > 0.05)
+                if priority and ordinary_translation and heading_delta is None:
+                    priority = self._verified_route_tracking(
+                        state, nominal_candidate, ref_s, ref_us, measured_velocity,
+                        full_points, full_velocities, full_heights, full_scope, desired)
+                if priority:
                     queue = queue[:2] if heading_delta is not None else queue[:1]
                     explore = False
             # A reference may appear clear while its dynamically feasible

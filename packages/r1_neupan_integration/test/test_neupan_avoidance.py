@@ -557,3 +557,20 @@ def test_route_refresh_accepts_resampling_but_detects_gear_change():
     assert _route_direction_matches(old, path([0, .4, 1], [1, 1, 1]))
     assert not _route_direction_matches(old, path([0, .4, 1], [-1, -1, -1]))
     assert not _route_direction_matches(np.empty((0, 0)), old)
+
+
+def test_clear_original_route_beats_cached_reverse_detour():
+    core = planner()
+    core.set_dynamic_geometry([[[.49, -.40], [.70, -.40], [.70, -.31], [.49, -.31]]])
+    core.preferred_avoidance_side = -1
+    core.preferred_avoidance_mode = 'reverse'
+    x = np.linspace(.58, 2.35, 14)
+    points = np.vstack((np.r_[x, x + .19], np.r_[np.full_like(x, .58), np.full_like(x, -.70)]))
+    state = np.zeros((3, 1))
+    action, info = core(state, points, measured_velocity=np.array([[.15], [0.]]))
+    trajectory = core._rollout_controls(state, info['vel_tensor'].detach().cpu().numpy(), subdivisions=3)
+    assert not info['stop'] and action[0, 0] > 0
+    assert np.max(np.abs(trajectory[1])) < .08
+    assert info['avoidance_candidates'][0]['side'] == 0
+    assert info['avoidance_candidates'][0]['selected']
+    assert info['avoidance_candidates'][0]['min_distance'] > .19
