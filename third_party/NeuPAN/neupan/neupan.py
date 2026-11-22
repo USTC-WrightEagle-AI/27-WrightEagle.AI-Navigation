@@ -226,7 +226,7 @@ class neupan(torch.nn.Module):
         )
         compare_candidates = (self.candidate_avoidance_enabled and
                               self.robot.kinematics == "diff" and not self.pan.no_obs)
-        heading_delta = self._heading_target(state, nom_input_np[2]) if compare_candidates else None
+        heading_delta = self._heading_target(state, nom_input_np[2], nom_input_np[3]) if compare_candidates else None
         if heading_delta is None and self.preferred_avoidance_mode == "heading":
             self.preferred_avoidance_side = 0
             self.preferred_avoidance_mode = None
@@ -442,26 +442,49 @@ class neupan(torch.nn.Module):
         return (feasible, escaping, float(np.min(initial)),
                 float(penetration[0]), float(penetration[-1]))
 
-    def _heading_target(self, state, ref):
-        # Explicit stationary path segments already have their own progress model.
+    def _heading_target(self, state, ref, ref_speed):
+        # Explicit stationary rotations have their own progress model.
         if self.ipath._is_rotation(self.ipath.point_index):
             return None
-        # Track the outgoing local heading. The end of the prediction may
-        # already lie beyond a later bend, while the robot still has a straight
-        # segment to drive. Path poses already encode the signed travel mode.
-        target = float(ref[2, min(1, ref.shape[1] - 1)])
         endpoint = self.ipath.cur_curve[-1]
         near_terminal = (self.ipath.curve_index + 1 == self.ipath.curve_number and
                          np.linalg.norm(state[:2] - endpoint[:2]) < self.ipath.arrive_threshold)
         if near_terminal:
             target = float(endpoint[2, 0])
+            threshold = self.ipath.yaw_arrive_threshold
+        else:
+            offsets = ref[:2, 1:] - ref[:2, :1]
+            lengths = np.linalg.norm(offsets, axis=0)
+            indices = np.flatnonzero(lengths > 1e-4)
+            if not indices.size:
+                return None
+            speeds = np.asarray(ref_speed).reshape(-1)
+            nonzero = speeds[np.abs(speeds) > 1e-4]
+            if nonzero.size:
+                speed = float(nonzero[0])
+            else:
+                gear = float(self.ipath.cur_point[-1, 0])
+                if abs(gear) < 1e-4:
+                    return None
+                bounds = np.asarray(self.robot.max_speed).reshape(-1)
+                limit = (float(bounds[0]) if gear > 0 else
+                         -float(np.asarray(self.robot.speed_lower_bound).reshape(-1)[0]))
+                speed = np.sign(gear) * min(abs(float(self.ref_speed)), limit)
+                if abs(speed) < 1e-4:
+                    return None
+            vec = offsets[:, indices[0]]
+            target = float(np.arctan2(vec[1], vec[0]) + (np.pi if speed < 0 else 0.0))
+            # Heading change available while traversing this local reference.
+            travel_time = min(self.T * self.dt, float(lengths.max()) / abs(speed))
+            angular_limit = float(np.asarray(self.robot.max_speed).reshape(-1)[1])
+            threshold = max(self.ipath.yaw_arrive_threshold, angular_limit * travel_time)
+            if self.preferred_avoidance_mode == "heading":
+                threshold = self.ipath.yaw_arrive_threshold
         delta = np.arctan2(np.sin(target - state[2, 0]), np.cos(target - state[2, 0]))
         if (abs(delta) > np.pi - 0.1 and self.preferred_avoidance_mode == "heading"
                 and self.preferred_avoidance_side in (-1, 1)
                 and np.sign(delta) != self.preferred_avoidance_side):
             delta += self.preferred_avoidance_side * 2 * np.pi
-        threshold = (self.ipath.yaw_arrive_threshold if (self.preferred_avoidance_mode == "heading" or near_terminal)
-                     else np.pi / 4)
         return float(delta) if abs(delta) > threshold else None
 
     def _heading_seed(self, state, delta, measured_velocity, ref_speed):
@@ -840,6 +863,12 @@ class neupan(torch.nn.Module):
                              candidate["progress"] >= useful_progress > 0.0)]
             pool = advancing or moving or nonoverlap
 
+            endpoint = self.ipath.cur_curve[-1]
+            terminal = (self.ipath.curve_index + 1 == self.ipath.curve_number and
+                        np.linalg.norm(state[:2] - endpoint[:2]) < self.ipath.arrive_threshold)
+            q = self.pan.nrmp_layer.q_s.detach().cpu().numpy().reshape(-1)
+            lateral_weight = float(q[min(1, q.size - 1)] ** 2)
+
             def heading_cost(candidate):
                 trajectory = tensor_to_np(candidate["result"][0])
                 error = np.arctan2(np.sin(heading_goal - trajectory[2]),
@@ -849,7 +878,11 @@ class neupan(torch.nn.Module):
                 previous = (controls[:, :1] if measured_velocity is None else
                             np.asarray(measured_velocity).reshape(2, 1))
                 continuity = self.robot.smooth_weight * np.square(np.diff(np.hstack((previous, controls)), axis=1)).sum()
-                return float(np.square(error).sum() + 4.0 * np.square(translation).sum()
+                along = route_direction @ translation
+                lateral = translation - route_direction[:, None] * along
+                translation_cost = (lateral_weight * np.square(translation).sum() if terminal else
+                                    lateral_weight * np.square(lateral).sum() - np.maximum(along, 0.0).sum())
+                return float(np.square(error).sum() + translation_cost
                              + candidate["obstacle_cost"] + continuity)
             base_cost = heading_cost
         else:
