@@ -561,6 +561,49 @@ public:
     return 0;
   }
 
+  // These IDs describe proof work for the bridge. They convey no motion grant.
+  std::int64_t activeTrajectoryRequest() const
+  {
+    if (!config_.continuation_enabled || !grant_ || faulted()) {return 0;}
+    const auto & active = !committed_ && handover_source_ ? handover_source_ : source_;
+    return active && !active->trajectory.empty() ? active->request : 0;
+  }
+
+  std::int64_t pendingTrajectoryRequest() const
+  {
+    if (!config_.continuation_enabled || !grant_ || faulted()) {return 0;}
+    if (pending_source_) {return pending_source_->request;}
+    if (!committed_ && handover_source_) {
+      if (source_ && !source_->trajectory.empty()) {return source_->request;}
+      if (handover_pending_source_) {return handover_pending_source_->request;}
+    }
+    return 0;
+  }
+
+  const char * sourceEvidenceState(double now) const
+  {
+    if (!grant_) {return "no_grant";}
+    const auto state = health_payload_.value("planner_state", "ready");
+    if (state == "exhausted") {return "solver_recovery_exhausted";}
+    if (state == "retry" ||
+      (source_ && source_->request <= health_payload_.value("planner_failed_request_id", -1LL)))
+    {return "solver_retry";}
+    if ((!committed_ && handover_source_ && handover_rejected_) || continuation_rejected_) {
+      return "trajectory_obstacle_conflict";
+    }
+    if (continuationAction(now) || handoverAction(now) || handoverNewAction(now)) {
+      return "trajectory_verified";
+    }
+    const auto & active = !committed_ && handover_source_ ? handover_source_ : source_;
+    if (!active) {return "awaiting_planner_result";}
+    if (sourceFresh(*active, now)) {return "planner_result_fresh";}
+    if (!active->trajectory.empty() &&
+      now - active->published >= active->trajectory_step * active->trajectory.size())
+    {return "trajectory_horizon_expired";}
+    if (now - active->input > config_.input_timeout) {return "observation_expired";}
+    return "planner_result_expired";
+  }
+
   void authorization(const Json & j, double now)
   {
     expireExistingGrant(now);

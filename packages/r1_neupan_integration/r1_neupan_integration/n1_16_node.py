@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -110,6 +111,20 @@ N116_TIMING_FIELDS = [
 ]
 
 
+@dataclass
+class ContinuationPlan:
+    source: dict
+    last_scan: int
+    handled: int = 0
+    proof_sequence: int = 0
+
+    @property
+    def end_monotonic(self):
+        trajectory = self.source["trajectory"]
+        return (self.source["planner_result_monotonic"] +
+                len(trajectory["controls"]) * trajectory["step_sec"])
+
+
 class N116Node(N115Node):
     """N1.15 ROS I/O surface with a stricter production bridge contract."""
 
@@ -131,6 +146,7 @@ class N116Node(N115Node):
         self.declare_parameter("continuation_enabled", False)
         self.declare_parameter("continuation_proof_topic", "/neupan_trajectory_proof")
         self.declare_parameter("continuation_input_timeout_sec", 0.75)
+        self.declare_parameter("continuation_guard_status_topic", "/r1_collision_guard/status")
         self.declare_parameter("planner_context_topic", "/neupan_planner_context")
         self.declare_parameter("forward_only_status_topic", "/neupan_forward_only_status")
         self.declare_parameter("forward_only_enabled", True)
@@ -349,10 +365,8 @@ class N116Node(N115Node):
                 lambda m: self._arm_obstacle_scenes.submit("rear",m),
                 qos_profile_sensor_data, callback_group=self.callback_group)
         self._continuation_worker = None
-        self._continuation_parent = None
-        self._continuation_last_scan = 0
-        self._continuation_handled = 0
-        self._continuation_proof_sequence = 0
+        self._continuation_plans = {}
+        self._continuation_guard_status = None
         self._continuation_timeout = float(self.get_parameter("continuation_input_timeout_sec").value)
         if not math.isfinite(self._continuation_timeout) or self._continuation_timeout <= 0.:
             raise ValueError("invalid_continuation_input_timeout")
@@ -365,6 +379,9 @@ class N116Node(N115Node):
             self._continuation_pub = self.create_publisher(
                 String, str(self.get_parameter("continuation_proof_topic").value), 20)
             self._continuation_callback_group = MutuallyExclusiveCallbackGroup()
+            self._continuation_status_sub = self.create_subscription(
+                String, str(self.get_parameter("continuation_guard_status_topic").value),
+                self._continuation_status_callback, 5)
             self._continuation_timer = self.create_timer(
                 .05, self._continuation_tick, callback_group=self._continuation_callback_group)
         self.add_on_set_parameters_callback(self._shadow_fault_parameter_callback)
@@ -443,51 +460,114 @@ class N116Node(N115Node):
         except (KeyError, TypeError):
             return False
 
+    def _continuation_status_callback(self, message) -> None:
+        try:
+            payload = json.loads(message.data)
+            if payload.get("schema") != "r1_collision_guard_status_v1":
+                return
+            active = payload["trajectory_active_request_id"]
+            pending = payload["trajectory_pending_request_id"]
+            stamp = payload["monotonic"]
+            if (type(active) is not int or type(pending) is not int or
+                    not isinstance(stamp, (int, float)) or not math.isfinite(stamp)):
+                return
+            with self.state_lock:
+                previous = self._continuation_guard_status
+                if previous is None or stamp > previous["monotonic"]:
+                    self._continuation_guard_status = payload
+        except (ValueError, KeyError, AttributeError, TypeError):
+            return  # Proof scheduling can fall back to the latest published source.
+
+    def _continuation_guard_ids(self, active, now):
+        status = self._continuation_guard_status
+        if status is None or not 0 <= now - status["monotonic"] <= self._continuation_timeout:
+            return ()
+        if not self._continuation_context_is_live(status, active):
+            return ()
+        return (status["trajectory_active_request_id"], status["trajectory_pending_request_id"])
+
+    def _continuation_sources(self, active, now):
+        # Schedule the acknowledged parent and a single replacement. Status
+        # guides work only; each proof is still checked by the controller and guard.
+        plans = self._continuation_plans
+        latest = next(reversed(plans), 0)
+        ids = dict.fromkeys((*self._continuation_guard_ids(active, now), latest))
+        return [plans[key] for key in ids if key in plans and
+                now < plans[key].end_monotonic and
+                self._continuation_context_is_live(plans[key].source, active)][:2]
+
+    def _remember_continuation(self, planner_result, active):
+        worker = self._continuation_worker
+        request_id = planner_result["request_id"]
+        trajectory = planner_result["trajectory"]
+        now = time.monotonic()
+        plans = self._continuation_plans
+        # Allow for a status message crossing a planner publication. Keep
+        # recent source identities, plus the parents the guard still knows.
+        recent = (*self._continuation_guard_ids(active, now), *list(plans)[-4:])
+        retain = [key for key in dict.fromkeys(recent) if key in plans and
+                  now < plans[key].end_monotonic and
+                  self._continuation_context_is_live(plans[key].source, active)]
+        self._continuation_plans = {key: plans[key] for key in sorted(retain)}
+        worker.install(context=self._continuation_context(planner_result), request_id=request_id,
+                       scan_counter=planner_result["scan_counter"],
+                       started_monotonic=planner_result["planner_result_monotonic"],
+                       controls=np.asarray(trajectory["controls"], dtype=np.float64).T, retain=retain)
+        self._continuation_plans[request_id] = ContinuationPlan(
+            planner_result, planner_result["scan_counter"])
+
+    def _publish_continuation_event(self, lane, event, now):
+        from .trajectory_continuation import Continuation, make_trajectory_proof, make_trajectory_rejection
+        if event is None or event["sequence"] <= lane.handled:
+            return
+        lane.handled = event["sequence"]
+        parent = lane.source
+        outcome = event["outcome"]
+        if outcome not in ("validated", "obstacle_conflict"):
+            self._trace_wait_state("continuation_validation", outcome=outcome, request_id=parent["request_id"])
+            return
+        if (now - min(event["scan_receive_monotonic"], event["pose_receive_monotonic"]) >
+                self._continuation_timeout or now >= lane.end_monotonic):
+            self._trace_wait_state("continuation_validation", outcome="evidence_expired",
+                                   request_id=parent["request_id"], scan_counter=event["scan_counter"])
+            return
+        sequence = lane.proof_sequence + 1
+        proof = (make_trajectory_rejection(parent, event, sequence, now) if outcome == "obstacle_conflict" else
+                 make_trajectory_proof(parent, Continuation(**event["result"]), sequence, now))
+        message = String()
+        message.data = json.dumps(proof, allow_nan=False, sort_keys=True)
+        self._continuation_pub.publish(message)
+        lane.proof_sequence = sequence
+
     def _continuation_tick(self) -> None:
         """Prepare evidence only; authority and motion remain downstream."""
         worker = self._continuation_worker
         if worker is None or self._shutdown_requested or self._freeze_planner_result:
             return
-        from .trajectory_continuation import Continuation, make_trajectory_proof, make_trajectory_rejection
         from .trajectory_scene import make_time_aligned_scene
-        with self.state_lock:
-            parent = self._continuation_parent
-            active = self._execution_store.active
-            if parent is None or not self._continuation_context_is_live(parent, active):
-                return
         snapshot = worker.snapshot()
         if snapshot["failure"]:
             self._trace_wait_state("continuation_worker", error=snapshot["failure"])
             return
-        event = snapshot.get("event")
-        if event is not None and snapshot["completed_sequence"] > self._continuation_handled:
-            self._continuation_handled = snapshot["completed_sequence"]
-            now = time.monotonic()
-            try:
-                sequence = self._continuation_proof_sequence + 1
-                result = event.get("result")
-                # Stale inputs and scheduling delays do not prove an obstacle;
-                # retain the previous still-valid proof across those gaps.
-                if result is None and event.get("outcome") != "obstacle_conflict":
-                    proof = None
-                else:
-                    proof = (make_trajectory_rejection(parent, event, sequence, now) if result is None else
-                             make_trajectory_proof(parent, Continuation(**result), sequence, now))
-                with self.state_lock:
-                    current = self._execution_store.active
-                    if (proof is not None and self._continuation_parent is parent and
-                            self._continuation_context_is_live(parent, current) and
-                            (event.get("outcome") == "obstacle_conflict" or
-                             self.scan_counter == event["scan_counter"])):
-                        message = String();message.data = json.dumps(proof,allow_nan=False,sort_keys=True)
-                        self._continuation_pub.publish(message)
-                        self._continuation_proof_sequence = sequence
-            except (ValueError,KeyError,TypeError,OverflowError) as exc:
-                self._trace_wait_state("continuation_proof", error=str(exc))
         with self.state_lock:
-            if (self._continuation_parent is not parent or
-                    getattr(self, "latest_local_scan_counter", -1) != self.scan_counter or
-                    self.scan_counter <= self._continuation_last_scan or
+            active = self._execution_store.active
+            now = time.monotonic()
+            lanes = self._continuation_sources(active, now)
+            if not lanes:
+                return
+            # Publish by observation order, including a newer conflict even
+            # if another validation has already been queued in the meantime.
+            events = snapshot["events"]
+            completed = [(lane, events[lane.source["request_id"]]) for lane in lanes
+                         if lane.source["request_id"] in events]
+            for lane, event in sorted(completed, key=lambda item: item[1]["scan_counter"]):
+                try:
+                    self._publish_continuation_event(lane, event, now)
+                except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                    self._trace_wait_state("continuation_proof", error=str(exc))
+            scan = self.scan_counter
+            lanes = [lane for lane in lanes if scan > lane.last_scan]
+            if (not lanes or getattr(self, "latest_local_scan_counter", -1) != scan or
                     getattr(self, "latest_local_scan_points", None) is None):
                 return
             geometry = None
@@ -508,11 +588,6 @@ class N116Node(N115Node):
             base_z = float(getattr(self, "base_height_map", 0.0))
             base_pose = getattr(self, "base_pose_world", None)
             base_pose = None if base_pose is None else base_pose.copy()
-            # A scan received while the solve was in flight predates the
-            # published trajectory and cannot validate its later controls.
-            if received <= parent["planner_result_monotonic"]:
-                self._continuation_last_scan = scan
-                return
         def lookup_pose(stamp_sec):
             when = (rclpy.time.Time() if stamp_sec is None else
                     rclpy.time.Time(nanoseconds=int(round(stamp_sec * 1e9))))
@@ -535,15 +610,21 @@ class N116Node(N115Node):
             scene_extras = {"geometry": geometry,"point_heights": heights,"point_scope": scope}
         with self.state_lock:
             current = self._execution_store.active
-            if (self._continuation_parent is not parent or self.scan_counter != scan or
-                    not self._continuation_context_is_live(parent, current)):
-                return
-            if worker.submit(context=self._continuation_context(parent),scan_counter=scan,
-                    scan_received_monotonic=scene["scan_received_monotonic"],
-                    pose_received_monotonic=scene["pose_received_monotonic"],
-                    input_timeout=self._continuation_timeout,state=scene["state"],points=scene["points"],
-                    **scene_extras):
-                self._continuation_last_scan = scan
+            scheduled = self._continuation_sources(current, time.monotonic())
+            scheduled_ids = [lane.source["request_id"] for lane in scheduled]
+            for lane in lanes:
+                parent = lane.source
+                if parent["request_id"] not in scheduled_ids or scan <= lane.last_scan:
+                    continue
+                if scene["scan_received_monotonic"] <= parent["planner_result_monotonic"]:
+                    lane.last_scan = scan
+                    continue
+                if worker.submit(context=self._continuation_context(parent), request_id=parent["request_id"],
+                        scan_counter=scan, scan_received_monotonic=scene["scan_received_monotonic"],
+                        pose_received_monotonic=scene["pose_received_monotonic"],
+                        input_timeout=self._continuation_timeout, state=scene["state"], points=scene["points"],
+                        retain_pending=scheduled_ids, **scene_extras):
+                    lane.last_scan = scan
 
     def _planner_input_updated(self) -> None:
         """Wake one planner cycle; concurrent updates are deliberately coalesced."""
@@ -823,6 +904,12 @@ class N116Node(N115Node):
                 if self.client.health.fault is not None:
                     return
                 self._execution_store = candidate
+                if (getattr(self, "_continuation_worker", None) is not None and
+                        (context is None or previous_store.active is None or
+                         context.attempt != previous_store.active.attempt)):
+                    self._continuation_plans.clear()
+                    self._continuation_guard_status = None
+                    self._continuation_worker.clear()
                 self._solve_budget.bind(context.identity if context is not None else None)
                 self.path_version += 1  # internal geometry epoch, not authority version
                 if context is None:
@@ -1372,19 +1459,9 @@ class N116Node(N115Node):
                     planner_result_publish_monotonic = time.monotonic()
                     if self._continuation_worker is not None:
                         if "trajectory" in planner_result:
-                            trajectory = planner_result["trajectory"]
-                            self._continuation_worker.install(
-                                context=self._continuation_context(planner_result),
-                                request_id=planner_result["request_id"],
-                                scan_counter=planner_result["scan_counter"],
-                                started_monotonic=planner_result["planner_result_monotonic"],
-                                controls=np.asarray(trajectory["controls"],dtype=np.float64).T)
-                            self._continuation_parent = planner_result
-                            self._continuation_last_scan = planner_result["scan_counter"]
-                            self._continuation_handled = 0
-                            self._continuation_proof_sequence = 0
-                        else:
-                            self._continuation_parent = None
+                            self._remember_continuation(planner_result, execution_context)
+                        elif arrived:
+                            self._continuation_plans.clear()
                             self._continuation_worker.clear()
                 else:
                     planner_result_publish_monotonic = -1.0

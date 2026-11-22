@@ -651,6 +651,9 @@ private:
         {"guard_boot_id", authorization_->bootId()}, {"authorization_state", authorization_decision_.state},
         {"continuation_parent_request_id", authorization_->continuationParent(monotonicNow())},
         {"continuation_scan_counter", authorization_->continuationScan(monotonicNow())},
+        {"trajectory_active_request_id", authorization_->activeTrajectoryRequest()},
+        {"trajectory_pending_request_id", authorization_->pendingTrajectoryRequest()},
+        {"source_evidence_state", authorization_->sourceEvidenceState(monotonicNow())},
         {"authorization_reason", authorization_decision_.reason}, {"physical_safety_state", physical_safety_state_},
         {"grant_id", authorization_->grantId()}, {"navigation_attempt_id", authorization_->attemptId()}});
       if (const auto & context = authorization_->grantContext()) {

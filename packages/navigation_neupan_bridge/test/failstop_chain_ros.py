@@ -154,6 +154,7 @@ class FailstopChainROS(unittest.TestCase):
                 n115_output_dir=str(self.report/'worker'),map_frame='map',
                 execution_context_topic=PREFIX+'context',worker_health_topic=PREFIX+'health',
                 planner_result_topic=PREFIX+'source',cmd_vel_topic=PREFIX+'worker_diagnostic_cmd',
+                continuation_guard_status_topic=PREFIX+'status',
                 scan_topic=PREFIX+'worker_scan',odom_topic=PREFIX+'odom',
                 plan_input_topic=PREFIX+'path',goal_topic=PREFIX+'goal',
                 forward_only_enabled=False,command_stabilizer_enabled=False,

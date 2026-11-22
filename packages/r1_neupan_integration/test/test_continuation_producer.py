@@ -1,73 +1,92 @@
-"""N116 proof producer tests without ROS graph or physical motion."""
+"""N116 evidence scheduling without DDS or physical motion."""
 from dataclasses import asdict
+import json
+import threading
+import time
 from types import SimpleNamespace
+import unittest
 from unittest.mock import Mock
-import json,threading,time,unittest
-from r1_neupan_integration.n1_16_node import N116Node
+
+from r1_neupan_integration.n1_16_node import ContinuationPlan, N116Node
 from r1_neupan_integration.trajectory_continuation import Continuation
+
 
 class Producer(unittest.TestCase):
     def setUp(self):
-        self.node=N116Node.__new__(N116Node);n=self.node
-        n.state_lock=threading.Lock();n._shutdown_requested=False;n._freeze_planner_result=False
-        n._continuation_handled=0;n._continuation_proof_sequence=0;n._continuation_last_scan=2
-        n._continuation_timeout=.75;n._continuation_pub=Mock();n._trace_wait_state=Mock()
-        n.scan_counter=2;n.latest_local_scan_counter=0;n._continuation_worker=Mock()
-        self.now=time.monotonic();t=self.now
-        self.context=('authority','controller','attempt','worker',7,1,0)
-        self.parent={'schema':'r1_neupan_planner_source_v2','authority_boot_id':'authority',
-            'controller_boot_id':'controller','navigation_attempt_id':'attempt','worker_boot_id':'worker',
-            'worker_generation':7,'path_version':1,'goal_version':0,'request_id':1,'cycle_id':1,
-            'scan_counter':1,'finite':True,'scan_receive_monotonic':t-.5,
-            'request_dispatched_monotonic':t-.45,'worker_solve_end_monotonic':t-.4,
-            'planner_result_monotonic':t-.3,'command':{'linear_x':.1,'angular_z':.2}}
-        n._continuation_parent=self.parent
-        n._execution_store=SimpleNamespace(active=SimpleNamespace(fields=lambda:{
-            'authority_boot_id':'authority','controller_boot_id':'controller',
-            'navigation_attempt_id':'attempt','path_version':1,'goal_version':0}))
-    def test_old_route_only_remains_live_in_same_attempt(self):
-        n=self.node;t=self.now
-        value=Continuation(self.context,1,2,t-.3,t-.05,t-.05,t-.04,t-.03,.15,-.1,.05)
-        event={"scan_counter":2,"result":asdict(value)}
-        snapshot={"completed_sequence":1,"failure":None,"event":event}
-        n._continuation_worker.snapshot.return_value=snapshot
-        fields={"authority_boot_id":"authority","controller_boot_id":"controller",
-                "navigation_attempt_id":"attempt","path_version":2,"goal_version":1}
-        n._execution_store.active=SimpleNamespace(fields=lambda:fields)
-        n._continuation_tick();self.assertEqual(n._continuation_pub.publish.call_count,1)
-        for mutation in ({"navigation_attempt_id":"other"},{"authority_boot_id":"other"},
-                         {"controller_boot_id":"other"},{"path_version":0},{"goal_version":-1}):
-            old=fields.copy();fields.update(mutation);snapshot["completed_sequence"]+=1
-            n._continuation_tick();self.assertEqual(n._continuation_pub.publish.call_count,1,mutation)
-            fields.clear();fields.update(old)
+        self.node = node = N116Node.__new__(N116Node)
+        node.state_lock = threading.Lock()
+        node._shutdown_requested = False
+        node._freeze_planner_result = False
+        node._continuation_timeout = .75
+        node._continuation_pub = Mock()
+        node._trace_wait_state = Mock()
+        node._continuation_worker = Mock()
+        node._continuation_guard_status = None
+        node.scan_counter = 4
+        node.latest_local_scan_counter = 0
+        self.now = now = time.monotonic()
+        self.fields = dict(authority_boot_id="authority", controller_boot_id="controller",
+                           navigation_attempt_id="attempt", path_version=1, goal_version=0)
+        self.parent = dict(self.fields, schema="r1_neupan_planner_source_v2", worker_boot_id="worker",
+                           worker_generation=7, request_id=1, cycle_id=1, scan_counter=1, finite=True,
+                           scan_receive_monotonic=now-.5, request_dispatched_monotonic=now-.45,
+                           worker_solve_end_monotonic=now-.4, planner_result_monotonic=now-.3,
+                           trajectory=dict(step_sec=.2, controls=[[.1, .2]]*20),
+                           command=dict(linear_x=.1, angular_z=.2))
+        node._continuation_plans = {1: ContinuationPlan(self.parent, 1)}
+        node._execution_store = SimpleNamespace(active=SimpleNamespace(fields=lambda: self.fields))
 
-    def test_unavailable_validation_does_not_publish_spurious_stop(self):
-        n=self.node;t=self.now
-        event={'scan_counter':2,'result':None,'outcome':'unavailable','scan_receive_monotonic':t-.05,
-            'pose_receive_monotonic':t-.05,'validation_started_monotonic':t-.04,'validated_monotonic':t-.03}
-        n._continuation_worker.snapshot.return_value={'completed_sequence':1,'failure':None,'event':event}
-        n._continuation_tick()
-        n._continuation_pub.publish.assert_not_called()
-        self.assertEqual(n._continuation_proof_sequence,0)
+    def event(self, scan, sequence, *, outcome="validated", parent=None):
+        parent = self.parent if parent is None else parent
+        now = self.now
+        value = Continuation(self.node._continuation_context(parent), parent["request_id"], scan,
+                             parent["planner_result_monotonic"], now-.05, now-.05, now-.04,
+                             now-.03, .15, -.1, .05)
+        return dict(sequence=sequence, scan_counter=scan, outcome=outcome,
+                    result=asdict(value) if outcome == "validated" else None,
+                    scan_receive_monotonic=now-.05, pose_receive_monotonic=now-.05,
+                    validation_started_monotonic=now-.04, validated_monotonic=now-.03)
 
-    def test_positive_then_new_wall_rejection_and_cancel(self):
-        n=self.node;t=self.now
-        value=Continuation(self.context,1,2,t-.3,t-.05,t-.05,t-.04,t-.03,.15,-.1,.05)
-        positive={'completed_sequence':1,'failure':None,'event':{'scan_counter':2,'result':asdict(value)}}
-        n._continuation_worker.snapshot.return_value=positive;n._continuation_tick()
-        first=json.loads(n._continuation_pub.publish.call_args.args[0].data)
-        self.assertTrue(first['valid']);self.assertEqual(first['parent_request_id'],1)
-        self.assertEqual(first['scan_counter'],2);self.assertEqual(first['command']['linear_x'],.15)
-        n.scan_counter=3
-        event={'scan_counter':3,'result':None,'outcome':'obstacle_conflict','scan_receive_monotonic':t-.02,
-            'pose_receive_monotonic':t-.02,'validation_started_monotonic':t-.015,
-            'validated_monotonic':t-.01}
-        n._continuation_worker.snapshot.return_value={'completed_sequence':2,'failure':None,'event':event}
-        n._continuation_tick();second=json.loads(n._continuation_pub.publish.call_args.args[0].data)
-        self.assertFalse(second['valid']);self.assertEqual(second['sequence'],2)
-        self.assertEqual(n._continuation_pub.publish.call_count,2)
-        n._execution_store.active=None;n.scan_counter=4
-        n._continuation_worker.snapshot.return_value={'completed_sequence':3,'failure':None,'event':event}
-        n._continuation_tick();self.assertEqual(n._continuation_pub.publish.call_count,2)
+    def published(self, events):
+        self.node._continuation_worker.snapshot.return_value = dict(failure=None, events=events)
+        self.node._continuation_tick()
+        return [json.loads(call.args[0].data)
+                for call in self.node._continuation_pub.publish.call_args_list]
 
-if __name__=='__main__':unittest.main()
+    def test_completed_scene_survives_queue_but_expires(self):
+        proofs = self.published({1: self.event(2, 1)})
+        self.assertEqual([(item["scan_counter"], item["valid"]) for item in proofs], [(2, True)])
+        expired = self.event(3, 2)
+        expired["scan_receive_monotonic"] = self.now - 2
+        self.assertEqual(self.published({1: expired}), proofs)
+        self.assertEqual(self.published({1: self.event(4, 3, outcome="unavailable")}), proofs)
+
+    def test_newer_wall_rejection_and_cancel(self):
+        self.published({1: self.event(2, 1)})
+        latest = self.event(3, 2, outcome="obstacle_conflict")
+        proofs = self.published({1: latest})
+        self.assertEqual([(item["sequence"], item["valid"]) for item in proofs], [(1, True), (2, False)])
+        self.assertEqual(self.published({1: self.event(2, 1)}), proofs)
+        self.node._execution_store.active = None
+        self.assertEqual(self.published({1: self.event(4, 3)}), proofs)
+
+    def test_preserved_old_parent_and_staged_candidate_both_get_evidence(self):
+        node = self.node
+        self.fields.update(path_version=2, goal_version=1)
+        node._continuation_status_callback(SimpleNamespace(data=json.dumps(dict(
+            self.fields, schema="r1_collision_guard_status_v1", monotonic=self.now,
+            trajectory_active_request_id=1, trajectory_pending_request_id=2))))
+        candidate = dict(self.parent, request_id=2, cycle_id=2, path_version=2, goal_version=1,
+                         scan_counter=2, planner_result_monotonic=self.now-.2)
+        node._remember_continuation(candidate, node._execution_store.active)
+        self.assertEqual(node._continuation_worker.install.call_args.kwargs["retain"], [1])
+        proofs = self.published({1: self.event(3, 1), 2: self.event(3, 2, parent=candidate)})
+        self.assertEqual([(item["parent_request_id"], item["scan_counter"]) for item in proofs],
+                         [(1, 3), (2, 3)])
+        self.fields["navigation_attempt_id"] = "another-goal"
+        self.assertEqual(self.published({1: self.event(4, 3), 2: self.event(4, 4, parent=candidate)}),
+                         proofs)
+
+
+if __name__ == "__main__":
+    unittest.main()

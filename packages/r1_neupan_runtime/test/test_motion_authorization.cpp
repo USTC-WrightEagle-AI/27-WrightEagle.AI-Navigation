@@ -103,6 +103,9 @@ TEST(ContinuationAuthorization, OlderSolveIsPromotedOnlyAfterNewSceneValidation)
  gate.continuation(continuationProof(),100.56);ASSERT_TRUE(gate.evaluate(100.56).allowed);
  auto next=source(100.56,2);next["trajectory"]={{"step_sec",.25},{"controls",{{.1,.2},{.15,-.1},{.2,0.}}}};
  gate.source(next,100.56);ASSERT_EQ(gate.latestSource()->request,1);
+ EXPECT_EQ(gate.activeTrajectoryRequest(),1);
+ EXPECT_EQ(gate.pendingTrajectoryRequest(),2);
+ EXPECT_STREQ(gate.sourceEvidenceState(100.56),"trajectory_verified");
  auto malformed=continuationProof();malformed["parent_request_id"]="not-an-integer";
  EXPECT_NO_THROW(gate.continuation(malformed,100.57));EXPECT_FALSE(gate.faulted());
  auto proof=continuationProof();proof["parent_request_id"]=2;proof["parent_cycle_id"]=2;
@@ -111,6 +114,8 @@ TEST(ContinuationAuthorization, OlderSolveIsPromotedOnlyAfterNewSceneValidation)
  proof["validation_started_monotonic"]=100.60;proof["validated_monotonic"]=100.61;
  proof["published_monotonic"]=100.62;proof["command"]={{"linear_x",.1},{"angular_z",.2}};
  gate.continuation(proof,100.63);ASSERT_EQ(gate.latestSource()->request,2);
+ EXPECT_EQ(gate.activeTrajectoryRequest(),2);
+ EXPECT_EQ(gate.pendingTrajectoryRequest(),0);
  ASSERT_TRUE(gate.evaluate(100.63).allowed);ASSERT_TRUE(gate.continuationAction(100.63));
  EXPECT_DOUBLE_EQ(gate.continuationAction(100.63)->at(0),.1);
 }

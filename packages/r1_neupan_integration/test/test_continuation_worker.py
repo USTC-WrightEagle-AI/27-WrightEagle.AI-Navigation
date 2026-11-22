@@ -11,8 +11,8 @@ class ContinuationWorkerTest(unittest.TestCase):
     def test_older_confirmed_obstacle_is_not_hidden_by_a_queued_scan(self):
         event={'type':'result','epoch':3,'sequence':8,'result':None,'outcome':'obstacle_conflict'}
         self.assertTrue(_result_is_relevant(event,3,9,7))
-        self.assertFalse(_result_is_relevant(dict(event,outcome='unavailable'),3,9,7))
-        self.assertFalse(_result_is_relevant(dict(event,result={'valid':True}),3,9,7))
+        self.assertTrue(_result_is_relevant(dict(event,outcome='unavailable'),3,9,7))
+        self.assertTrue(_result_is_relevant(dict(event,result={'valid':True}),3,9,7))
         self.assertFalse(_result_is_relevant(event,4,9,7))
         self.assertFalse(_result_is_relevant(event,3,9,8))
 
@@ -74,12 +74,28 @@ class ContinuationWorkerTest(unittest.TestCase):
         result=scene(2,-2.)
         self.assertIsNotNone(result)
         self.assertAlmostEqual(result['linear_x'],-.2)
-        self.assertIsNone(scene(3,-.43),'new rear wall must invalidate old reverse trajectory')
-        event=worker.snapshot()['event']
-        self.assertEqual(event['scan_counter'],3)
-        self.assertIsNone(event['result'])
-        self.assertEqual(event['outcome'],'obstacle_conflict')
-        self.assertLessEqual(event['validation_started_monotonic'],event['validated_monotonic'])
+        worker.install(context=context, request_id=2, scan_counter=2,
+                       started_monotonic=time.monotonic()-.01, controls=-controls, retain=(1,))
+        now = time.monotonic()
+        points = np.vstack((np.full(11, -.43), np.linspace(-.4, .4, 11)))
+        for parent in (1, 2):
+            self.assertTrue(worker.submit(context=context, request_id=parent, scan_counter=3,
+                scan_received_monotonic=now, pose_received_monotonic=now, input_timeout=.75,
+                state=np.zeros((3, 1)), points=points, retain_pending=(1, 2)))
+        deadline = time.monotonic()+3
+        while time.monotonic() < deadline:
+            snapshot = worker.snapshot()
+            self.assertIsNone(snapshot["failure"], snapshot)
+            if all(snapshot["events"].get(parent, {}).get("scan_counter") == 3 for parent in (1, 2)):
+                break
+            time.sleep(.01)
+        else:
+            self.fail("validator failed to complete both plans on the same scan")
+        old = snapshot["events"][1]
+        self.assertIsNone(old["result"])
+        self.assertEqual(old["outcome"], "obstacle_conflict")
+        self.assertLessEqual(old["validation_started_monotonic"], old["validated_monotonic"])
+        self.assertEqual(snapshot["events"][2]["outcome"], "validated")
         worker.clear()
         self.assertIsNone(worker.snapshot()['result'])
         now=time.monotonic()
