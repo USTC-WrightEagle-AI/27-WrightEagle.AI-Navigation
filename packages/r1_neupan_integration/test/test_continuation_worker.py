@@ -33,7 +33,11 @@ class ContinuationWorkerTest(unittest.TestCase):
                              z_min=0.,z_max=1.)])
         self.assertTrue(worker.submit(context=context,scan_counter=2,
             scan_received_monotonic=now-.01,pose_received_monotonic=now-.01,input_timeout=.75,
-            state=np.zeros((3,1)),points=np.array([[.9],[.5]]),
+            state=np.zeros((3,1)), points=np.array([[4., .9, .9], [3., .5, .5]]),
+            point_heights=np.array([np.nan, 2.5, .5]), point_scope=np.array([0, 2, 2]),
+            point_sources=(("fused_scan", 1000000001, 1),
+                           ("front_cloud", 1000000002, 1),
+                           ("rear_scan", 1000000003, 1)),
             geometry=dict(snapshot=snapshot,received_monotonic=now)))
         sequence=worker.snapshot()['sequence'];deadline=time.monotonic()+4
         while time.monotonic()<deadline:
@@ -45,6 +49,15 @@ class ContinuationWorkerTest(unittest.TestCase):
         self.assertIsNone(result['result'])
         self.assertEqual(result['event']['outcome'],'obstacle_conflict')
         self.assertEqual(result['event']['scan_counter'],2)
+        witness = result['event']['conflict_witness']
+        self.assertEqual(witness['point_index'], 2)
+        self.assertEqual(witness['point_xy'], [.9, .5])
+        self.assertEqual(witness['height'], .5)
+        self.assertEqual(witness['observation_source'], 'rear_scan')
+        self.assertEqual(witness['observation_stamp_ns'], 1000000003)
+        self.assertEqual(witness['component_frame'], 'left_link7')
+        self.assertEqual(witness['geometry_stamp_ns'], 1000000000)
+        self.assertLess(witness['signed_clearance'], 0.)
 
     def test_new_wall_and_cancel_do_not_reuse_previous_result(self):
         worker=ContinuationWorker(ROOT/'packages/navigation_neupan_bridge/config/planner_r1_hw1.yaml',

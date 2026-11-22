@@ -3,7 +3,8 @@ from __future__ import annotations
 import numpy as np
 
 
-def assemble_scene(scan_xy, cloud_world_xyz=None, rear_world_xyz=None, base_z_world=0., arm_geometry=None, visibility_proven=False, base_pose_world=None, horizon_sec=None):
+def assemble_scene(scan_xy, cloud_world_xyz=None, rear_world_xyz=None, base_z_world=0., arm_geometry=None,
+                   visibility_proven=False, base_pose_world=None, horizon_sec=None, *, source_counts=None):
     """Keep the 2-D scan for chassis and add height-tagged arm observations.
 
     Unknown or missing sensor information is never treated as clear space:
@@ -35,8 +36,12 @@ def assemble_scene(scan_xy, cloud_world_xyz=None, rear_world_xyz=None, base_z_wo
     complete=all(x is not None for x in clouds) and arm_geometry is not None and visibility_proven
     arrays=[scan];height=[np.full(scan.shape[1],np.nan)]
     scope=[np.full(scan.shape[1],1 if complete else 0,dtype=np.uint8)]
+    if source_counts is not None:
+        source_counts.append(scan.shape[1])
     for xyz in clouds:
         if xyz is None:
+            if source_counts is not None:
+                source_counts.append(0)
             continue
         z=(xyz[2,:]-base_z_world if pose is None else
            pose[:3,2] @ (xyz-pose[:3,3:4]))
@@ -53,11 +58,33 @@ def assemble_scene(scan_xy, cloud_world_xyz=None, rear_world_xyz=None, base_z_wo
                 relevant |= (z >= zmin-margin) & (z <= zmax+margin)
             xyz=xyz[:,relevant]
             z=z[relevant]
+        if source_counts is not None:
+            source_counts.append(xyz.shape[1])
         arrays.append(xyz[:2,:].copy())
         height.append(z)
         scope.append(np.full(xyz.shape[1],2,dtype=np.uint8))
     return np.hstack(arrays),np.concatenate(height),np.concatenate(scope),complete
 
+
+
+def describe_obstacle_witness(witness, sources, geometry):
+    """Attach observation identity and robot frame to an indexed conflict."""
+    index = witness.get("point_index")
+    if type(index) is int and index >= 0:
+        for source, stamp_ns, count in sources:
+            if index < count:
+                witness.update(observation_source=source, observation_stamp_ns=stamp_ns)
+                break
+            index -= count
+    component = witness.get("component_index")
+    if component == 0:
+        witness["component_frame"] = "chassis"
+    elif type(component) is int and geometry is not None:
+        frames = geometry["snapshot"]["components"]
+        if 1 <= component <= len(frames):
+            witness["component_frame"] = frames[component - 1]["frame"]
+    if geometry is not None:
+        witness["geometry_stamp_ns"] = geometry["snapshot"]["stamp_ns"]
 
 
 def select_sensor_scenes(snapshot, scan_stamp_ns, now_ns, max_skew_sec, max_age_sec, return_records=False):

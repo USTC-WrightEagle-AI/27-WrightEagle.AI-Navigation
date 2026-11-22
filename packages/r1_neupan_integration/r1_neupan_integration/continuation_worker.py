@@ -9,6 +9,8 @@ import threading
 import time
 import numpy as np
 
+from .obstacle_scene import describe_obstacle_witness
+
 
 def _result_is_relevant(message, epoch, latest_sequence, completed_sequence):
     """Accept completed evidence for the installed plan, even with pending work."""
@@ -41,6 +43,7 @@ def _run(conn, config_path, checkpoint_path):
                     installed = key
                 scene = dict(job["scene"])
                 geometry = scene.pop("geometry", None)
+                sources = scene.pop("point_sources", ())
                 if geometry is not None:
                     from .arm_geometry_snapshot import ArmGeometrySnapshot
                     snapshot = ArmGeometrySnapshot.decode(
@@ -49,11 +52,15 @@ def _run(conn, config_path, checkpoint_path):
                     previous_snapshot = (None if previous_data is None else ArmGeometrySnapshot.decode(previous_data, geometry["received_monotonic"]))
                     planner.set_dynamic_geometry(snapshot.planner_components(previous_snapshot), source_age_sec=geometry.get("source_age_sec", 0.) + max(0., time.monotonic() - geometry.get("created_monotonic", time.monotonic())))
                 scene["now"] = time.monotonic()
-                result, outcome = engine.validate_detailed(**scene)
+                witness = {}
+                result, outcome = engine.validate_detailed(**scene, witness_out=witness)
                 finished = time.monotonic()
+                if witness:
+                    describe_obstacle_witness(witness, sources, geometry)
                 conn.send({"type": "result", "epoch": job["epoch"], "sequence": job["sequence"],
                            "request_id": plan["request_id"],
                            "result": None if result is None else asdict(result), "outcome": outcome,
+                           "conflict_witness": witness or None,
                            "scan_counter": scene["scan_counter"],
                            "scan_receive_monotonic": scene["scan_received_monotonic"],
                            "pose_receive_monotonic": scene["pose_received_monotonic"],
@@ -118,7 +125,7 @@ class ContinuationWorker:
 
     def submit(self, *, context, scan_counter, scan_received_monotonic, pose_received_monotonic,
                input_timeout, state, points, geometry=None, point_heights=None, point_scope=None,
-               request_id=None, retain_pending=None):
+               request_id=None, retain_pending=None, point_sources=()):
         with self._lock:
             if self._closed or self._failure or not self._plans:
                 return False
@@ -136,7 +143,7 @@ class ContinuationWorker:
                 scan_received_monotonic=scan_received_monotonic, pose_received_monotonic=pose_received_monotonic,
                 input_timeout=input_timeout, state=np.asarray(state, dtype=float).copy(),
                 points=None if points is None else np.asarray(points, dtype=float).copy(),
-                geometry=copy.deepcopy(geometry),
+                geometry=copy.deepcopy(geometry), point_sources=tuple(point_sources),
                 point_heights=None if point_heights is None else np.asarray(point_heights, dtype=float).copy(),
                 point_scope=None if point_scope is None else np.asarray(point_scope, dtype=np.uint8).copy())
             self._pending[request_id] = dict(epoch=epoch, sequence=self._sequence, plan=plan, scene=scene)

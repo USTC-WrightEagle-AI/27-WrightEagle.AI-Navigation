@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 
+from r1_neupan_integration.obstacle_scene import describe_obstacle_witness
 from r1_neupan_integration.worker_health import WorkerHealth
 
 from r1_neupan_integration.n1_15_whole_core import (
@@ -346,6 +347,7 @@ class ProductionWholeCoreClient:
         dynamic_geometry: dict | None = None,
         point_heights: np.ndarray | None = None,
         point_scope: np.ndarray | None = None,
+        point_sources: tuple | None = None,
     ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
         if self.health.fault is not None:
             raise BridgeProtocolError("worker_fault_latched", "full controlled restart required")
@@ -528,6 +530,11 @@ class ProductionWholeCoreClient:
             "outputs": {key: {"shape": list(value.shape), "dtype": str(value.dtype)}
                         for key, value in outputs.items()},
         }
+        candidates = record["info"].get("avoidance_candidates", ())
+        for candidate in candidates:
+            witness = candidate.get("conflict_witness")
+            if witness:
+                describe_obstacle_witness(witness, point_sources or (), dynamic_geometry)
         self.records.append(record)
         self.requests_completed += 1
         if len(self.samples) < 3:

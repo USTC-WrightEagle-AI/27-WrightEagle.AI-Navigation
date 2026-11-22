@@ -433,13 +433,19 @@ class N116Node(N115Node):
             self._arm_obstacle_scenes.snapshot(),int(round(scan_stamp*1e9)),
             ros_now,float(self.get_parameter("dynamic_scene_max_skew_sec").value),
             self._continuation_timeout,return_records=True)
+        source_counts = []
         result=assemble_scene(points,None if front is None else front["points"],
                               None if rear is None else rear["points"],
                               base_z_world=base_z,arm_geometry=geometry,base_pose_world=base_pose,
-                              horizon_sec=getattr(self,"_dynamic_horizon_sec",None))
+                              horizon_sec=getattr(self,"_dynamic_horizon_sec",None),
+                              source_counts=source_counts)
         oldest = min((mono_now-(ros_now-r["stamp_ns"])*1e-9 for r in (front,rear) if r is not None),
                      default=mono_now)
-        return (*result,oldest)
+        stamps = (int(round(scan_stamp * 1e9)),
+                  None if front is None else front["stamp_ns"],
+                  None if rear is None else rear["stamp_ns"])
+        sources = tuple(zip(("fused_scan", "front_cloud", "rear_scan"), stamps, source_counts))
+        return (*result, oldest, sources)
 
     @staticmethod
     def _continuation_context(source):
@@ -538,6 +544,12 @@ class N116Node(N115Node):
         message.data = json.dumps(proof, allow_nan=False, sort_keys=True)
         self._continuation_pub.publish(message)
         lane.proof_sequence = sequence
+        witness = event.get("conflict_witness")
+        if witness:
+            self.get_logger().info(
+                f'NeuPAN continuation conflict request_id={parent["request_id"]} '
+                f'scan_counter={event["scan_counter"]} {json.dumps(witness, allow_nan=False)}',
+                throttle_duration_sec=2.0)
 
     def _continuation_tick(self) -> None:
         """Prepare evidence only; authority and motion remain downstream."""
@@ -603,11 +615,12 @@ class N116Node(N115Node):
             return
         scene_extras = {}
         if geometry is not None:
-            combined,heights,scope,_,oldest = self._make_arm_obstacle_scene(
+            combined, heights, scope, _, oldest, sources = self._make_arm_obstacle_scene(
                 scene["points"],stamp,snapshot,base_z,base_pose)
             scene["points"] = combined
             scene["scan_received_monotonic"] = min(scene["scan_received_monotonic"],oldest)
-            scene_extras = {"geometry": geometry,"point_heights": heights,"point_scope": scope}
+            scene_extras = {"geometry": geometry, "point_heights": heights, "point_scope": scope,
+                            "point_sources": sources}
         with self.state_lock:
             current = self._execution_store.active
             scheduled = self._continuation_sources(current, time.monotonic())
@@ -1142,9 +1155,11 @@ class N116Node(N115Node):
                 previous_scan = int(self.last_processed_scan)
                 self.last_processed_scan = scan_counter
             point_heights = point_scope = None
+            point_sources = (("fused_scan", int(round(scan_stamp * 1e9)), points.shape[1]),)
             dynamic_scene_complete = False
             if getattr(self, "_dynamic_neupan_geometry_enabled", False):
-                points, point_heights, point_scope, dynamic_scene_complete, oldest_sensor = self._make_arm_obstacle_scene(
+                (points, point_heights, point_scope, dynamic_scene_complete,
+                 oldest_sensor, point_sources) = self._make_arm_obstacle_scene(
                     points, scan_stamp, geometry_snapshot, base_z, base_pose)
                 scan_receive = min(scan_receive, oldest_sensor)
             # Predict the pose at command availability from stamped TF and
@@ -1207,6 +1222,7 @@ class N116Node(N115Node):
                     scan_update_monotonic=scan_update,
                     measured_velocity=measured_velocity,
                     execution_key=execution_context.identity if execution_context is not None else None,
+                    point_sources=point_sources,
                     **geometry_args,
                 )
             except RecoverableSolveError as exc:

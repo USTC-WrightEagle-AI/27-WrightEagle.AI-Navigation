@@ -131,7 +131,7 @@ class DynamicGeometry:
             np.minimum(result,distance,out=result,where=eligible)
         return result
 
-    def distance_and_normal(self, points, point_heights=None, point_scope=None, point_times=None):
+    def distance_and_normal(self, points, point_heights=None, point_scope=None, point_times=None, *, return_component=False):
         """Signed distance, outward normal and support to nearest component.
 
         points are unchanged and have shape (2,N). Outside a component,
@@ -153,12 +153,13 @@ class DynamicGeometry:
         times=np.zeros(n) if point_times is None else np.asarray(point_times,dtype=float).reshape(-1)
         if times.shape!=(n,) or not np.isfinite(times).all() or np.any(times<0):
             raise ValueError("invalid obstacle times")
-        if self._native_data is not None:
+        if self._native_data is not None and not return_component:
             from . import dynamic_geometry_native
             return dynamic_geometry_native.distance(self,pts,heights,point_scope,times)
         best = np.full(n, np.inf)
         normals = np.zeros((2, n))
         supports = np.zeros(n)
+        components = np.full(n, -1, dtype=np.int64) if return_component else None
         for component_index, (poly, (z_min,z_max), rate, cached) in enumerate(zip(self.components,self.height_ranges,self.motion_rates,self._polygon_cache)):
             margin=(0. if rate is None else rate)*(times+self.source_age_sec)
             overlaps_height = np.isnan(heights) | ((heights >= z_min-margin) & (heights <= z_max+margin))
@@ -197,6 +198,7 @@ class DynamicGeometry:
             replace = signed < best[selected]
             chosen = selected[replace]
             best[chosen] = signed[replace]
+            if return_component: components[chosen] = component_index
             normals[:, chosen] = direction[replace].T
             supports[chosen] = np.sum(direction[replace] * nearest[replace], axis=1) + margin[chosen]
-        return best, normals, supports
+        return (best, normals, supports, components) if return_component else (best, normals, supports)
