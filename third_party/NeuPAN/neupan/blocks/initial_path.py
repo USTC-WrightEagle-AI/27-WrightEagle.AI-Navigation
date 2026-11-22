@@ -114,7 +114,10 @@ class InitialPath:
         gear_list = [self.cur_point[-1, 0]] * self.T
         started_rotation = self._is_rotation(ref_index)
         if started_rotation:
-            ref_state[2, 0] = state[2, 0]
+            # Follow the heading at the measured pivot, even if a refreshed
+            # path moved its co-located waypoints to a nearby map cell.
+            ref_state = state.copy()
+            state_ref_list[0] = ref_state
         angular_speed = float(cur_vel_array[1, 0] if measured_velocity is None
                               else np.asarray(measured_velocity).reshape(-1)[1])
 
@@ -133,7 +136,7 @@ class InitialPath:
                 remaining = delta - self._angle_delta(float(self.cur_curve[ref_index][2, 0]), float(ref_state[2, 0]))
                 direction = np.sign(delta)
                 # acce_bound is the per-step velocity change used by NRMP.
-                braking_distance = abs(remaining)
+                braking_distance = max(0.0, direction * remaining)
                 lookahead = ref_index + 1
                 while self._is_rotation(lookahead):
                     next_delta = self._angle_delta(float(self.cur_curve[lookahead][2, 0]),
@@ -146,8 +149,10 @@ class InitialPath:
                 desired = direction * min(angular_limit, braking_speed)
                 angular_speed = float(np.clip(desired, angular_speed - angular_step, angular_speed + angular_step))
                 advance = angular_speed * self.dt
-                if direction * advance >= abs(remaining):
+                if direction * remaining <= 0.0 or direction * advance >= direction * remaining:
                     ref_state = self.cur_curve[ref_index + 1][0:3].copy()
+                    if started_rotation:
+                        ref_state[:2] = state[:2]
                     ref_index += 1
                     if not self._is_rotation(ref_index):
                         angular_speed = 0.0
@@ -200,13 +205,45 @@ class InitialPath:
         if self.initial_path is not None and len(path) == len(self.initial_path) and all(
                 np.array_equal(a, b) for a, b in zip(path, self.initial_path)):
             return
+        # Preserve only an unchanged traversed prefix on a compatible replan.
+        old_curve = getattr(self, "curve_index", 0)
+        old_point = getattr(self, "point_index", 0)
+        old_curves = getattr(self, "curve_list", [])
+        old_prefix = ([point.copy() for curve in old_curves[:old_curve] for point in curve] +
+                      ([point.copy() for point in old_curves[old_curve][:old_point + 1]]
+                       if old_curves else []))
         self.initial_path = [point.copy() for point in path]
         self.arrive_flag = False
         self.interval = self.cal_average_interval(path)
         self.split_path_with_gear()
         self.curve_index = 0
         self.point_index = 0
-
+        if old_prefix and old_curve < len(self.curve_list):
+            new_prefix = ([point for curve in self.curve_list[:old_curve] for point in curve] +
+                          self.curve_list[old_curve][:old_point + 1])
+            if len(new_prefix) == len(old_prefix):
+                # A rotation-only prefix can be re-anchored without changing
+                # which yaw edges were measured. An earlier translation must
+                # retain its actual geometry to keep its path cursor.
+                shifted_rotation = old_curve == 0 and old_point > 0 and all(
+                    self._rotation_edge(a, b) for a, b in zip(old_prefix, old_prefix[1:]))
+                shift = new_prefix[0][:2] - old_prefix[0][:2] if shifted_rotation else np.zeros((2, 1))
+                same_prefix = all(
+                    np.allclose(a[:2] + shift, b[:2], atol=1e-6, rtol=0) and
+                    np.allclose(a[2:], b[2:], atol=1e-6, rtol=0)
+                    for a, b in zip(old_prefix, new_prefix))
+                # The next edge must also match, to avoid transferring progress
+                # onto a different future turn at the same position.
+                old = old_curves[old_curve]
+                new = self.curve_list[old_curve]
+                if old_point + 1 < len(old) and old_point + 1 < len(new):
+                    a, b = old[old_point + 1], new[old_point + 1]
+                    same_prefix &= (np.allclose(a[:2] + shift, b[:2], atol=1e-6, rtol=0) and
+                                    np.allclose(a[2:], b[2:], atol=1e-6, rtol=0))
+                else:
+                    same_prefix = False
+                if same_prefix:
+                    self.curve_index, self.point_index = old_curve, old_point
 
     def cal_average_interval(self, path):
 
@@ -251,8 +288,31 @@ class InitialPath:
         return (np.linalg.norm(a[:2] - b[:2]) <= 1e-3 and
                 abs(self._angle_delta(float(a[2, 0]), float(b[2, 0]))) > 1e-6)
 
+    def pending_rotation(self, state):
+        """Return (end yaw, signed remaining angle) for the current turn run.
+
+        Call closest_point first to consume measured progress. Later turns are
+        not activated merely because their yaw matches the current state.
+        """
+        if not self._is_rotation(self.point_index):
+            return None
+        index = self.point_index
+        start = float(self.cur_curve[index][2, 0])
+        delta = self._angle_delta(start, float(self.cur_curve[index + 1][2, 0]))
+        direction = np.sign(delta)
+        remaining = delta - self._angle_delta(start, float(state[2, 0]))
+        while self._is_rotation(index + 1):
+            next_delta = self._angle_delta(float(self.cur_curve[index + 1][2, 0]),
+                                           float(self.cur_curve[index + 2][2, 0]))
+            if np.sign(next_delta) != direction:
+                break
+            remaining += next_delta
+            index += 1
+        return float(self.cur_curve[index + 1][2, 0]), float(remaining)
+
     def closest_point(self, state, threshold=0.1, ind_range=10):
 
+        was_rotating = self._is_rotation(self.point_index)
         min_dis = inf
         cur_index = self.point_index
 
@@ -273,13 +333,14 @@ class InitialPath:
 
         while self._is_rotation(self.point_index):
             a, b = self.cur_curve[self.point_index:self.point_index + 2]
-            if np.linalg.norm(state[:2] - a[:2]) >= threshold:
+            if not was_rotating and np.linalg.norm(state[:2] - a[:2]) >= threshold:
                 break
             delta = self._angle_delta(float(a[2, 0]), float(b[2, 0]))
             progress = self._angle_delta(float(a[2, 0]), float(state[2, 0]))
             if (abs(self._angle_delta(float(state[2, 0]), float(b[2, 0]))) <= self.yaw_arrive_threshold
                     or np.sign(delta) * progress >= abs(delta)):
                 self.point_index += 1
+                was_rotating = True
             else:
                 break
         return min_dis
