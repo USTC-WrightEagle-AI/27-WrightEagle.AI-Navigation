@@ -37,14 +37,21 @@ class ShadowFilter(unittest.TestCase):
         exe=os.environ["NEUPAN_TEST_3D_SHADOW"];log=tempfile.TemporaryFile(mode="w+")
         uri="package://rpp_components_description/meshes/gripper/agibot/omniPicker/narrow1_Link.STL"
         calibration=tempfile.NamedTemporaryFile(mode="w",suffix=".json")
+        config = Path(__file__).resolve().parents[1] / "config/confirmed_livox_link_echo.json"
+        elbow = next(item for item in json.loads(config.read_text())["templates"]
+                     if item["frame"] == "right_link4")
+        elbow_samples = {elbow["frame"]: elbow["points_m"][0],
+                         elbow["neighbor_frame"]: elbow["neighbor_points_m"][0]}
         json.dump({"schema":"confirmed_livox_link_echo_v1","templates":[
             {"frame":target,"sensor_frame":"lidar_link","radius_m":.008,"points_m":[[.3,0.,.3],[.3,0.,vz]]},
-            {"frame":target_right,"sensor_frame":"lidar_link","radius_m":.008,"points_m":[[.3,.2,.3]]}]},calibration);calibration.flush()
+            {"frame":target_right,"sensor_frame":"lidar_link","radius_m":.008,"points_m":[[.3,.2,.3]]},
+            elbow]},calibration);calibration.flush()
         proc=subprocess.Popen([exe,"--ros-args","-p","confirmed_livox_echo_file:="+calibration.name,
             "-p","additional_mesh_frames:=[held_object]",
             "-p","additional_mesh_uris:=["+uri+"]","-p","additional_mesh_scales:=[1.0]"],
             stdout=log,stderr=subprocess.STDOUT)
         position=1.;right_position=2.;left_yaw=right_yaw=0.;missing=False;last=0.
+        elbow_x, elbow_yaw, neighbor_offset = 4., 0., 0.
         def tick():
             nonlocal last
             self.assertIsNone(proc.poll(),"shadow process exited")
@@ -63,6 +70,15 @@ class ShadowFilter(unittest.TestCase):
                         t.transform.translation.x=right_position;t.transform.translation.z=-vz
                         t.transform.rotation.z=math.sin(right_yaw/2);t.transform.rotation.w=math.cos(right_yaw/2)
                     elif f=="held_object":t.transform.translation.x=2.5;t.transform.translation.z=-vz
+                    elif f in elbow_samples:
+                        x, y, z = elbow_samples[f]
+                        c, s = math.cos(elbow_yaw), math.sin(elbow_yaw)
+                        offset = neighbor_offset if f == elbow["neighbor_frame"] else 0.
+                        t.transform.translation.x = elbow_x + offset - (c*x - s*y)
+                        t.transform.translation.y = -(s*x + c*y)
+                        t.transform.translation.z = .75 - z
+                        t.transform.rotation.z = math.sin(elbow_yaw / 2)
+                        t.transform.rotation.w = math.cos(elbow_yaw / 2)
                     else:t.transform.translation.x=20.
                     transforms.append(t)
                 tf.sendTransform(transforms)
@@ -174,6 +190,41 @@ class ShadowFilter(unittest.TestCase):
             self.assertTrue(math.isfinite(struct.unpack_from("<f",clouds[-1].data,60)[0]))
             until(lambda:any(sum(e.get("reason")=="confirmed_link_echo" for e in
                 json.loads(q).get("removed_sample",[]))>=2 for q in states),2.)
+            def replay_elbow(points, removed):
+                captured = node.get_clock().now()
+                msg.header.stamp = captured.to_msg()
+                stamp_ns = float(captured.nanoseconds)
+                msg.width = len(points)
+                msg.row_step = msg.point_step * msg.width
+                msg.data = b"".join(struct.pack("<fffd", *point, stamp_ns) for point in points)
+                clouds.clear()
+                states.clear()
+                cp.publish(msg)
+                until(lambda: any(cloud.header.stamp == msg.header.stamp for cloud in clouds), 4.)
+                result = next(cloud for cloud in clouds if cloud.header.stamp == msg.header.stamp)
+                for index, expected_removed in enumerate(removed):
+                    offset = index * msg.point_step
+                    if expected_removed:
+                        self.assertTrue(all(math.isnan(v) for v in struct.unpack_from("<fff", result.data, offset)))
+                    else:
+                        self.assertEqual(result.data[offset:offset+msg.point_step],
+                                         msg.data[offset:offset+msg.point_step])
+                if any(removed):
+                    until(lambda: any(
+                        entry.get("mesh_frame") == elbow["frame"] and entry.get("reason") == "confirmed_link_echo"
+                        for status in states for entry in json.loads(status).get("removed_sample", [])), 2.)
+
+            replay_elbow([(4., 0., .75), (4., .16, .75)], [True, False])
+            elbow_x, elbow_yaw = 4.3, .65
+            start = time.monotonic()
+            while time.monotonic() < start + .20: tick()
+            replay_elbow([(4.3, 0., .75), (4., 0., .75)], [True, False])
+            # A point fitting only the primary frame no longer has both
+            # independently measured coordinates of the recorded return.
+            neighbor_offset = .30
+            start = time.monotonic()
+            while time.monotonic() < start + .20: tick()
+            replay_elbow([(4.3, 0., .75)], [False])
             left_yaw=right_yaw=0.;start=time.monotonic()
             while time.monotonic()<start+.35:tick()
             msg.width=2;msg.row_step=40

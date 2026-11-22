@@ -49,6 +49,8 @@ struct EchoTemplate
 {
   std::size_t mesh_index; double radius_sq; std::string sensor_frame;
   fcl::Vector3d lower,upper; std::vector<fcl::Vector3d> points;
+  std::optional<std::size_t> neighbor_mesh_index;
+  std::vector<fcl::Vector3d> neighbor_points;
 };
 template<class Message> struct Pending
 {
@@ -116,31 +118,57 @@ public:
           !data.contains("templates") || !data["templates"].is_array()) {
         throw std::invalid_argument("invalid_confirmed_livox_echo_file");
       }
-      for (const auto & entry:data["templates"]) {
-        const auto frame=entry.at("frame").get<std::string>();
-        const double radius=entry.at("radius_m").get<double>();
-        const auto & points=entry.at("points_m");
-        auto match=std::find_if(meshes_.begin(),meshes_.end(),[&](const auto & m){return m.frame==frame;});
-        if (match==meshes_.end() || !std::isfinite(radius) || radius<=0. || radius>.01 ||
-            !points.is_array() || points.size()>1000) {
+      const auto mesh_index = [this](const std::string & frame) {
+        const auto match = std::find_if(meshes_.begin(), meshes_.end(),
+          [&](const auto & mesh) {return mesh.frame == frame;});
+        if (match == meshes_.end()) {throw std::invalid_argument("unknown_echo_mesh_frame");}
+        return static_cast<std::size_t>(match - meshes_.begin());
+      };
+      const auto decode_point = [](const nlohmann::json & sample) {
+        if (!sample.is_array() || sample.size() != 3) {
+          throw std::invalid_argument("invalid_echo_point");
+        }
+        fcl::Vector3d point(sample[0].get<double>(), sample[1].get<double>(), sample[2].get<double>());
+        if (!point.allFinite() || (point.array().abs() > 1.).any()) {
+          throw std::invalid_argument("invalid_echo_point");
+        }
+        return point;
+      };
+      for (const auto & entry : data["templates"]) {
+        const double radius = entry.at("radius_m").get<double>();
+        const auto & points = entry.at("points_m");
+        if (!std::isfinite(radius) || radius <= 0. || radius > .01 ||
+          !points.is_array() || points.size() > 1000) {
           throw std::invalid_argument("invalid_confirmed_livox_echo_template");
         }
-        EchoTemplate model; model.sensor_frame=entry.at("sensor_frame").get<std::string>();
+        EchoTemplate model;
+        model.mesh_index = mesh_index(entry.at("frame").get<std::string>());
+        model.sensor_frame = entry.at("sensor_frame").get<std::string>();
         if (model.sensor_frame.empty()) {throw std::invalid_argument("invalid_echo_sensor_frame");}
-        model.mesh_index=static_cast<std::size_t>(match-meshes_.begin());
-        // An empty side means no calibrated returns have been recorded yet.
-        // Its independent robot meshes remain active.
-        if (points.empty()) {continue;}
-        model.radius_sq=radius*radius;
-        model.lower=fcl::Vector3d::Constant(std::numeric_limits<double>::infinity());
-        model.upper=fcl::Vector3d::Constant(-std::numeric_limits<double>::infinity());
-        for (const auto & p:points) {
-          if (!p.is_array() || p.size()!=3) {throw std::invalid_argument("invalid_echo_point");}
-          fcl::Vector3d point(p[0].get<double>(),p[1].get<double>(),p[2].get<double>());
-          if (!point.allFinite() || (point.array().abs()>1.).any()) {throw std::invalid_argument("invalid_echo_point");}
-          model.points.push_back(point); model.lower=model.lower.cwiseMin(point); model.upper=model.upper.cwiseMax(point);
+        if (entry.contains("neighbor_frame") || entry.contains("neighbor_points_m")) {
+          model.neighbor_mesh_index = mesh_index(entry.at("neighbor_frame").get<std::string>());
+          const auto & neighbor_points = entry.at("neighbor_points_m");
+          if (*model.neighbor_mesh_index == model.mesh_index ||
+            !neighbor_points.is_array() || neighbor_points.size() != points.size()) {
+            throw std::invalid_argument("invalid_echo_neighbor_points");
+          }
+          for (const auto & point : neighbor_points) {
+            model.neighbor_points.push_back(decode_point(point));
+          }
         }
-        model.lower.array()-=radius; model.upper.array()+=radius;
+        // Empty templates leave their robot meshes active.
+        if (points.empty()) {continue;}
+        model.radius_sq = radius * radius;
+        model.lower = fcl::Vector3d::Constant(std::numeric_limits<double>::infinity());
+        model.upper = fcl::Vector3d::Constant(-std::numeric_limits<double>::infinity());
+        for (const auto & sample : points) {
+          const auto point = decode_point(sample);
+          model.points.push_back(point);
+          model.lower = model.lower.cwiseMin(point);
+          model.upper = model.upper.cwiseMax(point);
+        }
+        model.lower.array() -= radius;
+        model.upper.array() += radius;
         echo_templates_.push_back(std::move(model));
       }
     }
@@ -273,11 +301,21 @@ private:
       if (!poses[model.mesh_index]) {continue;}
       const auto local=*poses[model.mesh_index]*point;
       if ((local.array()<model.lower.array()).any() || (local.array()>model.upper.array()).any()) {continue;}
-      for (const auto & sample:model.points) {
-        if ((local-sample).squaredNorm()<=model.radius_sq) {
-          matched_frame=meshes_[model.mesh_index].frame;
-          ++removed_by_mesh_[matched_frame]; return true;
-        }
+      std::optional<fcl::Vector3d> neighbor_local;
+      if (model.neighbor_mesh_index) {
+        const auto & neighbor_pose = poses[*model.neighbor_mesh_index];
+        if (!neighbor_pose) {continue;}
+        neighbor_local = *neighbor_pose * point;
+      }
+      for (std::size_t i = 0; i < model.points.size(); ++i) {
+        if ((local - model.points[i]).squaredNorm() > model.radius_sq) {continue;}
+        // A return between adjacent links must agree with the same
+        // recorded sample in both current link frames.
+        if (neighbor_local &&
+          (*neighbor_local - model.neighbor_points[i]).squaredNorm() > model.radius_sq) {continue;}
+        matched_frame = meshes_[model.mesh_index].frame;
+        ++removed_by_mesh_[matched_frame];
+        return true;
       }
     }
     return false;
