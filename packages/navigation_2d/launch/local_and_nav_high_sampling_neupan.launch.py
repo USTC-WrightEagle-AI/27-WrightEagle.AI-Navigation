@@ -67,6 +67,22 @@ def _arm_streams_running():
     )
 
 
+def _has_prefixed_arm_publisher(side):
+    """Check ownership of the joint-state topic consumed by the robot model."""
+    topic = f"/{side}_arm/joint_states"
+    result = subprocess.run(
+        ["/opt/ros/humble/bin/ros2", "topic", "info", topic,
+         "--no-daemon", "--spin-time", "1.0"],
+        check=False, capture_output=True, text=True, timeout=5,
+    )
+    if result.returncode != 0 and "Unknown topic" in result.stderr:
+        return False
+    count = re.search(r"^Publisher count:\s*(\d+)\s*$", result.stdout, re.MULTILINE)
+    if result.returncode != 0 or count is None:
+        raise RuntimeError(f"Cannot determine joint-state publisher ownership for {topic}")
+    return int(count.group(1)) > 0
+
+
 def generate_launch_description():
     navigation_share = get_package_share_directory("navigation_2d")
     package_share = FindPackageShare("navigation_2d")
@@ -92,9 +108,6 @@ def generate_launch_description():
                     "location_config": LaunchConfiguration("location_config"),
                 }.items(),
             ),
-            # dual_ar5_real_state_navigation.launch.py owns these adapters.
-            # Starting another pair here duplicates each physical joint-state
-            # stream and can starve the live arm footprint projection.
             Node(
                 package="r1_neupan_integration", executable="ui7_runtime_supervisor",
                 name="ui7_runtime_supervisor", output="screen",
@@ -161,6 +174,19 @@ def generate_launch_description():
             ])
         else:
             actions.append(LogInfo(msg="Using already-running real dual-arm state flow"))
+            for side in ("left", "right"):
+                # A separately started arm controller may only publish the
+                # unprefixed hardware topic. Reuse any adapter already present.
+                if not _has_prefixed_arm_publisher(side):
+                    actions.append(Node(
+                        package="rokae_dual_arm_bringup", executable="joint_state_prefixer.py",
+                        name=f"navigation_{side}_joint_state_prefixer", output="screen",
+                        parameters=[{
+                            "input_topic": f"/{side}/joint_states",
+                            "output_topic": f"/{side}_arm/joint_states",
+                            "prefix": f"{side}_",
+                        }],
+                    ))
         actions.extend([
             gate,
             RegisterEventHandler(OnProcessExit(target_action=gate, on_exit=after_arm_gate)),
