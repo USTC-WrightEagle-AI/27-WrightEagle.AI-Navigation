@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <atomic>
 #include <chrono>
 #include <vector>
 #include <memory>
@@ -57,6 +58,7 @@ ControllerServer::ControllerServer(const rclcpp::NodeOptions & options)
   if (!std::isfinite(runtime_costmap_wait_timeout_sec_) || runtime_costmap_wait_timeout_sec_ <= 0) {
     throw std::invalid_argument("runtime_costmap_wait_timeout_sec must be finite and positive");
   }
+  declare_parameter("navigation_arm_pose_action", std::string{});
   declare_parameter("controller_frequency", 20.0);
 
   declare_parameter("progress_checker_plugin", default_progress_checker_id_);
@@ -226,6 +228,12 @@ ControllerServer::on_configure(const rclcpp_lifecycle::State & /*state*/)
       response->reason = "queued_for_current_execution";
     });
 
+  navigation_arm_pose_action_ = get_parameter("navigation_arm_pose_action").as_string();
+  if (!navigation_arm_pose_action_.empty()) {
+    navigation_arm_pose_client_ = rclcpp_action::create_client<ArmPoseAction>(
+      node, navigation_arm_pose_action_);
+  }
+
   // Create the action server that we implement with our followPath method
   action_server_ = std::make_unique<ActionServer>(
     shared_from_this(),
@@ -317,6 +325,7 @@ ControllerServer::on_cleanup(const rclcpp_lifecycle::State & /*state*/)
   // Release any allocated resources
   action_server_.reset();
   runtime_path_service_.reset();
+  navigation_arm_pose_client_.reset();
   odom_sub_.reset();
   costmap_thread_.reset();
   vel_publisher_.reset();
@@ -431,6 +440,64 @@ void ControllerServer::applyRuntimePathUpdate()
   if (path) {setPlannerPath(*path, false);}
 }
 
+void ControllerServer::ensureNavigationArmPose()
+{
+  if (!navigation_arm_pose_client_) {return;}
+
+  const auto can_wait = [this]() {
+    return rclcpp::ok() && action_server_->is_server_active() &&
+           !action_server_->is_cancel_requested();
+  };
+  const auto discovery_deadline = std::chrono::steady_clock::now() + 5s;
+  while (!navigation_arm_pose_client_->wait_for_action_server(100ms)) {
+    if (!can_wait() || std::chrono::steady_clock::now() >= discovery_deadline) {
+      throw nav2_core::PlannerException("navigation_arm_pose_server_unavailable");
+    }
+  }
+  if (!can_wait()) {
+    throw nav2_core::PlannerException("navigation_arm_pose_canceled");
+  }
+
+  // Keep the asynchronous response callback able to cancel a goal whose ACK
+  // arrives after this FollowPath request has already been retired.
+  using GoalHandle = rclcpp_action::ClientGoalHandle<ArmPoseAction>;
+  std::weak_ptr<rclcpp_action::Client<ArmPoseAction>> client = navigation_arm_pose_client_;
+  auto retired = std::make_shared<std::atomic_bool>(false);
+  rclcpp_action::Client<ArmPoseAction>::SendGoalOptions options;
+  options.goal_response_callback = [retired, client](GoalHandle::SharedPtr handle) {
+    if (handle && retired->load()) {
+      if (auto action = client.lock()) {action->async_cancel_goal(handle);}
+    }
+  };
+  auto response = navigation_arm_pose_client_->async_send_goal(ArmPoseAction::Goal{}, options);
+  const auto ack_deadline = std::chrono::steady_clock::now() + 5s;
+  while (response.wait_for(50ms) != std::future_status::ready) {
+    if (!can_wait() || std::chrono::steady_clock::now() >= ack_deadline) {
+      retired->store(true);
+      if (response.wait_for(0ms) == std::future_status::ready) {
+        if (auto handle = response.get()) {navigation_arm_pose_client_->async_cancel_goal(handle);}
+      }
+      throw nav2_core::PlannerException("navigation_arm_pose_ack_interrupted");
+    }
+  }
+  auto handle = response.get();
+  if (!handle) {throw nav2_core::PlannerException("navigation_arm_pose_goal_rejected");}
+  auto result = navigation_arm_pose_client_->async_get_result(handle);
+  const auto finish_deadline = std::chrono::steady_clock::now() + 170s;
+  for (;;) {
+    if (!can_wait() || std::chrono::steady_clock::now() >= finish_deadline) {
+      navigation_arm_pose_client_->async_cancel_goal(handle);
+      throw nav2_core::PlannerException("navigation_arm_pose_interrupted");
+    }
+    if (result.wait_for(50ms) == std::future_status::ready) {break;}
+  }
+  const auto & reply = result.get();
+  if (reply.code != rclcpp_action::ResultCode::SUCCEEDED || !reply.result || !reply.result->ready) {
+    throw nav2_core::PlannerException(
+            "navigation_arm_pose_failed: " + (reply.result ? reply.result->reason : "no result"));
+  }
+}
+
 void ControllerServer::computeControl()
 {
   std::lock_guard<std::mutex> lock(dynamic_params_lock_);
@@ -456,6 +523,7 @@ void ControllerServer::computeControl()
       return;
     }
 
+    ensureNavigationArmPose();
     beginRuntimeExecution();
     setPlannerPath(action_server_->get_current_goal()->path);
     progress_checker_->reset();
@@ -685,6 +753,7 @@ void ControllerServer::updateGlobalPath()
         goal->goal_checker_id.c_str());
       throw nav2_core::PlannerException("invalid_preempting_goal_checker");
     }
+    ensureNavigationArmPose();
     beginRuntimeExecution();
     setPlannerPath(goal->path);
   }

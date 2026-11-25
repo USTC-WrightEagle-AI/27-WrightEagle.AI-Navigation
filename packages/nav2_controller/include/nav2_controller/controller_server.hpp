@@ -24,6 +24,7 @@
 
 #include "nav2_core/controller.hpp"
 #include "r1_neupan_runtime/execution_observer.hpp"
+#include "r1_neupan_runtime/action/ensure_navigation_arm_pose.hpp"
 #include "r1_neupan_runtime/srv/update_path.hpp"
 #include "nav2_core/progress_checker.hpp"
 #include "nav2_core/goal_checker.hpp"
@@ -138,6 +139,10 @@ protected:
   std::string authority_boot_id_;
   std::unique_ptr<r1_neupan_runtime::ExecutionSession> runtime_execution_;
   double runtime_costmap_wait_timeout_sec_{5.0};
+  using ArmPoseAction = r1_neupan_runtime::action::EnsureNavigationArmPose;
+  std::string navigation_arm_pose_action_;
+  rclcpp_action::Client<ArmPoseAction>::SharedPtr navigation_arm_pose_client_;
+  void ensureNavigationArmPose();
 
   /**
    * @brief Find the valid controller ID name for the given request

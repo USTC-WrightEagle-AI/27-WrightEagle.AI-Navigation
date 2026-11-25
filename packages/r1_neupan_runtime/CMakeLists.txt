@@ -4,7 +4,11 @@ find_package(ament_cmake REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(nav_msgs REQUIRED)
-rosidl_generate_interfaces(${PROJECT_NAME} "srv/UpdatePath.srv" DEPENDENCIES nav_msgs)
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "srv/UpdatePath.srv"
+  "action/EnsureNavigationArmPose.action"
+  DEPENDENCIES nav_msgs
+)
 install(DIRECTORY include/ DESTINATION include/${PROJECT_NAME})
 ament_export_include_directories(include/${PROJECT_NAME})
 ament_export_dependencies(nlohmann_json)

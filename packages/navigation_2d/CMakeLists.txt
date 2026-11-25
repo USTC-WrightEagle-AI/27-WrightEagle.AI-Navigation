@@ -73,6 +73,7 @@ install(DIRECTORY
   DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS
   scripts/arm_state_gate.py
+  scripts/navigation_arm_pose.py
   DESTINATION lib/${PROJECT_NAME}
 )
 install(TARGETS

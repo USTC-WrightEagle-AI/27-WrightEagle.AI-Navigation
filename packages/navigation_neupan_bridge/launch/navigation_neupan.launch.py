@@ -8,6 +8,7 @@ from launch.actions import DeclareLaunchArgument, OpaqueFunction, TimerAction
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.descriptions import ParameterFile
+from launch_ros.parameter_descriptions import ParameterValue
 from nav2_common.launch import RewrittenYaml
 
 
@@ -81,7 +82,9 @@ def _build(context):
             executable="controller_server",
             name="controller_server",
             output="screen",
-            parameters=[configured_params],
+            parameters=[configured_params, {
+                "navigation_arm_pose_action": ParameterValue(LaunchConfiguration("navigation_arm_pose_action"), value_type=str),
+            }],
             remappings=controller_remappings,
         ),
         Node(
@@ -113,6 +116,7 @@ def _build(context):
 
 def generate_launch_description():
     return LaunchDescription([
+        DeclareLaunchArgument("navigation_arm_pose_action", default_value=""),
         DeclareLaunchArgument("runtime_auto_arm", default_value="true", choices=["true", "false"]),
         DeclareLaunchArgument("mode", default_value="shadow", choices=["shadow", "hw1"]),
         DeclareLaunchArgument(

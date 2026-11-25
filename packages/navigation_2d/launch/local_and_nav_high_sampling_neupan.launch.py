@@ -121,6 +121,7 @@ def generate_launch_description():
                     "mesh_3d_projection_margin_m": ParameterValue(LaunchConfiguration("mesh_3d_projection_margin_m"), value_type=str),
                     "command_profile": ParameterValue(LaunchConfiguration("command_profile"), value_type=str),
                     "cmd_vel_out_topic": ParameterValue(LaunchConfiguration("cmd_vel_out_topic"), value_type=str),
+                    "navigation_arm_pose_action": "/ensure_navigation_arm_pose",
                 }],
             ),
             Node(
@@ -131,12 +132,25 @@ def generate_launch_description():
             ),
         ]
 
-    def after_arm_gate(event, context):
+    def after_startup_pose(event, context):
         if event.returncode == 0:
-            return [LogInfo(msg="Real dual-arm state flow ready; starting NeuPAN navigation"), *navigation_actions()]
+            return [LogInfo(msg="Navigation arm pose confirmed; starting NeuPAN"), *navigation_actions()]
+        return [EmitEvent(event=Shutdown(reason="navigation arm pose failed"))]
+
+    def after_arm_gate(event, context):
+        if event.returncode != 0:
+            return [EmitEvent(event=Shutdown(reason="dual-arm state gate failed"))]
+        pose_server = Node(
+            package="navigation_2d", executable="navigation_arm_pose.py", output="screen",
+        )
+        startup_pose = Node(
+            package="navigation_2d", executable="navigation_arm_pose.py",
+            arguments=["--startup-client"], output="screen",
+        )
         return [
-            LogInfo(msg="ERROR: NeuPAN navigation was not started: real dual-arm state flow is unavailable"),
-            EmitEvent(event=Shutdown(reason="dual-arm state gate failed")),
+            pose_server,
+            RegisterEventHandler(OnProcessExit(target_action=startup_pose, on_exit=after_startup_pose)),
+            startup_pose,
         ]
 
     def admit_after_arm_state(context):
