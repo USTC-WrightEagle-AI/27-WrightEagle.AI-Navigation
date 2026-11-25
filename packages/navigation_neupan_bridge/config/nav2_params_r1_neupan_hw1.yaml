@@ -265,11 +265,16 @@ planner_server:
       max_planning_time: 3.0
       # Prefer clearance when another route exists; this is a soft cost.
       cost_penalty: 4.0
-      reverse_penalty: 2.0
+      # Keep reverse available, with a higher cost than forward travel.
+      reverse_penalty: 4.0
       change_penalty: 0.05
       non_straight_penalty: 1.05
       retrospective_penalty: 0.015
-      rotation_penalty: 5.0
+      # Use the base traversal cost for a pivot and retain costmap weighting.
+      rotation_penalty: 1.0
+      # Keep the final connector short so it cannot replace a pivot
+      # with a longer forward/reverse turn before lattice costs are compared.
+      analytic_expansion_max_length: 0.5
       # The rear 2D scan is fused into /scan_neupan and the final collision
       # guard validates signed stopping trajectories. Permit a safe reverse
       # primitive when a forward exit is blocked.
