@@ -245,6 +245,43 @@ class InitialPath:
                 if same_prefix:
                     self.curve_index, self.point_index = old_curve, old_point
 
+    def project_translation_progress(self, state, previous_curves, previous_progress):
+        """Carry a compatible translation cursor onto a re-sampled route."""
+        curve_index, point_index = previous_progress
+        if (self.curve_index, self.point_index) != (0, 0) or (curve_index, point_index) == (0, 0):
+            return
+        if curve_index >= len(previous_curves) or curve_index >= len(self.curve_list):
+            return
+        old = previous_curves[curve_index]
+        new = self.curve_list[curve_index]
+        if point_index + 1 >= len(old) or len(new) < 2:
+            return
+        a, b = old[point_index:point_index + 2]
+        if self._rotation_edge(a, b) or np.sign(a[3, 0]) != np.sign(new[0][3, 0]):
+            return
+        tangent = (b[:2, 0] - a[:2, 0])
+        if np.linalg.norm(tangent) <= 1e-8:
+            return
+
+        pos = state[:2, 0]
+        old_delta = pos - a[:2, 0]
+        allowed = max(self.interval, self.close_threshold)
+        if abs(tangent[0] * old_delta[1] - tangent[1] * old_delta[0]) / np.linalg.norm(tangent) > allowed:
+            return
+        for i, (start, end) in enumerate(zip(new, new[1:])):
+            if self._rotation_edge(start, end):
+                return  # require measured progress through stationary yaw segments
+            edge = end[:2, 0] - start[:2, 0]
+            norm_sq = float(edge @ edge)
+            if norm_sq <= 1e-16 or edge @ tangent <= 0.:
+                continue
+            offset = pos - start[:2, 0]
+            fraction = float(offset @ edge / norm_sq)
+            if 0. <= fraction <= 1. and np.linalg.norm(offset - fraction * edge) <= allowed:
+                self.curve_index = curve_index
+                self.point_index = i
+                return
+
     def cal_average_interval(self, path):
 
         '''

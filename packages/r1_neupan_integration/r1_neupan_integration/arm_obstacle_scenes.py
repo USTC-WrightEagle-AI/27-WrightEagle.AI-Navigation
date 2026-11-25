@@ -10,14 +10,15 @@ from .obstacle_cloud import decode_xyz_timestamps, project_cloud_to_world, proje
 
 class LatestArmObstacleScenes:
     """Read-only sensor processing. Never publishes or commands motion."""
-    def __init__(self, lookup, bin_ns=5_000_000, max_span_ns=200_000_000):
+    def __init__(self, lookup, bin_ns=5_000_000, max_span_ns=200_000_000, on_ready=None):
         self.lookup=lookup
         self.bin_ns=int(bin_ns)
         self.max_span_ns=int(max_span_ns)
         self._lock=threading.Lock()
         self._wake=threading.Event()
         self._stopped=False
-        self._pending={}
+        self._pending = {kind: deque(maxlen=3) for kind in ("front", "rear")}
+        self._on_ready = on_ready
         self._results={}
         self._history = {kind: deque(maxlen=8) for kind in ("front", "rear")}
         self._errors={}
@@ -33,13 +34,13 @@ class LatestArmObstacleScenes:
             if self._stopped:
                 return False
             self._sequence+=1
-            self._pending[kind]=(self._sequence,message,received)
+            self._pending[kind].append((self._sequence,message,received,time.monotonic()))
         self._wake.set()
         return True
 
-    def snapshot(self, source_stamps=None):
+    def snapshot(self, source_stamps=None, *, exact=False):
         with self._lock:
-            selected = dict(self._results)
+            selected = {} if exact else dict(self._results)
             if source_stamps is not None:
                 for kind, stamp in zip(("front", "rear"), source_stamps):
                     for item in reversed(self._history[kind]):
@@ -50,44 +51,59 @@ class LatestArmObstacleScenes:
                     for kind, item in selected.items()}
 
     def close(self):
-        with self._lock:self._stopped=True;self._pending.clear()
+        with self._lock:
+            self._stopped = True
         self._wake.set()
         self._thread.join(timeout=1.)
         return not self._thread.is_alive()
 
+    def _project(self, kind, sequence, message, received):
+        frame = str(message.header.frame_id)
+        if not frame:
+            raise ValueError("missing sensor frame")
+        lookup = lambda stamp: self.lookup(frame, stamp)
+        header = int(message.header.stamp.sec) * 1_000_000_000 + int(message.header.stamp.nanosec)
+        if kind == "front":
+            xyz, stamps, _, source_indices = decode_xyz_timestamps(message, with_source_indices=True)
+            world = project_cloud_to_world(xyz, stamps, header, self.bin_ns, self.max_span_ns, lookup)
+        else:
+            world, source_indices = project_scan_to_world(
+                message, self.bin_ns, self.max_span_ns, lookup, with_source_indices=True)
+        return dict(sequence=sequence, stamp_ns=header, received_monotonic=received,
+                    processed_monotonic=time.monotonic(), points=world, source_indices=source_indices)
+
     def _run(self):
+        retries = {kind: [] for kind in self._pending}
         while True:
-            self._wake.wait()
+            self._wake.wait(timeout=.015 if any(retries.values()) else None)
             self._wake.clear()
             with self._lock:
-                if self._stopped:return
-                pending=self._pending
-                self._pending={}
-            for kind,(sequence,message,received) in pending.items():
-                try:
-                    frame=str(message.header.frame_id)
-                    if not frame:
-                        raise ValueError("missing sensor frame")
-                    lookup=lambda stamp:self.lookup(frame,stamp)
-                    header=int(message.header.stamp.sec)*1_000_000_000+int(message.header.stamp.nanosec)
-                    if kind=="front":
-                        xyz, stamps, _, source_indices = decode_xyz_timestamps(
-                            message, with_source_indices=True)
-                        world=project_cloud_to_world(xyz,stamps,header,self.bin_ns,self.max_span_ns,lookup)
-                    else:
-                        world, source_indices = project_scan_to_world(
-                            message, self.bin_ns, self.max_span_ns, lookup, with_source_indices=True)
-                    item=dict(sequence=sequence,stamp_ns=header,received_monotonic=received,
-                              processed_monotonic=time.monotonic(), points=world,
-                              source_indices=source_indices)
+                if self._stopped:
+                    return
+                pending = {}
+                for kind, queue in self._pending.items():
+                    pending[kind] = (retries[kind] + list(queue))[-queue.maxlen:]
+                    queue.clear()
+                    retries[kind].clear()
+            for kind, work in pending.items():
+                for sample in work:
+                    sequence, message, received, queued = sample
+                    try:
+                        item = self._project(kind, sequence, message, received)
+                    except Exception as exc:
+                        with self._lock:
+                            self._errors[kind] = type(exc).__name__ + ":" + str(exc)
+                        # A lookup can miss the last point's TF temporarily.
+                        # Keep the original reception time and bound the work.
+                        if not isinstance(exc, (ValueError, TypeError, OverflowError)) and time.monotonic() - queued < .10:
+                            retries[kind].append(sample)
+                        continue
                     with self._lock:
-                        old=self._results.get(kind)
-                        if not self._stopped and (old is None or header>old["stamp_ns"]):
-                            self._results[kind]=item
-                            self._history[kind].append(item)
-                except Exception as exc:
-                    # Retain original timestamp of last successful observation;
-                    # a later arrival cannot make it fresh again.
-                    with self._lock:
-                        self._errors[kind]=type(exc).__name__+":"+str(exc)
-                    continue
+                        old = self._results.get(kind)
+                        if any(record["stamp_ns"] == item["stamp_ns"] for record in self._history[kind]):
+                            continue
+                        self._history[kind].append(item)
+                        if old is None or item["stamp_ns"] > old["stamp_ns"]:
+                            self._results[kind] = item
+                    if self._on_ready is not None:
+                        self._on_ready()

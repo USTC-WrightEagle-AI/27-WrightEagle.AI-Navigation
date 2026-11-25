@@ -107,3 +107,22 @@ def test_recorded_path_and_wrap():
     assert b.point_index == 0
     assert b.pending_rotation(state) is None
     assert np.isclose(InitialPath._angle_delta(0, -np.pi), -np.pi)
+
+
+def test_short_route_pivots_before_running_translation_search(monkeypatch):
+    from test_neupan_avoidance import planner
+
+    core = planner()
+    core.set_initial_path([
+        np.array([[0.0], [y], [np.pi / 2], [1.0]])
+        for y in np.linspace(0., .45, 10)
+    ])
+
+    def unexpected_translation(*args, **kwargs):
+        raise AssertionError("a feasible pivot should resolve this cycle")
+
+    monkeypatch.setattr(core, "_solve_candidates", unexpected_translation)
+    action, info = core(np.zeros((3, 1)), None, measured_velocity=np.zeros((2, 1)))
+    assert info["explicit_rotation_candidate"]["selected"]
+    assert action[0, 0] == 0.
+    assert action[1, 0] > 0.

@@ -179,58 +179,8 @@ class neupan(torch.nn.Module):
         nom_input_np = self.ipath.generate_nom_ref_state(
             state, self.cur_vel_array, self.ref_speed, measured_velocity)
 
-        # The 3-D observation can contain tens of thousands of returns. Limit
-        # repeated candidate solves to real samples selected against the whole
-        # initial horizon; retain spatial coverage and rank by live geometry.
-        # The unabridged observation remains available to continuation checks.
-        max_preselected = self.pan.dune_max_num * 2
         full_points, full_heights, full_scope = points, point_heights, point_scope
         full_velocities = velocities
-        point_indices = None if points is None else np.arange(points.shape[1])
-        self.info["dynamic_input_points"] = 0 if points is None else int(points.shape[1])
-        if (getattr(self.pan, "dynamic_geometry", None) is not None and points is not None and
-                max_preselected > 0 and points.shape[1] > max_preselected and velocities is None):
-            # Cull only points whose component AABBs stay outside the nominal
-            # horizon and configured soft influence range. Keep a coverage
-            # sample; all original points are still checked against the final
-            # candidate trajectories below.
-            influence=float(self.pan.nrmp_layer.d_max.detach().cpu().item())
-            near=self.pan.dynamic_geometry.trajectory_collision_candidates(
-                nom_input_np[2][:3,:],points,point_heights,point_scope,padding=influence,
-                sample_times=np.arange(nom_input_np[2].shape[1])*self.dt)
-            coverage=np.linspace(0,points.shape[1]-1,self.pan.dune_max_num,dtype=np.int64)
-            near[coverage]=True
-            selected=np.flatnonzero(near)
-            points=points[:,selected]
-            point_indices=point_indices[selected]
-            if point_heights is not None: point_heights=point_heights[selected]
-            if point_scope is not None: point_scope=point_scope[selected]
-        if (getattr(self.pan, "dynamic_geometry", None) is not None and points is not None and
-                max_preselected > 0 and points.shape[1] > max_preselected):
-            point_tensor=np_to_tensor(points)
-            point_velocity=(torch.zeros_like(point_tensor) if velocities is None else np_to_tensor(velocities))
-            selected=self.pan.select_obstacle_indices(
-                np_to_tensor(nom_input_np[2]),point_tensor,point_velocity,max_preselected,self.dt,
-                robot_geometry=self.pan.dynamic_geometry,
-                point_heights=None if point_heights is None else np_to_tensor(point_heights),
-                point_scope=None if point_scope is None else to_device(torch.as_tensor(point_scope))).cpu().numpy()
-            points=points[:,selected]
-            point_indices=point_indices[selected]
-            if velocities is not None: velocities=velocities[:,selected]
-            if point_heights is not None: point_heights=point_heights[selected]
-            if point_scope is not None: point_scope=point_scope[selected]
-        self.info["dynamic_selected_points"] = 0 if points is None else int(points.shape[1])
-
-        # convert to tensor
-        nom_input_tensor = [np_to_tensor(n) for n in nom_input_np]
-        obstacle_points_tensor = np_to_tensor(points) if points is not None else None
-        point_velocities_tensor = (
-            np_to_tensor(velocities) if velocities is not None else None
-        )
-
-        measured_velocity_tensor = (
-            np_to_tensor(measured_velocity) if measured_velocity is not None else None
-        )
         compare_candidates = (self.candidate_avoidance_enabled and
                               self.robot.kinematics == "diff" and not self.pan.no_obs)
         heading_delta = self._heading_target(state, nom_input_np[2], nom_input_np[3]) if compare_candidates else None
@@ -243,12 +193,80 @@ class neupan(torch.nn.Module):
                   if explicit is not None else None)
         if explicit is None:
             self._explicit_escape_preference = None
+            terminal_in_horizon = (
+                self.ipath.curve_index + 1 == self.ipath.curve_number
+                and np.linalg.norm(nom_input_np[2][:2, -1] - self.ipath.cur_curve[-1][:2, 0])
+                <= self.ipath.close_threshold
+            )
+            if (heading_delta is not None and terminal_in_horizon
+                    and self.preferred_avoidance_mode in (None, "heading")):
+                direct = self._explicit_rotation_candidate(
+                    state, heading_delta, full_points, full_velocities, measured_velocity, full_heights, full_scope)
+                if direct is not None:
+                    # A feasible turn already aligns the chassis with the
+                    # current travel segment. The sweep includes braking from
+                    # the measured velocity and the entire arm geometry.
+                    self.info["explicit_rotation_candidate"]["seed_mode"] = "heading"
+                    self.preferred_avoidance_side = int(np.sign(heading_delta))
+                    self.preferred_avoidance_mode = "heading"
         elif direct is not None:
             self._explicit_escape_preference = None
         else:
             direct = self._explicit_rotation_escape(
                 state, explicit[1], full_points, full_velocities, measured_velocity,
                 full_heights, full_scope)
+
+        point_indices = None if points is None else np.arange(points.shape[1])
+        self.info["dynamic_input_points"] = 0 if points is None else int(points.shape[1])
+        if direct is None:
+            # The 3-D observation can contain tens of thousands of returns. Limit
+            # repeated candidate solves to real samples selected against the whole
+            # initial horizon; retain spatial coverage and rank by live geometry.
+            # The unabridged observation remains available to continuation checks.
+            max_preselected = self.pan.dune_max_num * 2
+            if (getattr(self.pan, "dynamic_geometry", None) is not None and points is not None and
+                    max_preselected > 0 and points.shape[1] > max_preselected and velocities is None):
+                # Cull only points whose component AABBs stay outside the nominal
+                # horizon and configured soft influence range. Keep a coverage
+                # sample; all original points are still checked against the final
+                # candidate trajectories below.
+                influence=float(self.pan.nrmp_layer.d_max.detach().cpu().item())
+                near=self.pan.dynamic_geometry.trajectory_collision_candidates(
+                    nom_input_np[2][:3,:],points,point_heights,point_scope,padding=influence,
+                    sample_times=np.arange(nom_input_np[2].shape[1])*self.dt)
+                coverage=np.linspace(0,points.shape[1]-1,self.pan.dune_max_num,dtype=np.int64)
+                near[coverage]=True
+                selected=np.flatnonzero(near)
+                points=points[:,selected]
+                point_indices=point_indices[selected]
+                if point_heights is not None: point_heights=point_heights[selected]
+                if point_scope is not None: point_scope=point_scope[selected]
+            if (getattr(self.pan, "dynamic_geometry", None) is not None and points is not None and
+                    max_preselected > 0 and points.shape[1] > max_preselected):
+                point_tensor=np_to_tensor(points)
+                point_velocity=(torch.zeros_like(point_tensor) if velocities is None else np_to_tensor(velocities))
+                selected=self.pan.select_obstacle_indices(
+                    np_to_tensor(nom_input_np[2]),point_tensor,point_velocity,max_preselected,self.dt,
+                    robot_geometry=self.pan.dynamic_geometry,
+                    point_heights=None if point_heights is None else np_to_tensor(point_heights),
+                    point_scope=None if point_scope is None else to_device(torch.as_tensor(point_scope))).cpu().numpy()
+                points=points[:,selected]
+                point_indices=point_indices[selected]
+                if velocities is not None: velocities=velocities[:,selected]
+                if point_heights is not None: point_heights=point_heights[selected]
+                if point_scope is not None: point_scope=point_scope[selected]
+        self.info["dynamic_selected_points"] = 0 if points is None else int(points.shape[1])
+
+        # convert to tensor
+        nom_input_tensor = [np_to_tensor(n) for n in nom_input_np]
+        obstacle_points_tensor = np_to_tensor(points) if points is not None else None
+        point_velocities_tensor = (
+            np_to_tensor(velocities) if velocities is not None else None
+        )
+
+        measured_velocity_tensor = (
+            np_to_tensor(measured_velocity) if measured_velocity is not None else None
+        )
         if direct is not None:
             opt_state_tensor, opt_vel_tensor, opt_distance_tensor = direct
         elif compare_candidates and (heading_delta is not None or

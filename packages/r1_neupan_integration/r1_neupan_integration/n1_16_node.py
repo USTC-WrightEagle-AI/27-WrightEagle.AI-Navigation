@@ -47,6 +47,8 @@ from r1_neupan_integration.latest_input_scheduler import LatestInputScheduler
 from r1_neupan_integration.latency_compensation import SolveLatency, predict_pose
 
 
+_FUSED_SCENE_PENDING = object()
+
 def encode_semantic(payload: dict[str, Any]) -> str:
     """Normalize NumPy values without changing finite-value validation."""
     def numeric_default(value):
@@ -340,6 +342,8 @@ class N116Node(N115Node):
         self._arm_obstacle_scenes = None
         self._fused_origins = {}
         self._bound_fused_origins = (None, None)
+        self._scene_waiting_scan = None
+        self._uses_fused_origins = False
         if getattr(self, "_dynamic_neupan_geometry_enabled", False):
             import yaml
             with open(self.client.config_path, encoding="utf-8") as config_file:
@@ -354,9 +358,10 @@ class N116Node(N115Node):
                 tf = self.tf_buffer.lookup_transform(
                     self.map_frame, frame, rclpy.time.Time(nanoseconds=stamp_ns))
                 return transform_matrix(tf.transform)
-            self._arm_obstacle_scenes = LatestArmObstacleScenes(lookup_sensor)
+            self._arm_obstacle_scenes = LatestArmObstacleScenes(lookup_sensor, on_ready=self._wake_for_fused_scene)
             origin_topic = str(self.get_parameter("dynamic_beam_origin_topic").value)
             if origin_topic:
+                self._uses_fused_origins = True
                 self._arm_origins_sub = self.create_subscription(
                     UInt64MultiArray, origin_topic, self._fused_origin_callback,
                     qos_profile_sensor_data, callback_group=self.callback_group)
@@ -402,6 +407,8 @@ class N116Node(N115Node):
             self._run_from_latest_input, self._planner_scheduler_error
         )
         self._planner_scheduler.start()
+        if self._uses_fused_origins:
+            self._scene_wake_timer = self.create_timer(.025, self._wake_for_fused_scene)
         self.get_logger().info(
             "N1.16 planner scheduling is scan-driven with a one-slot latest-input queue"
         )
@@ -428,10 +435,17 @@ class N116Node(N115Node):
             self._fused_origins[stamp] = message.data
             while len(self._fused_origins) > 8:
                 del self._fused_origins[next(iter(self._fused_origins))]
+        self._wake_for_fused_scene()
+
+    def _wake_for_fused_scene(self):
+        if self._scene_waiting_scan is not None:
+            self._planner_input_updated()
 
     def _origins_for_processed_scan(self, scan_counter):
-        # Called under state_lock with this scan's accepted points. A delayed
-        # message cannot turn an already used scan into a different scene.
+        # Both planning and continuation bind the same observation. A scan
+        # can wait briefly for its own source transforms, before being used.
+        if not self._uses_fused_origins:
+            return None
         from .obstacle_scene import paired_beam_origins
         bound_counter, bound_scene = self._bound_fused_origins
         if bound_counter == scan_counter:
@@ -440,8 +454,16 @@ class N116Node(N115Node):
         data = self._fused_origins.get(stamp)
         origins = None if data is None else paired_beam_origins(
             data, stamp, self.latest_scan_ranges, self.latest_scan_beam_indices)
+        exact = {} if origins is None else self._arm_obstacle_scenes.snapshot(origins[0], exact=True)
+        if (len(exact) != 2 and
+                time.monotonic() - self.latest_scan_receive_monotonic < .065):
+            self._scene_waiting_scan = scan_counter
+            return _FUSED_SCENE_PENDING
+        self._scene_waiting_scan = None
+        # Partial provenance still resolves the exact source that is present.
+        # Other points keep the conservative height validity they already had.
         bound_scene = (None if origins is None else
-                       (origins, self._arm_obstacle_scenes.snapshot(origins[0])))
+                       (origins, exact if len(exact) == 2 else self._arm_obstacle_scenes.snapshot(origins[0])))
         self._bound_fused_origins = (scan_counter, bound_scene)
         return bound_scene
 
@@ -634,6 +656,8 @@ class N116Node(N115Node):
             local = self.latest_local_scan_points.copy()
             stamp = self.latest_scan_stamp_sec
             bound_scene = None if geometry is None else self._origins_for_processed_scan(scan)
+            if bound_scene is _FUSED_SCENE_PENDING:
+                return
             received = self.latest_scan_receive_monotonic
             base_z = float(getattr(self, "base_height_map", 0.0))
             base_pose = getattr(self, "base_pose_world", None)
@@ -1192,6 +1216,9 @@ class N116Node(N115Node):
                 gear_transition_pending = self.pending_gear is not None
                 bound_scene = (self._origins_for_processed_scan(scan_counter)
                                if getattr(self, "_dynamic_neupan_geometry_enabled", False) else None)
+                if bound_scene is _FUSED_SCENE_PENDING:
+                    self._trace_wait_state("fused_scan_sources", scan_counter=scan_counter)
+                    return
                 previous_scan = int(self.last_processed_scan)
                 self.last_processed_scan = scan_counter
             point_heights = point_scope = None
@@ -1202,6 +1229,9 @@ class N116Node(N115Node):
                  oldest_sensor, point_sources) = self._make_arm_obstacle_scene(
                     points, scan_stamp, geometry_snapshot, base_z, base_pose, bound_scene)
                 scan_receive = min(scan_receive, oldest_sensor)
+                fused_count = point_sources[0][2]
+                scan_filter["fused_height_points"] = int(np.isfinite(point_heights[:fused_count]).sum())
+                scan_filter["fused_height_total"] = int(fused_count)
             # Predict the pose at command availability from stamped TF and
             # measured twist; the world obstacle observation is unchanged.
             ros_now = self.get_clock().now().nanoseconds * 1e-9

@@ -69,3 +69,23 @@ def make_hw1_path():
     )
     return InitialPath(config["receding"], config["step_time"], config["ref_speed"],
                        robot, **config["ipath"]), config
+
+
+def test_same_direction_progress_projects_onto_resampled_path():
+    ipath, _ = make_hw1_path()
+
+    def path(samples, gear=1.):
+        return [np.array([[x], [0.], [0.], [gear]]) for x in samples]
+
+    ipath.set_initial_path(path(np.linspace(0., 1., 11)))
+    previous = ipath.curve_list
+    progress = (0, 5)
+    ipath.curve_index, ipath.point_index = progress
+    state = np.array([[.54], [.01], [0.]])
+    ipath.set_initial_path(path(np.linspace(0., 1., 21)))
+    ipath.project_translation_progress(state, previous, progress)
+    assert (ipath.curve_index, ipath.point_index) == (0, 10)
+
+    ipath.set_initial_path(path(np.linspace(0., 1., 21), gear=-1.))
+    ipath.project_translation_progress(state, previous, progress)
+    assert (ipath.curve_index, ipath.point_index) == (0, 0)

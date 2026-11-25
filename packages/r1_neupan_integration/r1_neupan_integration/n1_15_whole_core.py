@@ -1133,7 +1133,12 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                 # obstacle-dependent optimizer state below.
                 previous_velocity = (np.asarray(planner.cur_vel_array).copy()
                                      if retain_intent else None)
+                previous_curves = planner.ipath.curve_list
+                previous_progress = (planner.ipath.curve_index, planner.ipath.point_index)
                 _set_path(planner, next_path, resolved=True)
+                if retain_intent:
+                    planner.ipath.project_translation_progress(
+                        _unpack_array(request["state"]), previous_curves, previous_progress)
                 # InitialPath transfers only a compatible cursor. Preserve
                 # its decision across the optimizer reset for the same task.
                 progress = (planner.ipath.curve_index, planner.ipath.point_index)
