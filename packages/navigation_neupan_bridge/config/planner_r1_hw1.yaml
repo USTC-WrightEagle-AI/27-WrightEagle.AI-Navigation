@@ -53,5 +53,5 @@ adjust:
   # Distance objective and bounds are internal NeuPAN optimization terms.
   eta: 3.8
   d_max: 0.45
-  d_min: 0.25
+  d_min: 0.15
   ro_obs: 4000
