@@ -3,8 +3,47 @@ from __future__ import annotations
 import numpy as np
 
 
+def paired_beam_origins(data, scan_stamp_ns, ranges, indices):
+    """Decode only origins paired to the accepted scan's stamp and exact ranges."""
+    words = np.asarray(data, dtype=np.uint64)
+    ranges = np.asarray(ranges, dtype=np.float32)
+    if (words.ndim != 1 or words.size != ranges.size + 3 or
+            int(words[0]) != scan_stamp_ns or min(words[1:3]) != words[0]):
+        return None
+    entries = words[3:][indices]
+    expected = (entries >> np.uint64(32)).astype(np.uint32)
+    encoded = entries.astype(np.uint32)
+    encoded[expected != ranges[indices].view(np.uint32)] = 0
+    return (int(words[1]), int(words[2])), encoded
+
+
+def fused_beam_heights(origins, front, rear, base_z, base_pose):
+    """Resolve winners to the same stamped observations supplied to arm geometry."""
+    if origins is None:
+        return None
+    stamps, encoded = origins
+    heights = np.full(encoded.shape, np.nan)
+    for source, (stamp, record) in enumerate(zip(stamps, (front, rear))):
+        if record is None or record["stamp_ns"] != stamp:
+            continue
+        raw = record["source_indices"]
+        if not raw.size:
+            continue
+        beams = np.flatnonzero((encoded >= 2) & ((encoded & 1) == source))
+        source_indices = (encoded[beams] >> 1) - 1
+        rows = np.minimum(np.searchsorted(raw, source_indices), raw.size - 1)
+        found = raw[rows] == source_indices
+        heights[beams[found]] = _base_heights(record["points"][:, rows[found]], base_z, base_pose)
+    return heights
+
+
+def _base_heights(xyz, base_z, pose):
+    return (xyz[2] - base_z if pose is None else
+            pose[:3, 2] @ (xyz - pose[:3, 3:4]))
+
+
 def assemble_scene(scan_xy, cloud_world_xyz=None, rear_world_xyz=None, base_z_world=0., arm_geometry=None,
-                   visibility_proven=False, base_pose_world=None, horizon_sec=None, *, source_counts=None):
+                   visibility_proven=False, base_pose_world=None, horizon_sec=None, *, source_counts=None, fused_heights=None):
     """Keep the 2-D scan for chassis and add height-tagged arm observations.
 
     Unknown or missing sensor information is never treated as clear space:
@@ -34,8 +73,15 @@ def assemble_scene(scan_xy, cloud_world_xyz=None, rear_world_xyz=None, base_z_wo
     # observed. Only an explicit coverage certificate can downgrade a 2-D
     # obstacle to chassis-only.
     complete=all(x is not None for x in clouds) and arm_geometry is not None and visibility_proven
-    arrays=[scan];height=[np.full(scan.shape[1],np.nan)]
-    scope=[np.full(scan.shape[1],1 if complete else 0,dtype=np.uint8)]
+    scan_heights = (np.full(scan.shape[1], np.nan) if fused_heights is None else
+                    np.asarray(fused_heights, dtype=float))
+    if scan_heights.shape != (scan.shape[1],) or np.isinf(scan_heights).any():
+        raise ValueError("invalid fused beam heights")
+    # These source records contain the actual returns as 3-D arm obstacles.
+    # The matched, angularly quantized scan winners remain chassis obstacles.
+    arrays = [scan]
+    height = [scan_heights]
+    scope = [(complete | np.isfinite(scan_heights)).astype(np.uint8)]
     if source_counts is not None:
         source_counts.append(scan.shape[1])
     for xyz in clouds:
@@ -43,8 +89,7 @@ def assemble_scene(scan_xy, cloud_world_xyz=None, rear_world_xyz=None, base_z_wo
             if source_counts is not None:
                 source_counts.append(0)
             continue
-        z=(xyz[2,:]-base_z_world if pose is None else
-           pose[:3,2] @ (xyz-pose[:3,3:4]))
+        z = _base_heights(xyz, base_z_world, pose)
         if arm_geometry is not None:
             # The height interval comes from each measured component, never
             # from a generic fixed collision or braking distance.

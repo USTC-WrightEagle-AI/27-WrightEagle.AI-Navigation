@@ -318,6 +318,13 @@ def _build(context):
         }],
     )
     scan_fusion = None
+    fused_3d = use_3d and scan_source == "dual"
+    front_projection = {}
+    if fused_3d:
+        with open(os.path.join(config_dir, "lidar_r1_hw1.yaml"), encoding="utf-8") as source:
+            front_projection = yaml.safe_load(source)["/**"]["ros__parameters"]
+    use_indexed_projection = fused_3d and not front_projection["target_frame"]
+    beam_origin_topic = "/scan_neupan_mesh_shadow/beam_origins" if use_indexed_projection else ""
     if scan_source == "dual":
         scan_fusion = Node(
             package="r1_lidar_preprocess",
@@ -330,7 +337,12 @@ def _build(context):
                     "config", "scan_fusion_hw1.yaml"),
                 {"use_sim_time": False},
                 ({"rear_scan_topic": "/r1_arm_self_filter_3d/rear_scan",
-                  "output_scan_topic": "/scan_neupan_mesh_shadow"} if use_3d else {}),
+                  "output_scan_topic": "/scan_neupan_mesh_shadow"} if fused_3d else {}),
+                ({"front_cloud_topic": "/r1_arm_self_filter_3d/cloud",
+                  "beam_origin_topic": beam_origin_topic,
+                  **{f"front_{name}": float(front_projection[name]) for name in (
+                      "min_height", "max_height", "angle_min", "angle_max", "angle_increment",
+                      "range_min", "range_max", "scan_time")}} if use_indexed_projection else {}),
             ],
         )
     worker = Node(
@@ -349,6 +361,7 @@ def _build(context):
                 "dune_checkpoint_file": os.path.join(
                     integration_share, "config", "models", "dune_model_5000.pth"),
                 "scan_topic": navigation_scan_topic,
+                "dynamic_beam_origin_topic": beam_origin_topic,
                 "plan_input_topic": "/neupan_path",
                 "goal_topic": "/neupan_goal",
                 "map_frame": "map",
@@ -453,8 +466,10 @@ def _build(context):
         }],
     )
     nodes = [
-        preprocess, arm_footprint, footprint_sync, passage_clearance, localization_monitor, collision_guard, worker,
+        arm_footprint, footprint_sync, passage_clearance, localization_monitor, collision_guard, worker,
     ]
+    if not use_indexed_projection:
+        nodes.insert(0, preprocess)
     if scan_fusion is not None:
         nodes.insert(1, scan_fusion)
     if filter_3d is not None:

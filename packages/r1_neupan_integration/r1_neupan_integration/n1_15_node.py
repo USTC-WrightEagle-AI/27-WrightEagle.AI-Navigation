@@ -559,6 +559,7 @@ class N115Node(Node):
             & (angles <= self.scan_angle_range[1] + angle_epsilon)
         )
         valid_ranges, valid_angles = ranges[mask], angles[mask]
+        source_beam_indices = indices[mask]
         filter_ms = (time.perf_counter() - filter_started) * 1000.0
         filter_shape = "no_valid_points"
         filter_input_count = 0
@@ -630,6 +631,7 @@ class N115Node(Node):
                         )
                         filter_shape = "polygon"
                     local_points = local_points[:, keep]
+                    source_beam_indices = source_beam_indices[keep]
                 else:
                     filter_shape = "disabled"
                 raw_local_points = local_points.copy()
@@ -704,6 +706,7 @@ class N115Node(Node):
             self.raw_environment_points = None if raw_points is None else raw_points.copy()
             self.latest_local_scan_points = local_scan_snapshot
             self.latest_local_scan_counter = accepted_counter
+            self.latest_scan_beam_indices = source_beam_indices
             self.processed_scan_counter = accepted_counter
             self.latest_scan_update_monotonic = time.monotonic()
             self.latest_scan_metrics = {

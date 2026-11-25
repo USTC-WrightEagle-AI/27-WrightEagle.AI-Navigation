@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 
 
-def decode_xyz_timestamps(message):
+def decode_xyz_timestamps(message, *, with_source_indices=False):
     """Decode PointCloud2 XYZ and optional absolute FLOAT64 point timestamps.
 
     Returns (xyz[3,N], stamps_ns[N]); invalid XYZ samples are omitted. Point
@@ -57,7 +57,8 @@ def decode_xyz_timestamps(message):
         stamps = stamp_float[valid].astype(np.int64)
     else:
         stamps = np.full(np.count_nonzero(valid),header_stamp,dtype=np.int64)
-    return xyz[:,valid],stamps,per_point
+    result = (xyz[:,valid], stamps, per_point)
+    return (*result, np.flatnonzero(valid)) if with_source_indices else result
 
 
 
@@ -91,7 +92,7 @@ def project_cloud_to_world(xyz, stamps_ns, header_stamp_ns, bin_ns, max_span_ns,
     return world
 
 
-def project_scan_to_world(scan, bin_ns, max_span_ns, lookup):
+def project_scan_to_world(scan, bin_ns, max_span_ns, lookup, *, with_source_indices=False):
     """Preserve rear laser beam height and acquisition time in world coordinates."""
     start = int(scan.header.stamp.sec)*1_000_000_000 + int(scan.header.stamp.nanosec)
     ranges = np.asarray(scan.ranges,dtype=np.float64)
@@ -105,7 +106,8 @@ def project_scan_to_world(scan, bin_ns, max_span_ns, lookup):
     local=np.vstack((ranges[valid]*np.cos(angles[valid]),
                      ranges[valid]*np.sin(angles[valid]),
                      np.zeros(np.count_nonzero(valid))))
-    return project_cloud_to_world(local,times[valid],start,bin_ns,max_span_ns,lookup)
+    world = project_cloud_to_world(local,times[valid],start,bin_ns,max_span_ns,lookup)
+    return (world, np.flatnonzero(valid)) if with_source_indices else world
 
 
 def transform_matrix(transform):

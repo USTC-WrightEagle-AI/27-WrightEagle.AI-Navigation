@@ -1,6 +1,7 @@
 """One latest-only background transformer for auxiliary arm obstacle sensors."""
 from __future__ import annotations
 
+from collections import deque
 import threading
 import time
 import numpy as np
@@ -18,6 +19,7 @@ class LatestArmObstacleScenes:
         self._stopped=False
         self._pending={}
         self._results={}
+        self._history = {kind: deque(maxlen=8) for kind in ("front", "rear")}
         self._errors={}
         self._sequence=0
         self._thread=threading.Thread(target=self._run,name="arm-obstacle-scenes",daemon=True)
@@ -35,10 +37,17 @@ class LatestArmObstacleScenes:
         self._wake.set()
         return True
 
-    def snapshot(self):
+    def snapshot(self, source_stamps=None):
         with self._lock:
-            return {kind:{**item,"points":item["points"].copy()}
-                    for kind,item in self._results.items()}
+            selected = dict(self._results)
+            if source_stamps is not None:
+                for kind, stamp in zip(("front", "rear"), source_stamps):
+                    for item in reversed(self._history[kind]):
+                        if item["stamp_ns"] == stamp:
+                            selected[kind] = item
+                            break
+            return {kind: {**item, "points": item["points"].copy()}
+                    for kind, item in selected.items()}
 
     def close(self):
         with self._lock:self._stopped=True;self._pending.clear()
@@ -62,16 +71,20 @@ class LatestArmObstacleScenes:
                     lookup=lambda stamp:self.lookup(frame,stamp)
                     header=int(message.header.stamp.sec)*1_000_000_000+int(message.header.stamp.nanosec)
                     if kind=="front":
-                        xyz,stamps,_=decode_xyz_timestamps(message)
+                        xyz, stamps, _, source_indices = decode_xyz_timestamps(
+                            message, with_source_indices=True)
                         world=project_cloud_to_world(xyz,stamps,header,self.bin_ns,self.max_span_ns,lookup)
                     else:
-                        world=project_scan_to_world(message,self.bin_ns,self.max_span_ns,lookup)
+                        world, source_indices = project_scan_to_world(
+                            message, self.bin_ns, self.max_span_ns, lookup, with_source_indices=True)
                     item=dict(sequence=sequence,stamp_ns=header,received_monotonic=received,
-                              processed_monotonic=time.monotonic(),points=world)
+                              processed_monotonic=time.monotonic(), points=world,
+                              source_indices=source_indices)
                     with self._lock:
                         old=self._results.get(kind)
                         if not self._stopped and (old is None or header>old["stamp_ns"]):
                             self._results[kind]=item
+                            self._history[kind].append(item)
                 except Exception as exc:
                     # Retain original timestamp of last successful observation;
                     # a later arrival cannot make it fresh again.

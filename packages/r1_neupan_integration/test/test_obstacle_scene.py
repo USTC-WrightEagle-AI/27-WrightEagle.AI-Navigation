@@ -85,3 +85,43 @@ def test_future_arm_height_and_unknown_motion_preserve_observations():
     arm["uncertainty_rate_mps"]=None
     points,_,_,_=assemble_scene(np.empty((2,0)),cloud,arm_geometry=DynamicGeometry([base,arm]),horizon_sec=1.5)
     assert points.shape[1] == 2
+
+
+def test_paired_fused_beams_keep_chassis_and_use_original_height_for_arm():
+    from r1_neupan_integration.obstacle_scene import fused_beam_heights, paired_beam_origins
+
+    chassis = [[-.3, -.2], [.3, -.2], [.3, .2], [-.3, .2]]
+    arm = dict(polygon_xy=[[.4, .3], [.7, .3], [.7, .6], [.4, .6]],
+               z_min=.7, z_max=.9, uncertainty_rate_mps=0.)
+    geometry = DynamicGeometry([chassis, arm])
+    ranges = np.array([.6, .65, .1, .4], dtype=np.float32)
+    source_codes = np.array([3, 12, 4, 8], dtype=np.uint64)
+    words = (ranges.view(np.uint32).astype(np.uint64) << np.uint64(32)) | source_codes
+    stamps = np.array([100_000_000, 105_000_000, 100_000_000], dtype=np.uint64)
+    data = np.concatenate((stamps, words))
+    kept = np.array([0, 1, 2])
+    origins = paired_beam_origins(data, 100_000_000, ranges, kept)
+    front = dict(stamp_ns=105_000_000, source_indices=np.array([1, 5]),
+                 points=np.array([[.1, .63], [0., .48], [.1, .8]]))
+    rear = dict(stamp_ns=100_000_000, source_indices=np.array([0]),
+                points=np.array([[.5], [.45], [.267]]))
+    heights = fused_beam_heights(origins, front, rear, 0., None)
+    scan = np.array([[.5, .62, .1], [.45, .47, 0.]])
+    points, z, scope, _ = assemble_scene(
+        scan, front["points"], rear["points"], arm_geometry=geometry, fused_heights=heights)
+    np.testing.assert_array_equal(points[:, :3], scan)
+    np.testing.assert_array_equal(points[:, 3:], front["points"][:2, 1:2])
+    np.testing.assert_allclose(z, [.267, .8, .1, .8])
+    assert scope.tolist() == [1, 1, 1, 2]
+    distances, _, _ = geometry.distance_and_normal(points, z, scope)
+    assert distances[0] > 0.   # Low rear return clears the arm.
+    assert distances[2] < 0.   # The low return still constrains the chassis.
+    assert distances[3] < 0.   # The original high return still constrains the arm.
+
+    wrong_range = ranges.copy()
+    wrong_range[0] += .01
+    origins = paired_beam_origins(data, 100_000_000, wrong_range, kept)
+    heights = fused_beam_heights(origins, front, rear, 0., None)
+    assert np.isnan(heights[0])
+    assert np.isnan(fused_beam_heights(origins, dict(front, stamp_ns=105_000_001),
+                                     None, 0., None)).all()

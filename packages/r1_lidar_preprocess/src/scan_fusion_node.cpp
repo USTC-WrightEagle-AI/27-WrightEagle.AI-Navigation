@@ -1,7 +1,9 @@
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <memory>
@@ -13,6 +15,8 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/laser_scan.hpp"
+#include "sensor_msgs/msg/point_cloud2.hpp"
+#include "std_msgs/msg/u_int64_multi_array.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "tf2/LinearMath/Matrix3x3.h"
 #include "tf2/LinearMath/Quaternion.h"
@@ -25,6 +29,7 @@ namespace
 struct ScanSnapshot
 {
   sensor_msgs::msg::LaserScan scan;
+  std::vector<std::uint32_t> origins;
   std::chrono::steady_clock::time_point received;
   bool available{false};
 };
@@ -103,10 +108,40 @@ public:
       throw std::runtime_error("scan fusion output has fewer than two bins");
     }
 
+    const auto cloud_topic = declare_parameter<std::string>("front_cloud_topic", "");
+    const auto origin_topic = declare_parameter<std::string>("beam_origin_topic", "");
+    front_angle_min_ = declare_parameter<double>("front_angle_min", angle_min_);
+    front_angle_max_ = declare_parameter<double>("front_angle_max", angle_max_);
+    front_angle_increment_ = declare_parameter<double>("front_angle_increment", angle_increment_);
+    front_range_min_ = declare_parameter<double>("front_range_min", range_min_);
+    front_range_max_ = declare_parameter<double>("front_range_max", range_max_);
+    front_scan_time_ = declare_parameter<double>("front_scan_time", scan_time_);
+    front_min_height_ = declare_parameter<double>("front_min_height", -0.04);
+    front_max_height_ = declare_parameter<double>("front_max_height", 0.55);
+    if (!(front_min_height_ <= front_max_height_) || !std::isfinite(front_min_height_) ||
+      !std::isfinite(front_max_height_) || !std::isfinite(front_angle_min_) ||
+      !std::isfinite(front_angle_max_) || !std::isfinite(front_angle_increment_) ||
+      !(front_angle_increment_ > 0.) || !(front_angle_min_ < front_angle_max_) ||
+      !std::isfinite(front_range_min_) || !std::isfinite(front_range_max_) ||
+      !(0. <= front_range_min_ && front_range_min_ < front_range_max_) ||
+      !std::isfinite(front_scan_time_) || !(front_scan_time_ >= 0.))
+    {
+      throw std::invalid_argument("invalid front cloud projection parameters");
+    }
     const auto sensor_qos = rclcpp::SensorDataQoS();
-    livox_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
-      livox_topic_, sensor_qos,
-      [this](sensor_msgs::msg::LaserScan::SharedPtr message) { receiveScan(message, true); });
+    if (cloud_topic.empty()) {
+      livox_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
+        livox_topic_, sensor_qos,
+        [this](sensor_msgs::msg::LaserScan::SharedPtr message) {receiveScan(message, true);});
+    } else {
+      front_scan_pub_ = create_publisher<sensor_msgs::msg::LaserScan>(livox_topic_, sensor_qos);
+      front_cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
+        cloud_topic, sensor_qos,
+        [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud) {projectFrontCloud(*cloud);});
+    }
+    if (!origin_topic.empty()) {
+      origin_pub_ = create_publisher<std_msgs::msg::UInt64MultiArray>(origin_topic, sensor_qos);
+    }
     rear_sub_ = create_subscription<sensor_msgs::msg::LaserScan>(
       rear_topic_, sensor_qos,
       [this](sensor_msgs::msg::LaserScan::SharedPtr message) { receiveScan(message, false); });
@@ -121,12 +156,15 @@ public:
   }
 
 private:
-  void receiveScan(const sensor_msgs::msg::LaserScan::SharedPtr & message, const bool livox)
+  void receiveScan(
+    const sensor_msgs::msg::LaserScan::SharedPtr & message, const bool livox,
+    std::vector<std::uint32_t> origins = {})
   {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       ScanSnapshot snapshot;
       snapshot.scan = *message;
+      snapshot.origins = std::move(origins);
       snapshot.received = std::chrono::steady_clock::now();
       snapshot.available = true;
       if (livox) {
@@ -144,6 +182,74 @@ private:
         history.pop_front();
       }
     }
+  }
+
+  void projectFrontCloud(const sensor_msgs::msg::PointCloud2 & cloud)
+  {
+    constexpr auto max_index = std::numeric_limits<std::uint32_t>::max() >> 1;
+    if (cloud.is_bigendian || cloud.header.frame_id.empty() ||
+      static_cast<std::uint64_t>(cloud.width) * cloud.height >= max_index ||
+      static_cast<std::size_t>(cloud.row_step) <
+      static_cast<std::size_t>(cloud.width) * cloud.point_step ||
+      cloud.data.size() < static_cast<std::size_t>(cloud.row_step) * cloud.height)
+    {
+      return;
+    }
+    std::array<std::uint32_t, 3> offsets{};
+    for (std::size_t i = 0; i < offsets.size(); ++i) {
+      const auto field = std::find_if(cloud.fields.begin(), cloud.fields.end(),
+        [i](const auto & entry) {return entry.name == std::string(1, "xyz"[i]);});
+      if (field == cloud.fields.end() || field->datatype != sensor_msgs::msg::PointField::FLOAT32 ||
+        field->count != 1 || field->offset + sizeof(float) > cloud.point_step)
+      {
+        return;
+      }
+      offsets[i] = field->offset;
+    }
+    auto scan = std::make_shared<sensor_msgs::msg::LaserScan>();
+    scan->header = cloud.header;
+    scan->angle_min = static_cast<float>(front_angle_min_);
+    scan->angle_max = static_cast<float>(front_angle_max_);
+    scan->angle_increment = static_cast<float>(front_angle_increment_);
+    scan->range_min = static_cast<float>(front_range_min_);
+    scan->range_max = static_cast<float>(front_range_max_);
+    scan->scan_time = static_cast<float>(front_scan_time_);
+    const auto bins = static_cast<std::size_t>(std::ceil((front_angle_max_ - front_angle_min_) / front_angle_increment_));
+    scan->ranges.assign(bins, std::numeric_limits<float>::infinity());
+    std::vector<std::uint32_t> origins(bins);
+    for (std::uint32_t row = 0; row < cloud.height; ++row) {
+      for (std::uint32_t col = 0; col < cloud.width; ++col) {
+        const auto * input = cloud.data.data() + static_cast<std::size_t>(row) * cloud.row_step +
+          static_cast<std::size_t>(col) * cloud.point_step;
+        std::array<float, 3> xyz{};
+        for (std::size_t axis = 0; axis < xyz.size(); ++axis) {
+          std::memcpy(&xyz[axis], input + offsets[axis], sizeof(float));
+        }
+        if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) ||
+          !std::isfinite(xyz[2]) || xyz[2] < front_min_height_ || xyz[2] > front_max_height_)
+        {
+          continue;
+        }
+        const double range = std::hypot(static_cast<double>(xyz[0]), static_cast<double>(xyz[1]));
+        const double angle = std::atan2(static_cast<double>(xyz[1]), static_cast<double>(xyz[0]));
+        if (range < front_range_min_ || range > front_range_max_ || angle < front_angle_min_ || angle > front_angle_max_) {
+          continue;
+        }
+        const auto bin = static_cast<std::size_t>((angle - front_angle_min_) / front_angle_increment_);
+        if (bin >= bins) {
+          continue;
+        }
+        const auto candidate = static_cast<float>(range);
+        if (candidate < scan->ranges[bin]) {
+          scan->ranges[bin] = candidate;
+          origins[bin] = 2 * (row * cloud.width + col + 1);
+        } else if (candidate == scan->ranges[bin]) {
+          origins[bin] = 0;
+        }
+      }
+    }
+    front_scan_pub_->publish(*scan);
+    receiveScan(scan, true, std::move(origins));
   }
 
   void tryPublishFusion()
@@ -242,8 +348,10 @@ private:
 
     std::vector<float> ranges(output_size_, std::numeric_limits<float>::infinity());
     std::string transform_error;
-    if (!mergeScan(livox.scan, ranges, transform_error, self_filter_margin_m_) ||
-      !mergeScan(rear.scan, ranges, transform_error, rear_self_filter_margin_m_)) {
+    std::vector<std::uint32_t> origins(origin_pub_ ? output_size_ : 0);
+    if (!mergeScan(livox, ranges, transform_error, self_filter_margin_m_, origins, false) ||
+      !mergeScan(rear, ranges, transform_error, rear_self_filter_margin_m_, origins, true))
+    {
       publishStatus("transform_unavailable:" + transform_error);
       return;
     }
@@ -261,14 +369,31 @@ private:
     output.range_max = static_cast<float>(range_max_);
     output.ranges = std::move(ranges);
     output.intensities.assign(output_size_, 0.0F);
+    if (origin_pub_) {
+      std_msgs::msg::UInt64MultiArray msg;
+      // Header: fused stamp, Livox stamp, rear stamp. Each subsequent word
+      // packs the fused range's float bits above the selected raw point index.
+      // Low 32 bits: (point_index + 1) * 2 + source (0 front, 1 rear).
+      msg.data = {static_cast<std::uint64_t>(rclcpp::Time(output.header.stamp).nanoseconds()),
+        static_cast<std::uint64_t>(livox_stamp.nanoseconds()),
+        static_cast<std::uint64_t>(rear_stamp.nanoseconds())};
+      msg.data.reserve(3 + origins.size());
+      for (std::size_t i = 0; i < origins.size(); ++i) {
+        std::uint32_t range_bits;
+        std::memcpy(&range_bits, &output.ranges[i], sizeof(range_bits));
+        msg.data.push_back((static_cast<std::uint64_t>(range_bits) << 32) | origins[i]);
+      }
+      origin_pub_->publish(msg);
+    }
     scan_pub_->publish(output);
     publishStatus("ok");
   }
 
   bool mergeScan(
-    const sensor_msgs::msg::LaserScan & scan, std::vector<float> & fused_ranges,
-    std::string & error, double self_filter_margin_m)
+    const ScanSnapshot & input, std::vector<float> & fused_ranges, std::string & error,
+    double self_filter_margin_m, std::vector<std::uint32_t> & origins, bool rear)
   {
+    const auto & scan = input.scan;
     if (scan.header.frame_id.empty()) {
       error = "empty_source_frame";
       return false;
@@ -318,8 +443,18 @@ private:
       if (bin < 0 || static_cast<size_t>(bin) >= fused_ranges.size()) {
         continue;
       }
-      fused_ranges[static_cast<size_t>(bin)] = std::min(
-        fused_ranges[static_cast<size_t>(bin)], static_cast<float>(range));
+      const auto candidate = static_cast<float>(range);
+      auto & current = fused_ranges[bin];
+      if (candidate < current) {
+        current = candidate;
+        if (!origins.empty()) {
+          origins[bin] = rear ? static_cast<std::uint32_t>(2 * (index + 1) + 1) :
+            (input.origins.empty() ? 0 : input.origins[index]);
+        }
+      } else if (!origins.empty() && candidate == current) {
+        // A coincident winning ray of another height can still hit the arm.
+        origins[bin] = 0;
+      }
     }
     return true;
   }
@@ -358,6 +493,17 @@ private:
   std::string rear_topic_;
   std::string output_topic_;
   std::string status_topic_;
+  double front_angle_min_;
+  double front_angle_max_;
+  double front_angle_increment_;
+  double front_range_min_;
+  double front_range_max_;
+  double front_scan_time_;
+  double front_min_height_;
+  double front_max_height_;
+  rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr front_cloud_sub_;
+  rclcpp::Publisher<sensor_msgs::msg::LaserScan>::SharedPtr front_scan_pub_;
+  rclcpp::Publisher<std_msgs::msg::UInt64MultiArray>::SharedPtr origin_pub_;
   double angle_min_;
   double angle_max_;
   double angle_increment_;

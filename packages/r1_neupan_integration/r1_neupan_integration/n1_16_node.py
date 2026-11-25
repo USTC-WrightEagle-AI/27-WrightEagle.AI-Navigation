@@ -26,7 +26,7 @@ from rcl_interfaces.msg import SetParametersResult
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.node import Node
-from std_msgs.msg import Float64MultiArray, String
+from std_msgs.msg import Float64MultiArray, String, UInt64MultiArray
 
 from r1_neupan_integration.n1_15_node import N115Node
 from r1_neupan_integration.n1_16_bridge import (
@@ -140,6 +140,7 @@ class N116Node(N115Node):
         self.declare_parameter("planner_result_topic", "/neupan_planner_result")
         self.declare_parameter("dynamic_neupan_geometry_enabled", False)
         self.declare_parameter("dynamic_neupan_geometry_topic", "/r1_arm_geometry_snapshot")
+        self.declare_parameter("dynamic_beam_origin_topic", "")
         self.declare_parameter("dynamic_front_cloud_topic", "/r1_arm_self_filter_3d/cloud")
         self.declare_parameter("dynamic_rear_scan_topic", "/r1_arm_self_filter_3d/rear_scan")
         self.declare_parameter("dynamic_scene_max_skew_sec", 0.15)
@@ -337,6 +338,8 @@ class N116Node(N115Node):
         self._arm_geometry_snapshot = None
         self._arm_geometry_previous = None
         self._arm_obstacle_scenes = None
+        self._fused_origins = {}
+        self._bound_fused_origins = (None, None)
         if getattr(self, "_dynamic_neupan_geometry_enabled", False):
             import yaml
             with open(self.client.config_path, encoding="utf-8") as config_file:
@@ -352,6 +355,11 @@ class N116Node(N115Node):
                     self.map_frame, frame, rclpy.time.Time(nanoseconds=stamp_ns))
                 return transform_matrix(tf.transform)
             self._arm_obstacle_scenes = LatestArmObstacleScenes(lookup_sensor)
+            origin_topic = str(self.get_parameter("dynamic_beam_origin_topic").value)
+            if origin_topic:
+                self._arm_origins_sub = self.create_subscription(
+                    UInt64MultiArray, origin_topic, self._fused_origin_callback,
+                    qos_profile_sensor_data, callback_group=self.callback_group)
             self._arm_geometry_sub = self.create_subscription(
                 String, str(self.get_parameter("dynamic_neupan_geometry_topic").value),
                 self.arm_geometry_snapshot_callback, 1,
@@ -412,8 +420,34 @@ class N116Node(N115Node):
             self._arm_geometry_snapshot = snapshot
         self._planner_input_updated()
 
-    def _make_arm_obstacle_scene(self, points, scan_stamp, snapshot, base_z, base_pose=None):
-        from .obstacle_scene import assemble_scene, select_sensor_scenes
+    def _fused_origin_callback(self, message):
+        if len(message.data) <= 3:
+            return
+        stamp = int(message.data[0])
+        with self.state_lock:
+            self._fused_origins[stamp] = message.data
+            while len(self._fused_origins) > 8:
+                del self._fused_origins[next(iter(self._fused_origins))]
+
+    def _origins_for_processed_scan(self, scan_counter):
+        # Called under state_lock with this scan's accepted points. A delayed
+        # message cannot turn an already used scan into a different scene.
+        from .obstacle_scene import paired_beam_origins
+        bound_counter, bound_scene = self._bound_fused_origins
+        if bound_counter == scan_counter:
+            return bound_scene
+        stamp = self._last_accepted_scan_stamp_ns
+        data = self._fused_origins.get(stamp)
+        origins = None if data is None else paired_beam_origins(
+            data, stamp, self.latest_scan_ranges, self.latest_scan_beam_indices)
+        bound_scene = (None if origins is None else
+                       (origins, self._arm_obstacle_scenes.snapshot(origins[0])))
+        self._bound_fused_origins = (scan_counter, bound_scene)
+        return bound_scene
+
+    def _make_arm_obstacle_scene(self, points, scan_stamp, snapshot, base_z, base_pose=None,
+                                 bound_scene=None):
+        from .obstacle_scene import assemble_scene, fused_beam_heights, select_sensor_scenes
         from neupan.dynamic_geometry import DynamicGeometry
         # Geometry snapshot contains arms; the first component is always the
         # actual configured chassis, whose vertical range remains unknown.
@@ -429,14 +463,17 @@ class N116Node(N115Node):
         geometry=DynamicGeometry([base,*snapshot.planner_components(previous)],
                                  source_age_sec=0. if age is None else age)
         mono_now=time.monotonic()
+        origins, sensors = ((None, self._arm_obstacle_scenes.snapshot())
+                            if bound_scene is None else bound_scene)
         front,rear=select_sensor_scenes(
-            self._arm_obstacle_scenes.snapshot(),int(round(scan_stamp*1e9)),
+            sensors, min(origins[0]) if origins is not None else int(round(scan_stamp*1e9)),
             ros_now,float(self.get_parameter("dynamic_scene_max_skew_sec").value),
             self._continuation_timeout,return_records=True)
         source_counts = []
         result=assemble_scene(points,None if front is None else front["points"],
                               None if rear is None else rear["points"],
                               base_z_world=base_z,arm_geometry=geometry,base_pose_world=base_pose,
+                              fused_heights=fused_beam_heights(origins, front, rear, base_z, base_pose),
                               horizon_sec=getattr(self,"_dynamic_horizon_sec",None),
                               source_counts=source_counts)
         oldest = min((mono_now-(ros_now-r["stamp_ns"])*1e-9 for r in (front,rear) if r is not None),
@@ -596,6 +633,7 @@ class N116Node(N115Node):
             scan = self.scan_counter
             local = self.latest_local_scan_points.copy()
             stamp = self.latest_scan_stamp_sec
+            bound_scene = None if geometry is None else self._origins_for_processed_scan(scan)
             received = self.latest_scan_receive_monotonic
             base_z = float(getattr(self, "base_height_map", 0.0))
             base_pose = getattr(self, "base_pose_world", None)
@@ -616,7 +654,7 @@ class N116Node(N115Node):
         scene_extras = {}
         if geometry is not None:
             combined, heights, scope, _, oldest, sources = self._make_arm_obstacle_scene(
-                scene["points"],stamp,snapshot,base_z,base_pose)
+                scene["points"], stamp, snapshot, base_z, base_pose, bound_scene)
             scene["points"] = combined
             scene["scan_received_monotonic"] = min(scene["scan_received_monotonic"],oldest)
             scene_extras = {"geometry": geometry, "point_heights": heights, "point_scope": scope,
@@ -1152,6 +1190,8 @@ class N116Node(N115Node):
                 active_gear = int(self.active_gear)
                 requested_gear = int(self.requested_gear)
                 gear_transition_pending = self.pending_gear is not None
+                bound_scene = (self._origins_for_processed_scan(scan_counter)
+                               if getattr(self, "_dynamic_neupan_geometry_enabled", False) else None)
                 previous_scan = int(self.last_processed_scan)
                 self.last_processed_scan = scan_counter
             point_heights = point_scope = None
@@ -1160,7 +1200,7 @@ class N116Node(N115Node):
             if getattr(self, "_dynamic_neupan_geometry_enabled", False):
                 (points, point_heights, point_scope, dynamic_scene_complete,
                  oldest_sensor, point_sources) = self._make_arm_obstacle_scene(
-                    points, scan_stamp, geometry_snapshot, base_z, base_pose)
+                    points, scan_stamp, geometry_snapshot, base_z, base_pose, bound_scene)
                 scan_receive = min(scan_receive, oldest_sensor)
             # Predict the pose at command availability from stamped TF and
             # measured twist; the world obstacle observation is unchanged.
