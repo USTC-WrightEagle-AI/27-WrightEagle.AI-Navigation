@@ -1,6 +1,7 @@
 // Copyright 2026 R1 navigation
 // SPDX-License-Identifier: BSD-3-Clause
 
+#include <fstream>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -207,6 +208,21 @@ public:
       throw std::invalid_argument("invalid arm footprint parameters");
     }
     loadCollisionMeshes();
+    const auto height_model = declare_parameter<std::string>("body_height_model_file", "");
+    if (!height_model.empty()) {
+      std::ifstream stream(height_model);
+      const auto model = nlohmann::json::parse(stream);
+      if (model.at("schema") != "r1_body_height_v1" || !model.at("base_sections").is_array() ||
+        model.at("base_sections").empty())
+      {
+        throw std::runtime_error("invalid_body_height_model");
+      }
+      base_height_sections_ = model.at("base_sections");
+      for (const auto & resource : bodyHeightMeshResources()) {
+        height_mesh_parts_.push_back(
+          loadMeshPart(resource.frame, resource.uri, resource.scale));
+      }
+    }
 
     state_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::Reentrant);
     rclcpp::SubscriptionOptions state_subscription_options;
@@ -486,7 +502,7 @@ private:
     guard_mesh_components_pub_->publish(message);
   }
 
-  void addMeshPart(const std::string & frame, const std::string & resource, const double scale)
+  static MeshPart loadMeshPart(const std::string & frame, const std::string & resource, const double scale)
   {
     std::unique_ptr<shapes::Mesh> mesh(
       shapes::createMeshFromResource(resource, Eigen::Vector3d(scale, scale, scale)));
@@ -504,7 +520,7 @@ private:
           mesh->vertices[index * 3U], mesh->vertices[index * 3U + 1U],
           mesh->vertices[index * 3U + 2U]});
     }
-    mesh_parts_.push_back(std::move(part));
+    return part;
   }
 
   void loadCollisionMeshes()
@@ -514,7 +530,7 @@ private:
       base_mesh_count_ = resources.size();
       appendConfiguredMeshes(resources, extra_frames_, extra_uris_, extra_scales_);
       for (const auto & resource : resources) {
-        addMeshPart(resource.frame, resource.uri, resource.scale);
+        mesh_parts_.push_back(loadMeshPart(resource.frame, resource.uri, resource.scale));
       }
       mesh_model_ready_ = true;
       RCLCPP_INFO(
@@ -573,14 +589,34 @@ private:
     const double age = (now - stamp).seconds();
     if (!std::isfinite(age) || age < 0. || age > state_timeout_sec_) {return;}
     nlohmann::json components=nlohmann::json::array();
-    for (const auto & part : mesh_parts_) {
+    for (const auto * parts : {&mesh_parts_, &height_mesh_parts_}) {
+      if (!appendTimestampedMeshes(*parts, stamp, components)) {return;}
+    }
+    for (const auto & section : base_height_sections_) {
+      components.push_back(section);
+    }
+    if (components.empty()) {return;}
+    ++timestamped_geometry_sequence_;
+    last_timestamped_geometry_stamp_ns_=stamp_ns;
+    nlohmann::json payload={{"schema","r1_arm_geometry_v1"},
+      {"stamp_ns",stamp_ns},{"sequence",timestamped_geometry_sequence_},
+      {"geometry_version",timestamped_geometry_sequence_},{"components",components}};
+    std_msgs::msg::String message; message.data=payload.dump();
+    timestamped_geometry_pub_->publish(message);
+  }
+
+  bool appendTimestampedMeshes(
+    const std::vector<MeshPart> & parts, const rclcpp::Time & stamp,
+    nlohmann::json & components)
+  {
+    for (const auto & part : parts) {
       geometry_msgs::msg::TransformStamped transform;
       try {transform=tf_buffer_.lookupTransform(base_frame_,part.frame,stamp);}
-      catch (const tf2::TransformException &) {return;}
+      catch (const tf2::TransformException &) {return false;}
       const auto & t=transform.transform.translation;
       const auto & q=transform.transform.rotation;
       tf2::Quaternion rotation_q(q.x,q.y,q.z,q.w);
-      if (!std::isfinite(rotation_q.length2()) || rotation_q.length2()<1.e-18) {return;}
+      if (!std::isfinite(rotation_q.length2()) || rotation_q.length2()<1.e-18) {return false;}
       rotation_q.normalize();
       const tf2::Matrix3x3 rotation(rotation_q);
       const tf2::Vector3 translation(t.x,t.y,t.z);
@@ -591,13 +627,13 @@ private:
       for (const auto & vertex : part.vertices) {
         const auto point=rotation*tf2::Vector3(vertex.x,vertex.y,vertex.z)+translation;
         if (!std::isfinite(point.x()) || !std::isfinite(point.y()) ||
-            !std::isfinite(point.z())) {return;}
+            !std::isfinite(point.z())) {return false;}
         points.push_back({point.x(),point.y()});
         local_radius=std::max(local_radius,std::sqrt(vertex.x*vertex.x+vertex.y*vertex.y+vertex.z*vertex.z));
         z_min=std::min(z_min,point.z()); z_max=std::max(z_max,point.z());
       }
       const auto hull=convexHull(std::move(points));
-      if (hull.size()<3) {return;}
+      if (hull.size()<3) {return false;}
       nlohmann::json polygon=nlohmann::json::array();
       for (const auto & point : hull) {polygon.push_back({point.x,point.y});}
       components.push_back({{"frame",part.frame},{"polygon_xy",polygon},
@@ -606,14 +642,7 @@ private:
                             {"orientation_xyzw",{q.x,q.y,q.z,q.w}},
                             {"local_radius_m",local_radius}});
     }
-    if (components.empty()) {return;}
-    ++timestamped_geometry_sequence_;
-    last_timestamped_geometry_stamp_ns_=stamp_ns;
-    nlohmann::json payload={{"schema","r1_arm_geometry_v1"},
-      {"stamp_ns",stamp_ns},{"sequence",timestamped_geometry_sequence_},
-      {"geometry_version",timestamped_geometry_sequence_},{"components",components}};
-    std_msgs::msg::String message; message.data=payload.dump();
-    timestamped_geometry_pub_->publish(message);
+    return true;
   }
 
   bool projectCollisionMeshes(
@@ -996,6 +1025,8 @@ private:
   size_t base_mesh_count_{0};
   bool mesh_model_ready_{false};
   std::vector<MeshPart> mesh_parts_;
+  std::vector<MeshPart> height_mesh_parts_;
+  nlohmann::json base_height_sections_ = nlohmann::json::array();
   std::vector<std::vector<Point2D>> mesh_self_filter_polygons_;
   std::vector<std::vector<Point2D>> mesh_cached_components_;
   std::vector<std::vector<Point2D>> mesh_cached_raw_components_;

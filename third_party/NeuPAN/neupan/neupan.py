@@ -105,7 +105,7 @@ class neupan(torch.nn.Module):
         self.candidate_search_cursor = 0
         self.info = {"stop": False, "arrive": False, "collision": False}
 
-    def set_dynamic_geometry(self, components, source_age_sec=0.):
+    def set_dynamic_geometry(self, components, source_age_sec=0., *, chassis_height=None):
         """Install one immutable robot geometry snapshot for the next solve.
 
         The fixed-body DUNE remains available for an explicitly requested
@@ -116,6 +116,9 @@ class neupan(torch.nn.Module):
         if self.pan.no_obs:
             raise ValueError("dynamic geometry requires obstacle optimization")
         chassis = np.asarray(self.robot.vertices, dtype=np.float64).T
+        if chassis_height is not None:
+            chassis = dict(polygon_xy=chassis, z_min=chassis_height[0],
+                           z_max=chassis_height[1], uncertainty_rate_mps=0.)
         geometry = DynamicGeometry([chassis, *components],source_age_sec=source_age_sec)
         if isinstance(self.pan.dune_layer, DynamicDUNE):
             self.pan.dune_layer.geometry = geometry

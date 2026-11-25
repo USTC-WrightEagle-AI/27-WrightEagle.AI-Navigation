@@ -85,12 +85,22 @@ public:
       !std::isfinite(pose_hold_sec_) || pose_hold_sec_<=0.)
     {throw std::invalid_argument("invalid shadow filter parameters");}
     auto resources=armMeshResources();
+    std::size_t body_mesh_count = 0;
+    if (declare_parameter<bool>("filter_body_meshes", false)) {
+      // Use the original surfaces to remove the robot's returns. The
+      // collision hulls are intentionally conservative and may cover air.
+      auto body = bodyHeightMeshResources();
+      body.push_back({"base_link", "package://r1_description/meshes/base_link.STL", 1.});
+      body_mesh_count = body.size();
+      resources.insert(resources.begin(), body.begin(), body.end());
+    }
     const auto extra_frames=declare_parameter<std::vector<std::string>>("additional_mesh_frames",std::vector<std::string>{});
     const auto extra_uris=declare_parameter<std::vector<std::string>>("additional_mesh_uris",std::vector<std::string>{});
     const auto extra_scales=declare_parameter<std::vector<double>>("additional_mesh_scales",std::vector<double>{});
     appendConfiguredMeshes(resources,extra_frames,extra_uris,extra_scales);
     additional_meshes_=extra_frames.size();
-    for (const auto & resource : resources) {
+    for (std::size_t index = 0; index < resources.size(); ++index) {
+      const auto & resource = resources[index];
       std::unique_ptr<shapes::Mesh> mesh(shapes::createMeshFromResource(
         resource.uri,Eigen::Vector3d(resource.scale,resource.scale,resource.scale)));
       if (!mesh || !mesh->vertex_count || !mesh->triangle_count) {
@@ -106,7 +116,9 @@ public:
       for (unsigned i=0; i<mesh->triangle_count; ++i) {
         triangles.emplace_back(mesh->triangles[3*i],mesh->triangles[3*i+1],mesh->triangles[3*i+2]);
       }
-      auto geometry=std::make_unique<MeshSurfaceQuery>(vertices,triangles,tolerance);
+      // Dense body CAD queries share the certified cells in link coordinates.
+      const double cell_size = index < body_mesh_count ? .005 : 0.;
+      auto geometry=std::make_unique<MeshSurfaceQuery>(vertices,triangles,tolerance,cell_size);
       if (geometry->hasClosedSurface()) {++closed_meshes_;}
       else {open_mesh_frames_.push_back(resource.frame);}
       meshes_.push_back({resource.frame,std::move(geometry)});

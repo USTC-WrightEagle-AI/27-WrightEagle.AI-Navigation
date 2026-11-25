@@ -43,12 +43,12 @@ def _base_heights(xyz, base_z, pose):
 
 
 def assemble_scene(scan_xy, cloud_world_xyz=None, rear_world_xyz=None, base_z_world=0., arm_geometry=None,
-                   visibility_proven=False, base_pose_world=None, horizon_sec=None, *, source_counts=None, fused_heights=None):
-    """Keep the 2-D scan for chassis and add height-tagged arm observations.
+                   visibility_proven=False, base_pose_world=None, horizon_sec=None, *,
+                   source_counts=None, fused_heights=None, rear_winner=None):
+    """Combine planar evidence with original height-tagged returns.
 
-    Unknown or missing sensor information is never treated as clear space:
-    until both 3-D front and timestamped rear observations are available,
-    the 2-D scan is evaluated against every robot component.
+    Unpaired fused beams retain unknown height. Rear planar winners are
+    chassis evidence as well as having their original 3-D sample.
     """
     if horizon_sec is not None and (not np.isfinite(horizon_sec) or horizon_sec < 0.):
         raise ValueError("invalid arm prediction horizon")
@@ -77,11 +77,16 @@ def assemble_scene(scan_xy, cloud_world_xyz=None, rear_world_xyz=None, base_z_wo
                     np.asarray(fused_heights, dtype=float))
     if scan_heights.shape != (scan.shape[1],) or np.isinf(scan_heights).any():
         raise ValueError("invalid fused beam heights")
-    # These source records contain the actual returns as 3-D arm obstacles.
-    # The matched, angularly quantized scan winners remain chassis obstacles.
+    finite_chassis = arm_geometry is not None and np.isfinite(arm_geometry.height_ranges[0]).all()
+    scan_scope = (complete | np.isfinite(scan_heights)).astype(np.uint8)
+    if rear_winner is not None and finite_chassis:
+        # A single rear scan plane does not observe lower obstacles. Keep
+        # its horizontal collision evidence for the chassis independently.
+        rear_winner = np.asarray(rear_winner, dtype=bool) & np.isfinite(scan_heights)
+        scan_heights = np.where(rear_winner, np.nan, scan_heights)
     arrays = [scan]
     height = [scan_heights]
-    scope = [(complete | np.isfinite(scan_heights)).astype(np.uint8)]
+    scope = [scan_scope]
     if source_counts is not None:
         source_counts.append(scan.shape[1])
     for xyz in clouds:
@@ -94,7 +99,9 @@ def assemble_scene(scan_xy, cloud_world_xyz=None, rear_world_xyz=None, base_z_wo
             # The height interval comes from each measured component, never
             # from a generic fixed collision or braking distance.
             relevant=np.zeros(z.shape,dtype=bool)
-            for (zmin,zmax),rate in zip(arm_geometry.height_ranges[1:], arm_geometry.motion_rates[1:]):
+            first_component = 0 if finite_chassis else 1
+            for (zmin, zmax), rate in zip(arm_geometry.height_ranges[first_component:],
+                                         arm_geometry.motion_rates[first_component:]):
                 # Unknown motion or horizon must never imply clear space.
                 if rate is None or (rate > 0. and horizon_sec is None):
                     relevant[:] = True
@@ -107,7 +114,7 @@ def assemble_scene(scan_xy, cloud_world_xyz=None, rear_world_xyz=None, base_z_wo
             source_counts.append(xyz.shape[1])
         arrays.append(xyz[:2,:].copy())
         height.append(z)
-        scope.append(np.full(xyz.shape[1],2,dtype=np.uint8))
+        scope.append(np.full(xyz.shape[1], 0 if finite_chassis else 2, dtype=np.uint8))
     return np.hstack(arrays),np.concatenate(height),np.concatenate(scope),complete
 
 

@@ -174,6 +174,7 @@ private:
   bool active_{false};
   bool auto_arm_on_ready_{false};
   bool plan_valid_{false};
+  bool terminal_approach_active_{false};
   bool localization_ready_observed_{false};
   int path_version_{0};
   // The worker starts without a goal at version -1.  Retaining that origin

@@ -9,14 +9,22 @@
               <ComputePathToPose goal="{goal}" path="{candidate_path}" planner_id="GridBased"/>
               <AcceptNeuPANPath candidate_path="{candidate_path}" goal="{goal}" path="{path}" accepted_goal="{accepted_goal}"/>
             </Sequence>
-            <IsNeuPANWaiting path="{path}" goal="{goal}" accepted_goal="{accepted_goal}"/>
+            <IsNeuPANWaiting path="{path}" goal="{goal}" accepted_goal="{accepted_goal}" keep_accepted_route="true"/>
+            <Sequence>
+              <PrepareNeuPANTerminalPath goal="{goal}" candidate_path="{candidate_path}"/>
+              <AcceptNeuPANPath candidate_path="{candidate_path}" goal="{goal}" path="{path}" accepted_goal="{accepted_goal}"/>
+            </Sequence>
           </Fallback>
         </RateController>
         <NeuPANFollowPath path="{path}" navigation_goal="{accepted_goal}" controller_id="FollowPath"/>
       </PipelineSequence>
       <Sequence name="RetryOnlyWhenRuntimePermits">
         <CanRetryNeuPANExecution/>
-        <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+        <Fallback>
+          <ComputePathToPose goal="{goal}" path="{candidate_path}" planner_id="GridBased"/>
+          <PrepareNeuPANTerminalPath goal="{goal}" candidate_path="{candidate_path}"/>
+        </Fallback>
+        <AcceptNeuPANPath candidate_path="{candidate_path}" goal="{goal}" path="{path}" accepted_goal="{accepted_goal}"/>
       </Sequence>
     </RecoveryNode>
   </BehaviorTree>

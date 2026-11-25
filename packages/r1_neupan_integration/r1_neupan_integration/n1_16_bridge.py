@@ -348,6 +348,7 @@ class ProductionWholeCoreClient:
         point_heights: np.ndarray | None = None,
         point_scope: np.ndarray | None = None,
         point_sources: tuple | None = None,
+        terminal_observed: bool | None = None,
     ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
         if self.health.fault is not None:
             raise BridgeProtocolError("worker_fault_latched", "full controlled restart required")
@@ -363,6 +364,8 @@ class ProductionWholeCoreClient:
         request = {
             "type": "solve",
             "reset_solver_state": self._reset_solver_state,
+            "execution_key": execution_key,
+            "terminal_observed": terminal_observed,
             "request_id": request_id,
             "cycle_id": int(cycle_id),
             "scan_counter": int(scan_counter),

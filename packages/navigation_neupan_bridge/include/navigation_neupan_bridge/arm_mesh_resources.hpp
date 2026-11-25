@@ -28,6 +28,24 @@ inline std::vector<ArmMeshResource> armMeshResources()
   }
   return result;
 }
+inline std::vector<ArmMeshResource> bodyHeightMeshResources()
+{
+  const std::string root = "package://r1_description/meshes/";
+  return {
+    {"lidar_link", root + "lidar_Link.STL", 1.},
+    {"laser_link", root + "laser_link.STL", 1.},
+    {"awist_link", root + "awist_link.STL", 1.},
+    {"body_link", root + "body_link.STL", 1.},
+    {"arm_attach_L_link", root + "arm_attach_L_link.STL", 1.},
+    {"arm_attach_R_link", root + "arm_attach_R_link.STL", 1.},
+    {"head_Link", root + "head_Link.STL", 1.},
+    {"camera_H_link", root + "camera_H_link.STL", 1.},
+    {"camera_L_link", root + "camera_L_link.STL", 1.},
+    {"camera_R_link", root + "camera_R_link.STL", 1.},
+    {"M260C_Link", root + "M260C_Link.STL", 1.},
+  };
+}
+
 inline void appendConfiguredMeshes(std::vector<ArmMeshResource> & resources,
   const std::vector<std::string> & frames, const std::vector<std::string> & uris,
   const std::vector<double> & scales)

@@ -37,3 +37,19 @@ TEST(MeshSurfaceQuery, ClosedMeshInteriorAndOpenMeshAreDistinct)
   EXPECT_FALSE(incomplete.hasClosedSurface());
   EXPECT_FALSE(incomplete.nearSurface({.5,.5,.5}));
 }
+
+TEST(MeshSurfaceQuery, CertifiedCellsPreserveExactSurfaceAnswers)
+{
+  const std::vector<fcl::Vector3d> points{{0.,0.,0.},{.12,0.,.04},{0.,.12,.04}};
+  const std::vector<fcl::Triangle> triangles{{0,1,2}};
+  MeshSurfaceQuery exact(points, triangles, .02);
+  MeshSurfaceQuery cached(points, triangles, .02, .005);
+  for (double x = -.018; x < .14; x += .0031) {
+    for (double y = -.018; y < .14; y += .0027) {
+      for (double z = -.018; z < .06; z += .0034) {
+        const fcl::Vector3d point(x, y, z);
+        ASSERT_EQ(cached.nearSurface(point), exact.nearSurface(point)) << point.transpose();
+      }
+    }
+  }
+}

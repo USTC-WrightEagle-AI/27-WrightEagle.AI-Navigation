@@ -1,6 +1,7 @@
 """Start the minimal Nav2 service set required by the NeuPAN controller."""
 
 import os
+import yaml
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -24,6 +25,19 @@ def _build(context):
         "nav2_params_r1_neupan_shadow.yaml"
         if mode == "shadow" else "nav2_params_r1_neupan_hw1.yaml"
     )
+    with open(os.path.join(bridge_share, "config", "planner_r1_hw1.yaml"), encoding="utf-8") as stream:
+        planner_profile = yaml.safe_load(stream)
+    terminal_enabled = (mode == "hw1"
+                        and LaunchConfiguration("scan_source").perform(context) == "dual"
+                        and LaunchConfiguration("use_mesh_self_filter").perform(context) == "true"
+                        and LaunchConfiguration("mesh_filter_mode").perform(context) == "3d")
+    robot = planner_profile["robot"]
+    count, dt = planner_profile["receding"], planner_profile["step_time"]
+    step = min(robot["max_accel"][0], robot["max_decel"][0]) * dt
+    # The goal-only fallback starts within a horizon that can accelerate and
+    # stop from rest. Moving approaches also get checked with measured speed.
+    preview_range = (dt * sum(min(robot["max_speed"][0], step * min(k, count - k + 1))
+                              for k in range(1, count + 1))) if terminal_enabled else 0.
     use_sim_time = False
     controller_remappings = [("cmd_vel", "/cmd_vel")]
     use_velocity_smoother = mode == "hw1" and command_profile == "smoothed"
@@ -100,7 +114,7 @@ def _build(context):
             executable="bt_navigator",
             name="bt_navigator",
             output="screen",
-            parameters=[configured_params],
+            parameters=[configured_params, {"neupan_terminal_preview_range_m": preview_range}],
             remappings=remappings,
         ),
         # ControllerServer constructs its Costmap2DROS before exposing its
@@ -119,6 +133,9 @@ def generate_launch_description():
         DeclareLaunchArgument("navigation_arm_pose_action", default_value=""),
         DeclareLaunchArgument("runtime_auto_arm", default_value="true", choices=["true", "false"]),
         DeclareLaunchArgument("mode", default_value="shadow", choices=["shadow", "hw1"]),
+        DeclareLaunchArgument("scan_source", default_value="livox_only", choices=["livox_only", "dual"]),
+        DeclareLaunchArgument("use_mesh_self_filter", default_value="false", choices=["false", "true"]),
+        DeclareLaunchArgument("mesh_filter_mode", default_value="2d", choices=["2d", "3d"]),
         DeclareLaunchArgument(
             "command_profile", default_value="smoothed", choices=["direct", "smoothed"],
             description="HW1 command path: direct guard input or closed-loop smoothed input."),

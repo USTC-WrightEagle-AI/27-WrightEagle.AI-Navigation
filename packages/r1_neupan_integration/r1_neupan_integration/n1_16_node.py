@@ -141,12 +141,14 @@ class N116Node(N115Node):
         self.declare_parameter("semantic_topic", "/neupan_semantics")
         self.declare_parameter("planner_result_topic", "/neupan_planner_result")
         self.declare_parameter("dynamic_neupan_geometry_enabled", False)
+        self.declare_parameter("body_height_model_file", "")
         self.declare_parameter("dynamic_neupan_geometry_topic", "/r1_arm_geometry_snapshot")
         self.declare_parameter("dynamic_beam_origin_topic", "")
         self.declare_parameter("dynamic_front_cloud_topic", "/r1_arm_self_filter_3d/cloud")
         self.declare_parameter("dynamic_rear_scan_topic", "/r1_arm_self_filter_3d/rear_scan")
         self.declare_parameter("dynamic_scene_max_skew_sec", 0.15)
         self.declare_parameter("continuation_enabled", False)
+        self.declare_parameter("terminal_approach_enabled", False)
         self.declare_parameter("continuation_proof_topic", "/neupan_trajectory_proof")
         self.declare_parameter("continuation_input_timeout_sec", 0.75)
         self.declare_parameter("continuation_guard_status_topic", "/r1_collision_guard/status")
@@ -337,6 +339,16 @@ class N116Node(N115Node):
         self._forward_blocked_reported_context: tuple[int, int] | None = None
         self._dynamic_neupan_geometry_enabled = bool(
             self.get_parameter("dynamic_neupan_geometry_enabled").value)
+        self._chassis_height = None
+        height_file = self.get_parameter("body_height_model_file").value
+        if height_file:
+            with open(height_file, encoding="utf-8") as stream:
+                height_model = json.load(stream)
+            self._chassis_height = tuple(height_model["chassis_z_m"])
+            if (height_model["schema"] != "r1_body_height_v1" or len(self._chassis_height) != 2
+                    or not np.isfinite(self._chassis_height).all()
+                    or self._chassis_height[0] >= self._chassis_height[1]):
+                raise ValueError("invalid body height model")
         self._arm_geometry_snapshot = None
         self._arm_geometry_previous = None
         self._arm_obstacle_scenes = None
@@ -350,6 +362,7 @@ class N116Node(N115Node):
                 config = yaml.safe_load(config_file)
             receding = int(self.get_parameter("planner_receding_override").value) or int(config["receding"])
             self._dynamic_horizon_sec = receding * float(config["step_time"])
+            self._terminal_yaw_tolerance = float(config.get("ipath", {}).get("yaw_arrive_threshold", .05))
             if not math.isfinite(self._dynamic_horizon_sec) or self._dynamic_horizon_sec <= 0.:
                 raise ValueError("invalid dynamic geometry horizon")
             from .arm_obstacle_scenes import LatestArmObstacleScenes
@@ -471,13 +484,16 @@ class N116Node(N115Node):
                                  bound_scene=None):
         from .obstacle_scene import assemble_scene, fused_beam_heights, select_sensor_scenes
         from neupan.dynamic_geometry import DynamicGeometry
-        # Geometry snapshot contains arms; the first component is always the
-        # actual configured chassis, whose vertical range remains unknown.
+        # This component order matches the worker's obstacle witness indices.
         ext=self.planner_base_extents
         base = [[-ext["base_rear_m"],-ext["base_right_m"]],
                 [ext["base_front_m"],-ext["base_right_m"]],
                 [ext["base_front_m"],ext["base_left_m"]],
                 [-ext["base_rear_m"],ext["base_left_m"]]]
+        chassis_height = getattr(self, "_chassis_height", None)
+        if chassis_height is not None:
+            base = dict(polygon_xy=base, z_min=chassis_height[0],
+                        z_max=chassis_height[1], uncertainty_rate_mps=0.)
         ros_now=self.get_clock().now().nanoseconds
         with self.state_lock:
             previous = self._arm_geometry_previous if self._arm_geometry_snapshot is snapshot else None
@@ -492,12 +508,14 @@ class N116Node(N115Node):
             ros_now,float(self.get_parameter("dynamic_scene_max_skew_sec").value),
             self._continuation_timeout,return_records=True)
         source_counts = []
+        rear_winner = (None if origins is None else
+                       (origins[1] >= 2) & ((origins[1] & 1) == 1))
         result=assemble_scene(points,None if front is None else front["points"],
                               None if rear is None else rear["points"],
                               base_z_world=base_z,arm_geometry=geometry,base_pose_world=base_pose,
                               fused_heights=fused_beam_heights(origins, front, rear, base_z, base_pose),
                               horizon_sec=getattr(self,"_dynamic_horizon_sec",None),
-                              source_counts=source_counts)
+                              source_counts=source_counts, rear_winner=rear_winner)
         oldest = min((mono_now-(ros_now-r["stamp_ns"])*1e-9 for r in (front,rear) if r is not None),
                      default=mono_now)
         stamps = (int(round(scan_stamp * 1e9)),
@@ -650,6 +668,7 @@ class N116Node(N115Node):
                 geometry = {"snapshot": snapshot.to_dict(),
                             "previous_snapshot": None if self._arm_geometry_previous is None else self._arm_geometry_previous.to_dict(),
                             "source_age_sec": snapshot.age(self.get_clock().now().nanoseconds),
+                            "chassis_height": self._chassis_height,
                             "created_monotonic": time.monotonic(),
                             "received_monotonic": snapshot.received_monotonic}
             scan = self.scan_counter
@@ -1267,6 +1286,29 @@ class N116Node(N115Node):
             )
             if not self._require_execution_context:
                 self.client.health.update_context(self.client.worker_generation, nav2_path_version, goal_version)
+            terminal_observed = None
+            if self.get_parameter("terminal_approach_enabled").value and goal is not None:
+                from .terminal_approach import observed_approach
+                terminal_observed = False
+                if (self._dynamic_neupan_geometry_enabled and measured_velocity is not None
+                        and bound_scene is not None and bound_scene[0] is not None
+                        and point_sources[1][1] is not None and point_sources[2][1] is not None):
+                    count = point_sources[0][2]
+                    origins = bound_scene[0][1]
+                    chassis_top = self._chassis_height[1] if self._chassis_height else np.inf
+                    heights = point_heights[:count]
+                    low_rays = (np.isfinite(heights) & (heights <= chassis_top))
+                    # Rear scope 1 with unknown height represents an exact
+                    # paired, observed rear return with a planar projection.
+                    low_rays |= ((origins >= 2) & ((origins & 1) == 1)
+                                 & (point_scope[:count] == 1))
+                    terminal_observed = observed_approach(
+                        state, goal, points[:, :count], low_rays,
+                        max(self.planner_base_extents["base_left_m"],
+                            self.planner_base_extents["base_right_m"]),
+                        self._terminal_yaw_tolerance,
+                        longitudinal_extent=max(self.planner_base_extents["base_front_m"],
+                                                self.planner_base_extents["base_rear_m"]))
             try:
                 self.client.startup(
                     path, state, points, path_version,
@@ -1279,6 +1321,7 @@ class N116Node(N115Node):
                     "snapshot": geometry_snapshot.to_dict(),
                     "previous_snapshot": None if geometry_previous is None else geometry_previous.to_dict(),
                     "source_age_sec": geometry_snapshot.age(self.get_clock().now().nanoseconds),
+                    "chassis_height": self._chassis_height,
                     "created_monotonic": time.monotonic(),
                     "received_monotonic": geometry_snapshot.received_monotonic},
                     "point_heights": point_heights, "point_scope": point_scope}
@@ -1293,6 +1336,7 @@ class N116Node(N115Node):
                     measured_velocity=measured_velocity,
                     execution_key=execution_context.identity if execution_context is not None else None,
                     point_sources=point_sources,
+                    terminal_observed=terminal_observed,
                     **geometry_args,
                 )
             except RecoverableSolveError as exc:
@@ -1345,6 +1389,12 @@ class N116Node(N115Node):
                 return
 
             self._solve_budget.success()
+            if record.get("info", {}).get("terminal_preview_deferred"):
+                self._trace_wait_state("terminal_preview", scan_counter=scan_counter)
+                return
+            if record.get("info", {}).get("stop_reason") == "terminal_goal_blocked":
+                self._status("terminal_goal_blocked", "NeuPAN found no verified terminal trajectory",
+                             cycle_id=cycle_id, goal_version=goal_version)
             # Classify the trajectory before any geometry runs. On a normal
             # arrive the core packs an empty opt_state; the >=3-state collision
             # helpers raise on that, and the exception used to escape run() and
@@ -1511,6 +1561,8 @@ class N116Node(N115Node):
                     solved=timing["worker_solve_end_monotonic"],
                     published=planner_result_monotonic, linear=command.linear.x,
                     angular=command.angular.z)
+                if record.get("info", {}).get("terminal_approach"):
+                    planner_result["terminal_approach"] = True
             # Preserve the actual optimized horizon with its original source
             # identity. A downstream revalidator can prove a later control
             # belongs to this immutable plan without forging a new solve time.

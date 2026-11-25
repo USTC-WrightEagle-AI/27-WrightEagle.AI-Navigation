@@ -349,6 +349,7 @@ void NeuPANController::beginExecution(const std::string & authority, const std::
   execution_->begin(authority, attempt, monotonicNow());
   owner_lease_.begin(authority, execution_->boot(), attempt, monotonicNow());
   path_published_ = false; goal_published_ = false; plan_valid_ = false;
+  terminal_approach_active_ = false;
   route_update_gate_.reset(); envelope_ = Envelope{}; handover_envelope_ = Envelope{};
   envelope_recovery_active_ = false; guard_stop_active_ = false;
 }
@@ -510,6 +511,9 @@ void NeuPANController::setPlan(const nav_msgs::msg::Path & path)
     std::lock_guard<std::mutex> lock(mutex_);
     if (!shadow_mode_ && (!execution_->active() || execution_->faulted())) {
       throw nav2_core::PlannerException("setPlan_without_current_execution");
+    }
+    if (terminal_approach_active_ && sameGoal(goal, published_goal_)) {
+      return;
     }
     const auto now = std::chrono::steady_clock::now();
     // Moderate route shifts need repeated evidence before resetting the
@@ -1001,6 +1005,7 @@ void NeuPANController::envelopeCallback(const std_msgs::msg::String::SharedPtr m
       const double now = monotonicNow();
       if (execution_->source(payload, now)) {
         const auto source = r1_neupan_runtime::parseSource(payload, now);
+        terminal_approach_active_ |= payload.value("terminal_approach", false);
         if (!envelope_.valid || source.published != envelope_.planner_result_monotonic) {
           envelope_.linear_x = source.linear; envelope_.angular_z = source.angular;
           envelope_.planner_result_monotonic = source.published;

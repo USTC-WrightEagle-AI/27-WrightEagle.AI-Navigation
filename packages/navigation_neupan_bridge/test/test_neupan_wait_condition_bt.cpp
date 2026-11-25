@@ -13,6 +13,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/trigger.hpp"
+#include "tf2_ros/buffer.h"
 
 TEST(NeuPANWaitBehaviorTree, KeepsAcceptedPathWhenCandidateFails)
 {
@@ -75,6 +76,83 @@ TEST(NeuPANWaitBehaviorTree, KeepsAcceptedPathWhenCandidateFails)
     goal.pose.position.x = 3.0;
     blackboard->set("goal", goal);
     EXPECT_EQ(wait.tickRoot(), BT::NodeStatus::FAILURE);
+  }
+  rclcpp::shutdown();
+}
+
+
+TEST(NeuPANTerminalBehaviorTree, PreservesOriginalGoalAndAdmitsNearbyGoalOnlyPath)
+{
+  rclcpp::init(0, nullptr);
+  {
+    using Path = nav_msgs::msg::Path;
+    using Pose = geometry_msgs::msg::PoseStamped;
+    BT::BehaviorTreeFactory factory;
+    factory.registerFromPlugin(WAIT_PLUGIN_PATH);
+    auto blackboard = BT::Blackboard::create();
+    auto node = std::make_shared<rclcpp::Node>("test_neupan_terminal_bt");
+    node->declare_parameter("neupan_terminal_preview_range_m", 1.5);
+    auto tf = std::make_shared<tf2_ros::Buffer>(node->get_clock());
+    geometry_msgs::msg::TransformStamped base;
+    base.header.frame_id = "map";
+    base.child_frame_id = "base_link";
+    base.transform.rotation.w = 1.;
+    ASSERT_TRUE(tf->setTransform(base, "test", true));
+    blackboard->set("node", node);
+    blackboard->set("tf_buffer", tf);
+
+    Pose original;
+    original.header.frame_id = "map";
+    original.header.stamp.sec = 2;
+    original.pose.position.x = .63;
+    original.pose.orientation.w = 1.;
+    auto rounded = original;
+    rounded.pose.position.x = .6;
+    Path candidate;
+    candidate.header.frame_id = "map";
+    candidate.poses.push_back(rounded);
+    blackboard->set("goal", original);
+    blackboard->set("candidate_path", candidate);
+
+    auto accept = factory.createTreeFromText(R"(
+      <root main_tree_to_execute="MainTree">
+        <BehaviorTree ID="MainTree">
+          <AcceptNeuPANPath candidate_path="{candidate_path}" goal="{goal}"
+            path="{path}" accepted_goal="{accepted_goal}"/>
+        </BehaviorTree>
+      </root>)", blackboard);
+    ASSERT_EQ(accept.tickRoot(), BT::NodeStatus::SUCCESS);
+    auto accepted = blackboard->get<Path>("path");
+    ASSERT_EQ(accepted.poses.size(), 2u);
+    EXPECT_EQ(accepted.poses.back(), original);
+
+    auto fallback = factory.createTreeFromText(R"(
+      <root main_tree_to_execute="MainTree">
+        <BehaviorTree ID="MainTree">
+          <Fallback>
+            <IsNeuPANWaiting path="{path}" goal="{goal}" accepted_goal="{accepted_goal}"
+              keep_accepted_route="true"/>
+            <PrepareNeuPANTerminalPath goal="{goal}" candidate_path="{candidate_path}"/>
+          </Fallback>
+        </BehaviorTree>
+      </root>)", blackboard);
+    blackboard->set("candidate_path", Path{});
+    EXPECT_EQ(fallback.tickRoot(), BT::NodeStatus::SUCCESS);
+    EXPECT_TRUE(blackboard->get<Path>("candidate_path").poses.empty());
+    EXPECT_EQ(blackboard->get<Path>("path"), accepted);
+
+    // A new request to the same coordinates must not inherit the old path.
+    original.header.stamp.sec++;
+    blackboard->set("goal", original);
+    EXPECT_EQ(fallback.tickRoot(), BT::NodeStatus::SUCCESS);
+    candidate = blackboard->get<Path>("candidate_path");
+    ASSERT_EQ(candidate.poses.size(), 2u);
+    EXPECT_EQ(candidate.poses.front(), original);
+    EXPECT_EQ(candidate.poses.back(), original);
+
+    original.pose.position.x = 2.0;
+    blackboard->set("goal", original);
+    EXPECT_EQ(fallback.tickRoot(), BT::NodeStatus::FAILURE);
   }
   rclcpp::shutdown();
 }

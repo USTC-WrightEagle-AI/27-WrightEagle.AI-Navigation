@@ -209,6 +209,7 @@ def _build(context):
     ])
 
     use_3d = use_mesh_self_filter == "true" and mesh_filter_mode == "3d"
+    body_height_model = os.path.join(config_dir, "r1_body_height.json") if use_3d else ""
     livox_scan_topic = "/scan_livox" if scan_source == "dual" else (
         "/scan_neupan_mesh_shadow" if use_3d else "/scan_neupan")
     navigation_scan_topic = (
@@ -234,6 +235,7 @@ def _build(context):
             "output_scan_topic": "/r1_arm_self_filter_3d/rear_scan",
             "status_topic": "/r1_arm_self_filter_3d/status",
             "rear_scan_enabled": scan_source == "dual",
+            "filter_body_meshes": use_3d,
             # Calibrated return samples follow their own link TF, never base_link.
             # Only the front Livox cloud uses these samples; the rear scan uses geometry.
             "confirmed_livox_echo_file": os.path.join(config_dir, "confirmed_livox_link_echo.json"),
@@ -260,6 +262,7 @@ def _build(context):
             "use_sim_time": False,
             "base_frame": "base_link",
             **extra_meshes,
+            "body_height_model_file": body_height_model,
             "base_footprint_points": footprint_points,
             "fallback_footprint_points": arm_data_fallback_points,
             "joint_state_timeout_sec": 0.50,
@@ -383,6 +386,8 @@ def _build(context):
                 # Feed independently transformed links and real 3-D returns
                 # directly into NeuPAN when the mesh filter is in use.
                 "dynamic_neupan_geometry_enabled": use_3d,
+                "body_height_model_file": body_height_model,
+                "terminal_approach_enabled": fused_3d,
                 "planner_base_front_m": 0.341,
                 "planner_base_rear_m": 0.341,
                 "planner_base_left_m": 0.266,

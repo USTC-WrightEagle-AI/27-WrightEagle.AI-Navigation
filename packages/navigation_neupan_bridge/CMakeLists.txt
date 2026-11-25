@@ -59,7 +59,8 @@ target_include_directories(neupan_wait_condition_bt_node PRIVATE include)
 target_compile_features(neupan_wait_condition_bt_node PUBLIC cxx_std_17)
 target_compile_definitions(neupan_wait_condition_bt_node PRIVATE BT_PLUGIN_EXPORT)
 ament_target_dependencies(neupan_wait_condition_bt_node
-  behaviortree_cpp_v3 nav2_behavior_tree nav_msgs rclcpp std_msgs std_srvs r1_neupan_runtime)
+  behaviortree_cpp_v3 nav2_behavior_tree nav2_util nav_msgs rclcpp std_msgs std_srvs
+  tf2_geometry_msgs tf2_ros r1_neupan_runtime)
 find_library(NEUPAN_FOLLOW_PATH_BT_LIBRARY nav2_follow_path_action_bt_node
   PATHS "${nav2_behavior_tree_DIR}/../../../lib" REQUIRED)
 target_link_libraries(neupan_wait_condition_bt_node "${NEUPAN_FOLLOW_PATH_BT_LIBRARY}")
@@ -198,7 +199,7 @@ if(BUILD_TESTING)
     WAIT_PLUGIN_PATH="$<TARGET_FILE:neupan_wait_condition_bt_node>"
     RECOVERY_PLUGIN_PATH="${NAV2_RECOVERY_BT_LIBRARY}")
   ament_target_dependencies(test_neupan_wait_condition_bt
-    behaviortree_cpp_v3 geometry_msgs nav_msgs rclcpp std_msgs std_srvs)
+    behaviortree_cpp_v3 geometry_msgs nav_msgs rclcpp std_msgs std_srvs tf2_ros)
   ament_add_gtest(test_execution_owner_lease test/test_execution_owner_lease.cpp)
   target_include_directories(test_execution_owner_lease PRIVATE include)
   ament_target_dependencies(test_execution_owner_lease r1_neupan_runtime)

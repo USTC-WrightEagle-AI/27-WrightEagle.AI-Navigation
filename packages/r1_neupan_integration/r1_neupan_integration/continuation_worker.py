@@ -50,7 +50,11 @@ def _run(conn, config_path, checkpoint_path):
                         geometry["snapshot"], geometry["received_monotonic"])
                     previous_data = geometry.get("previous_snapshot")
                     previous_snapshot = (None if previous_data is None else ArmGeometrySnapshot.decode(previous_data, geometry["received_monotonic"]))
-                    planner.set_dynamic_geometry(snapshot.planner_components(previous_snapshot), source_age_sec=geometry.get("source_age_sec", 0.) + max(0., time.monotonic() - geometry.get("created_monotonic", time.monotonic())))
+                    source_age = geometry.get("source_age_sec", 0.) + max(
+                        0., time.monotonic() - geometry.get("created_monotonic", time.monotonic()))
+                    planner.set_dynamic_geometry(
+                        snapshot.planner_components(previous_snapshot), source_age_sec=source_age,
+                        chassis_height=geometry.get("chassis_height"))
                 scene["now"] = time.monotonic()
                 witness = {}
                 result, outcome = engine.validate_detailed(**scene, witness_out=witness)

@@ -17,6 +17,9 @@
 #include "nav2_behavior_tree/bt_conversions.hpp"
 #include "nav2_behavior_tree/plugins/action/follow_path_action.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "nav2_util/robot_utils.hpp"
+#include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
+#include "tf2_ros/buffer.h"
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/trigger.hpp"
@@ -282,6 +285,72 @@ bool sameGoals(const Goals & left, const Goals & right)
   return true;
 }
 
+std::optional<Pose> goalInFrame(
+  const BT::NodeConfiguration & config, const Pose & goal, const std::string & frame)
+{
+  if (goal.header.frame_id.empty() || frame.empty() ||
+      !std::isfinite(goal.pose.position.x) || !std::isfinite(goal.pose.position.y) ||
+      !std::isfinite(goal.pose.position.z)) {
+    return std::nullopt;
+  }
+  const auto & q = goal.pose.orientation;
+  if (std::abs(std::hypot(std::hypot(q.x, q.y), std::hypot(q.z, q.w)) - 1.) > 1e-3 ||
+      !std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w)) {
+    return std::nullopt;
+  }
+  if (goal.header.frame_id == frame) {return goal;}
+  try {
+    auto tf = config.blackboard->get<std::shared_ptr<tf2_ros::Buffer>>("tf_buffer");
+    return tf->transform(goal, frame);
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
+}
+
+class PrepareNeuPANTerminalPath : public BT::SyncActionNode
+{
+public:
+  PrepareNeuPANTerminalPath(const std::string & name, const BT::NodeConfiguration & config)
+  : BT::SyncActionNode(name, config),
+    node_(config.blackboard->get<rclcpp::Node::SharedPtr>("node")),
+    tf_(config.blackboard->get<std::shared_ptr<tf2_ros::Buffer>>("tf_buffer")) {}
+
+  static BT::PortsList providedPorts()
+  {
+    return {BT::InputPort<Pose>("goal"), BT::OutputPort<nav_msgs::msg::Path>("candidate_path")};
+  }
+
+  BT::NodeStatus tick() override
+  {
+    const auto request = getInput<Pose>("goal");
+    if (!request) {return BT::NodeStatus::FAILURE;}
+    const auto frame = node_->get_parameter_or<std::string>("global_frame", "map");
+    const auto base = node_->get_parameter_or<std::string>("robot_base_frame", "base_link");
+    const auto goal = goalInFrame(config(), request.value(), frame);
+    const double budget = node_->get_parameter_or<double>("neupan_terminal_preview_range_m", 0.);
+    Pose state;
+    if (!goal || budget <= 0. || !nav2_util::getCurrentPose(
+        state, *tf_, frame, base, node_->get_parameter_or<double>("transform_tolerance", .3))) {
+      return BT::NodeStatus::FAILURE;
+    }
+    if (std::hypot(goal->pose.position.x - state.pose.position.x,
+        goal->pose.position.y - state.pose.position.y) > budget) {
+      return BT::NodeStatus::FAILURE;
+    }
+    // A goal-only reference has two identical knots and is never used as a
+    // translational trajectory. NeuPAN constructs the reference from live state.
+    nav_msgs::msg::Path reference;
+    reference.header = goal->header;
+    reference.poses = {*goal, *goal};
+    setOutput("candidate_path", reference);
+    return BT::NodeStatus::SUCCESS;
+  }
+
+private:
+  rclcpp::Node::SharedPtr node_;
+  std::shared_ptr<tf2_ros::Buffer> tf_;
+};
+
 class AcceptNeuPANPath : public BT::SyncActionNode
 {
 public:
@@ -307,6 +376,15 @@ public:
       return BT::NodeStatus::FAILURE;
     }
     if (auto goal = getInput<Pose>("goal")) {
+      const auto terminal = goalInFrame(config(), goal.value(), candidate.header.frame_id);
+      if (!terminal) {return BT::NodeStatus::FAILURE;}
+      // Preserve the turn knots Smac supplied. Task identity and arrival use
+      // the original goal, including any sub-cell offset and terminal yaw.
+      if (!sameGoal(candidate.poses.back(), *terminal)) {
+        candidate.poses.push_back(*terminal);
+      } else {
+        candidate.poses.back() = *terminal;
+      }
       setOutput("accepted_goal", goal.value());
     } else if (auto goals = getInput<Goals>("goals")) {
       if (goals.value().empty()) {
@@ -427,6 +505,7 @@ public:
       BT::InputPort<Pose>("accepted_goal"),
       BT::InputPort<Goals>("accepted_goals"),
       BT::InputPort<std::string>("semantic_topic", "/neupan_semantics"),
+      BT::InputPort<bool>("keep_accepted_route", false, "Keep the same task while global replanning fails"),
     };
   }
 
@@ -434,12 +513,15 @@ public:
   {
     executor_.spin_some();
     nav_msgs::msg::Path path;
-    if (!getInput("path", path) || path.poses.empty() || !waiting_) {
+    bool keep_accepted_route = false;
+    getInput("keep_accepted_route", keep_accepted_route);
+    if (!getInput("path", path) || path.poses.empty() || (!keep_accepted_route && !waiting_)) {
       return BT::NodeStatus::FAILURE;
     }
     if (auto goal = getInput<Pose>("goal")) {
       Pose accepted;
-      if (!getInput("accepted_goal", accepted) || !sameGoal(goal.value(), accepted)) {
+      if (!getInput("accepted_goal", accepted) ||
+          (keep_accepted_route ? goal.value() != accepted : !sameGoal(goal.value(), accepted))) {
         return BT::NodeStatus::FAILURE;
       }
     } else if (auto goals = getInput<Goals>("goals")) {
@@ -450,6 +532,7 @@ public:
     } else {
       return BT::NodeStatus::FAILURE;
     }
+    if (keep_accepted_route) {return BT::NodeStatus::SUCCESS;}
     const auto now = std::chrono::steady_clock::now();
     if (now - received_at_ > std::chrono::milliseconds(500) ||
       now - waiting_since_ > std::chrono::seconds(30))
@@ -475,6 +558,7 @@ BT_REGISTER_NODES(factory)
 {
   factory.registerNodeType<navigation_neupan_bridge::NeuPANFollowPath>("NeuPANFollowPath");
   factory.registerNodeType<navigation_neupan_bridge::AcceptNeuPANPath>("AcceptNeuPANPath");
+  factory.registerNodeType<navigation_neupan_bridge::PrepareNeuPANTerminalPath>("PrepareNeuPANTerminalPath");
   factory.registerNodeType<navigation_neupan_bridge::IsNeuPANWaiting>("IsNeuPANWaiting");
   factory.registerNodeType<navigation_neupan_bridge::CanRetryNeuPANExecution>("CanRetryNeuPANExecution");
 }

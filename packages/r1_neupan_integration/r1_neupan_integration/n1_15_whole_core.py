@@ -1055,6 +1055,10 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
         path_version = int(spec.get("initial_path_version", 0))
         goal_version = -1
         active_goal_pose = _planner_path_matrix(planner)[:3, -1:].copy()
+        approach_execution = None
+        terminal_committed = False
+        retry_global_first = False
+        terminal_retry_at = 0.
         sequence = 0
         while True:
             raw_request = conn.recv_bytes()
@@ -1107,6 +1111,12 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                 os._exit(42)
             if request.get("reset_solver_state", False):
                 _reset_planner_state(planner)
+            execution_changed = request.get("execution_key") != approach_execution
+            if execution_changed:
+                approach_execution = request.get("execution_key")
+                terminal_committed = False
+                retry_global_first = False
+                terminal_retry_at = 0.
             requested_path_version = int(request.get("path_version", path_version))
             requested_goal_version = int(request.get("goal_version", -1))
             requested_goal = (_unpack_array(request["goal"])
@@ -1114,13 +1124,21 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             next_goal_pose = (requested_goal if requested_goal.size >= 3
                               else normalize_path_matrix(_unpack_array(request["path"]))[:3, -1:])
             same_goal = same_terminal_pose(active_goal_pose, next_goal_pose)
-            if requested_path_version > path_version:
+            if not same_goal:
+                terminal_committed = False
+                retry_global_first = False
+                terminal_retry_at = 0.
+            if requested_path_version > path_version and same_goal and terminal_committed:
+                # A late Smac route revision can arrive while the first
+                # terminal source is travelling back to the controller.
+                path_version = requested_path_version
+            elif execution_changed or requested_path_version > path_version:
                 next_path = _resolve_route_gears(_unpack_array(request["path"]))
                 previous_path = _planner_path_matrix(planner)
                 # A gear change or a reversed route is a new direction-bearing
                 # request even when the endpoint is unchanged.
                 same_direction = _route_direction_matches(previous_path, next_path)
-                retain_intent = same_goal and same_direction
+                retain_intent = not execution_changed and same_goal and same_direction
                 previous_intent = list(getattr(planner, "motion_intent", [0, 0])) if retain_intent else [0, 0]
                 previous_seed = getattr(planner, "last_valid_avoidance_seed", None) if retain_intent else None
                 previous_side = getattr(planner, "preferred_avoidance_side", 0) if retain_intent else 0
@@ -1189,7 +1207,11 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                 previous_dune = planner.pan.dune_layer
                 previous_data = geometry_record.get("previous_snapshot")
                 previous_snapshot = (None if previous_data is None else ArmGeometrySnapshot.decode(previous_data, geometry_record["received_monotonic"]))
-                planner.set_dynamic_geometry(snapshot.planner_components(previous_snapshot), source_age_sec=geometry_record.get("source_age_sec", 0.) + max(0., time.monotonic() - geometry_record.get("created_monotonic", time.monotonic())))
+                source_age = geometry_record.get("source_age_sec", 0.) + max(
+                    0., time.monotonic() - geometry_record.get("created_monotonic", time.monotonic()))
+                planner.set_dynamic_geometry(
+                    snapshot.planner_components(previous_snapshot), source_age_sec=source_age,
+                    chassis_height=geometry_record.get("chassis_height"))
                 if planner.pan.dune_layer is not previous_dune:
                     timing._wrap(planner.pan.dune_layer, "forward", "worker_dune_ms")
                     if recorder.hook_enabled:
@@ -1214,13 +1236,58 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             recorder.begin(request, planner, state, points)
             ecos_outcome.begin()
             solver_failure = None
+            terminal_deferred = False
+            previous = None
+            terminal_observed = request.get("terminal_observed")
+            direct_goal_only = False
             try:
-                with torch.set_grad_enabled(True):
-                    action, info = planner(
-                        state, points,
-                        measured_velocity=measured_velocity,
-                        point_heights=point_heights, point_scope=point_scope,
-                    )
+                if terminal_observed is not None:
+                    from .terminal_approach import admissible_result, goal_only, terminal_reference
+
+                    direct_goal_only = goal_only(_unpack_array(request["path"]))
+                    if (not terminal_committed and not retry_global_first and terminal_observed
+                            and measured_velocity is not None and core_started_monotonic >= terminal_retry_at):
+                        reference = terminal_reference(planner, state, active_goal_pose, measured_velocity)
+                        if reference is not None:
+                            previous = _planner_exact_state(planner)
+                            escape_preference = planner._explicit_escape_preference
+                            _set_path(planner, reference, resolved=True)
+                            planner._explicit_escape_preference = escape_preference
+                            planner.pan.current_nom_values = [None, None, None, None]
+                    retry_global_first = False
+                    terminal_deferred = direct_goal_only and not terminal_committed and previous is None
+
+                if terminal_deferred:
+                    # No new motion evidence. The ROS side leaves the
+                    # acknowledged continuation lane alone on this scan.
+                    action = np.zeros((2, 1))
+                    info = dict(stop=True, arrive=False, stop_reason="terminal_observation_unavailable")
+                else:
+                    with torch.set_grad_enabled(True):
+                        action, info = planner(
+                            state, points,
+                            measured_velocity=measured_velocity,
+                            point_heights=point_heights, point_scope=point_scope,
+                        )
+                    if previous is not None:
+                        if admissible_result(planner, state, points, point_heights,
+                                             point_scope, measured_velocity, action, info):
+                            terminal_committed = True
+                        elif not direct_goal_only:
+                            terminal_deferred = True
+                            retry_global_first = True
+                            terminal_retry_at = time.monotonic() + planner.dt
+                            _restore_planner_state(planner, previous)
+                        else:
+                            # Keep searching the short reference; stop only
+                            # when the current observation rules it out.
+                            info["stop"] = True
+                            info["arrive"] = False
+                            info["stop_reason"] = "terminal_goal_blocked"
+                            action = np.zeros((2, 1))
+                            _restore_planner_state(planner, previous)
+                    elif terminal_committed and info.get("stop"):
+                        info["stop_reason"] = "terminal_goal_blocked"
             except Exception as exc:
                 status = "exception"
                 exception = f"{type(exc).__name__}: {exc}"
@@ -1253,9 +1320,11 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                 "finite": finite,
                 "outputs": packed,
                 "info": {
-                    "stop": bool(getattr(planner, "info", {}).get("stop", False)),
-                    "arrive": bool(getattr(planner, "info", {}).get("arrive", False)),
-                    "stop_reason": str(getattr(planner, "info", {}).get("stop_reason", "none")),
+                    "stop": bool(info.get("stop", False)),
+                    "arrive": bool(info.get("arrive", False)),
+                    "stop_reason": str(info.get("stop_reason", "none")),
+                    "terminal_approach": terminal_committed,
+                    "terminal_preview_deferred": terminal_deferred,
                     "dynamic_input_points": int(getattr(planner, "info", {}).get("dynamic_input_points", 0)),
                     "dynamic_selected_points": int(getattr(planner, "info", {}).get("dynamic_selected_points", 0)),
                     "avoidance_side": int(getattr(planner, "info", {}).get("avoidance_side", 0)),

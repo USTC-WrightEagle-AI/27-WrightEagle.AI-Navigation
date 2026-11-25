@@ -1,0 +1,136 @@
+"""Regression tests for the production approach worker and CAD height model."""
+import json
+import math
+from pathlib import Path
+import time
+
+import numpy as np
+from neupan.dynamic_geometry import DynamicGeometry
+
+from r1_neupan_integration.arm_geometry_snapshot import ArmGeometrySnapshot
+from r1_neupan_integration.n1_16_bridge import ProductionWholeCoreClient
+from r1_neupan_integration.obstacle_scene import assemble_scene
+from r1_neupan_integration.terminal_approach import observed_approach
+
+
+ROOT = Path(__file__).resolve().parents[3]
+CONFIG = ROOT / 'packages/navigation_neupan_bridge/config'
+
+
+def body_model():
+    model = json.loads((CONFIG / 'r1_body_height.json').read_text())
+    return model, {
+        'schema': 'r1_arm_geometry_v1', 'stamp_ns': 1_000_000_000,
+        'sequence': 1, 'geometry_version': 1, 'components': model['base_sections'],
+    }
+
+
+def test_height_model_uses_original_low_returns_and_preserves_planar_rear_evidence():
+    model, payload = body_model()
+    received = time.monotonic()
+    snapshot = ArmGeometrySnapshot.decode(payload, received)
+    previous = ArmGeometrySnapshot.decode(dict(payload, stamp_ns=900_000_000), received)
+    chassis = dict(polygon_xy=[[-.341, -.266104], [.341, -.266104],
+                               [.341, .265896], [-.341, .265896]],
+                   z_min=model['chassis_z_m'][0], z_max=model['chassis_z_m'][1],
+                   uncertainty_rate_mps=0.)
+    geometry = DynamicGeometry([chassis, *snapshot.planner_components(previous)])
+    assert all(np.max(np.abs(poly)) < .35 for poly in geometry.components)
+    # One fused winner can conceal a lower hit. The original returns must be
+    # tested independently at both heights and in exactly the reported XY.
+    front = np.array([[-.27, -.27, 0.], [.23, .23, 0.], [.42, .20, .42]])
+    rear = np.array([[-.32], [0.], [.267]])
+    xyz, heights, scope, _ = assemble_scene(
+        np.column_stack((front[:2, 0], rear[:2, 0])), front, rear,
+        arm_geometry=geometry, fused_heights=np.array([.42, .267]),
+        rear_winner=np.array([False, True]))
+    np.testing.assert_array_equal(xyz[:, 2:5], front[:2])
+    assert scope.tolist() == [1, 1, 0, 0, 0, 0]
+    assert np.isnan(heights[1])
+    d, _, _, component = geometry.distance_and_normal(
+        xyz, heights, scope, return_component=True)
+    assert d[1] < 0 and component[1] == 0  # rear planar wall
+    assert d[2] > 0                       # high shelf outside upper shell
+    assert d[3] < 0 and component[3] == 0  # low obstacle at same XY
+    assert d[4] < 0 and component[4] > 0   # shelf in upper body
+
+
+def test_terminal_requires_coverage_in_the_approach_and_rotation_sectors():
+    state = np.zeros((3, 1))
+    goal = np.array([[.6], [0.], [0.]])
+    scan = np.array([[1., 1., 1., -1., -1.], [-.2, 0., .2, .2, -.2]])
+    low = np.ones(scan.shape[1], dtype=bool)
+    assert observed_approach(state, goal, scan, low, .27, .05)
+    low[0] = False
+    assert not observed_approach(state, goal, scan, low, .27, .05)
+    low[0] = True
+    goal[2] = math.pi
+    assert observed_approach(state, goal, scan, low, .27, .05)
+    low[-1] = False
+    assert not observed_approach(state, goal, scan, low, .27, .05)
+
+
+def test_worker_retains_momentum_and_restarts_terminal_state_for_a_new_attempt(tmp_path):
+    model, payload = body_model()
+    checkpoint = ROOT/'packages/r1_neupan_integration/config/models/dune_model_5000.pth'
+    worker = ProductionWholeCoreClient(
+        str(tmp_path), str(CONFIG/'planner_r1_hw1.yaml'), str(checkpoint), {}, None,
+        torch_intraop=1, torch_interop=1, warmup_count=0, timeout_sec=8.)
+    state = np.zeros((3, 1))
+    points = np.array([[1.8, 1.8, -1.8, -1.8], [1.8, -1.8, -1.8, 1.8]])
+    x = np.linspace(-.15, .65, 17)
+    global_path = np.vstack((x, np.zeros_like(x), np.zeros_like(x), np.ones_like(x)))
+    goal = global_path[:3, -1:]
+    sequence = 0
+
+    def solve(path, version, execution, observed, measured, target=None):
+        nonlocal sequence
+        sequence += 1
+        solution, record = worker.solve(
+            state, points, path, version, sequence, float(sequence), cycle_id=sequence,
+            goal=goal if target is None else target, goal_version=version,
+            navigation_loop_mode='terminal', execution_key=('authority', 'controller', execution),
+            terminal_observed=observed, measured_velocity=measured,
+            dynamic_geometry=dict(snapshot=payload,
+                                  previous_snapshot=dict(payload, stamp_ns=900_000_000),
+                                  chassis_height=model['chassis_z_m'],
+                                  received_monotonic=time.monotonic()),
+            point_heights=np.full(4, .20), point_scope=np.zeros(4, dtype=np.uint8))
+        return solution['action'][:, :1], record['info']
+
+    try:
+        worker.startup(global_path, state, points, 1, navigation_loop_mode='terminal')
+        velocity = np.array([[.25], [0.]])
+        first, info = solve(global_path, 1, 'moving', False, velocity)
+        assert not info['terminal_approach'] and first[0, 0] > .15
+        second, info = solve(global_path, 1, 'moving', True, first)
+        assert info['terminal_approach'] and second[0, 0] > .15, (second, info)
+        assert abs(second[0, 0] - first[0, 0]) <= .07501
+        # A late same-attempt Smac revision is deliberately very different.
+        revised = global_path.copy()
+        revised[1, :-1] = .7
+        third, info = solve(revised, 2, 'moving', False, second)
+        assert info['terminal_approach'] and third[0, 0] > .15, (third, info)
+
+        still = np.zeros((2, 1))
+        direct = np.vstack((np.repeat(goal, 2, axis=1), np.ones((1, 2))))
+        _, info = solve(direct, 3, 'new-uuid-same-goal', False, still)
+        assert info['terminal_preview_deferred'] and not info['terminal_approach']
+        travel, info = solve(direct, 3, 'new-uuid-same-goal', True, still)
+        assert 0. < travel[0, 0] <= .07501 and info['terminal_approach'], (travel, info)
+
+        angle = np.array([[0.], [0.], [math.pi]])
+        turn_only = np.vstack((np.repeat(angle, 2, axis=1), np.ones((1, 2))))
+        velocity = still
+        peak = 0.
+        for _ in range(80):
+            velocity, info = solve(turn_only, 4, 'turn-in-place', True, velocity, angle)
+            if info['arrive']:
+                break
+            assert info['terminal_approach'] and not info['stop'], info
+            assert abs(velocity[0, 0]) < 1.e-6 and abs(velocity[1, 0]) > 0.
+            state[2, 0] += .25 * velocity[1, 0]
+            peak = max(peak, abs(state[2, 0]))
+        assert peak > 2.8 and info['arrive'], (state, info)
+    finally:
+        worker.close()
