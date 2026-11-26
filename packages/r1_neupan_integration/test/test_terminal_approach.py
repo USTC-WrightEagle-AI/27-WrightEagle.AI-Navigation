@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import time
 
 import numpy as np
+import pytest
 from neupan.dynamic_geometry import DynamicGeometry
 
 from r1_neupan_integration.arm_geometry_snapshot import ArmGeometrySnapshot
@@ -167,7 +168,8 @@ def test_worker_retains_momentum_and_restarts_terminal_state_for_a_new_attempt(t
         worker.close()
 
 
-def test_table_approach_finishes_inside_original_pose_tolerance(tmp_path):
+@pytest.mark.parametrize("transient_block", [False, True])
+def test_table_approach_finishes_inside_original_pose_tolerance(tmp_path, transient_block):
     model, payload = body_model()
     checkpoint = ROOT/'packages/r1_neupan_integration/config/models/dune_model_5000.pth'
     worker = ProductionWholeCoreClient(
@@ -185,20 +187,27 @@ def test_table_approach_finishes_inside_original_pose_tolerance(tmp_path):
     try:
         worker.startup(path, state, points, 1, navigation_loop_mode='terminal')
         for cycle in range(1, 81):
+            blocked_frame = transient_block and cycle == 2
+            scene = (np.column_stack((points, np.vstack((np.full(wall.size, -1.52), wall))))
+                     if blocked_frame else points)
             solution, record = worker.solve(
-                state, points, path, 1, cycle, float(cycle), cycle_id=cycle,
+                state, scene, path, 1, cycle, float(cycle), cycle_id=cycle,
                 goal=goal, goal_version=1, navigation_loop_mode='terminal',
                 execution_key=('authority', 'controller', 'table'),
                 terminal_observed=True, measured_velocity=velocity,
-                terminal_rays=np.arange(points.shape[1]), terminal_extents=(.266, .341),
+                terminal_rays=np.arange(scene.shape[1]), terminal_extents=(.266, .341),
                 dynamic_geometry=dict(snapshot=payload,
                                       previous_snapshot=dict(payload, stamp_ns=900_000_000),
                                       chassis_height=model['chassis_z_m'],
                                       received_monotonic=time.monotonic()),
-                point_heights=np.full(points.shape[1], .20),
-                point_scope=np.zeros(points.shape[1], dtype=np.uint8))
+                point_heights=np.full(scene.shape[1], .20),
+                point_scope=np.zeros(scene.shape[1], dtype=np.uint8))
             info = record['info']
             committed |= info['terminal_approach']
+            if blocked_frame:
+                assert info['terminal_approach'] and info['terminal_preview_deferred'], info
+                assert info['stop_reason'] == 'terminal_goal_blocked', info
+                continue  # A rejected horizon does not supply a new command.
             position_error, yaw_error = TerminalProgress.errors(state, goal)
             if position_error <= .10 and yaw_error <= .05:
                 break

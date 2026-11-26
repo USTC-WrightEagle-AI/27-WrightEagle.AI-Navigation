@@ -1494,12 +1494,12 @@ class N116Node(N115Node):
                     if (self._execution_store.active == execution_context and
                             self._route_preview is not None and self._route_preview[0] == preview_id):
                         self._route_preview_pub.publish(String(data=json.dumps(proof, allow_nan=False)))
-            if record.get("info", {}).get("terminal_preview_deferred"):
-                self._trace_wait_state("terminal_preview", scan_counter=scan_counter)
-                return
             if record.get("info", {}).get("stop_reason") == "terminal_goal_blocked":
                 self._status("terminal_goal_blocked", "NeuPAN found no verified terminal trajectory",
                              cycle_id=cycle_id, goal_version=goal_version)
+            if record.get("info", {}).get("terminal_preview_deferred"):
+                self._trace_wait_state("terminal_preview", scan_counter=scan_counter)
+                return
             # Classify the trajectory before any geometry runs. On a normal
             # arrive the core packs an empty opt_state; the >=3-state collision
             # helpers raise on that, and the exception used to escape run() and

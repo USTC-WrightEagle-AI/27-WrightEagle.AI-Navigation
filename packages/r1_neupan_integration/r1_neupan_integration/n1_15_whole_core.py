@@ -1319,7 +1319,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                         terminal_choice += 1
                         terminal_abandoned = (np.linalg.norm(observed_state[:2] - active_goal_pose[:2]) >
                                               planner.ipath.terminal_handover_distance)
-                        retry_global_first = not direct_goal_only
+                        retry_global_first = terminal_abandoned and not direct_goal_only
                         if not direct_goal_only:
                             _set_path(planner, _resolve_route_gears(global_path), resolved=True)
                             planner.pan.current_nom_values = [None, None, None, None]
@@ -1336,7 +1336,10 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                         rays = None if ray_indices is None else _unpack_array(ray_indices)
                         references = tuple(terminal_references(
                             planner, observed_state, active_goal_pose, measured_velocity, observed_state))
-                        for index in range(terminal_choice, len(references)):
+                        # The cursor changes priority after a failed attempt.
+                        # Every fresh observation can make an earlier option viable.
+                        for offset in range(len(references)):
+                            index = (terminal_choice + offset) % len(references)
                             reference = references[index]
                             if reference is None:
                                 continue
@@ -1359,8 +1362,6 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             terminal_path = reference
                             terminal_turning = False
                             break
-                        if terminal_choice >= len(references) and terminal_choice > 0:
-                            terminal_abandoned = True
                     retry_global_first = False
                     terminal_deferred = direct_goal_only and not terminal_committed and previous is None
 
@@ -1412,6 +1413,10 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                                 action = np.zeros((2, 1))
                                 info = dict(stop=True, arrive=False, stop_reason="terminal_goal_blocked")
                     elif terminal_committed and info.get("stop"):
+                        # A blocked solve carries no new motion proof. Let the
+                        # existing continuation revalidate what remains while
+                        # the next scan retries the selected terminal pose.
+                        terminal_deferred = True
                         info["stop_reason"] = "terminal_goal_blocked"
             except Exception as exc:
                 status = "exception"
