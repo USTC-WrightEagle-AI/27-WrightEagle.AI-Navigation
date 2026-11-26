@@ -152,7 +152,8 @@ class neupan(torch.nn.Module):
 
     @time_it("neupan forward")
     def forward(self, state, points, velocities=None,
-                measured_velocity=None, point_heights=None, point_scope=None):
+                measured_velocity=None, point_heights=None, point_scope=None,
+                terminal_controls=None):
         """
         state: current state of the robot, matrix (3, 1), x, y, theta
         points: current input obstacle point positions, matrix (2, N), N is the number of obstacle points.
@@ -190,34 +191,43 @@ class neupan(torch.nn.Module):
         if heading_delta is None and self.preferred_avoidance_mode == "heading":
             self.preferred_avoidance_side = 0
             self.preferred_avoidance_mode = None
-        explicit = self.ipath.pending_rotation(state) if compare_candidates else None
-        direct = (self._explicit_rotation_candidate(state, explicit[1],
-                    full_points, full_velocities, measured_velocity, full_heights, full_scope)
-                  if explicit is not None else None)
-        if explicit is None:
-            self._explicit_escape_preference = None
-            terminal_in_horizon = (
-                self.ipath.curve_index + 1 == self.ipath.curve_number
-                and np.linalg.norm(nom_input_np[2][:2, -1] - self.ipath.cur_curve[-1][:2, 0])
-                <= self.ipath.close_threshold
-            )
-            if (heading_delta is not None and terminal_in_horizon
-                    and self.preferred_avoidance_mode in (None, "heading")):
-                direct = self._explicit_rotation_candidate(
-                    state, heading_delta, full_points, full_velocities, measured_velocity, full_heights, full_scope)
-                if direct is not None:
-                    # A feasible turn already aligns the chassis with the
-                    # current travel segment. The sweep includes braking from
-                    # the measured velocity and the entire arm geometry.
-                    self.info["explicit_rotation_candidate"]["seed_mode"] = "heading"
-                    self.preferred_avoidance_side = int(np.sign(heading_delta))
-                    self.preferred_avoidance_mode = "heading"
-        elif direct is not None:
-            self._explicit_escape_preference = None
+        explicit = None
+        if terminal_controls is not None:
+            direct = self._terminal_control_candidate(
+                state, terminal_controls, full_points, full_heights, full_scope)
+            if direct is None:
+                self.info["stop"] = True
+                self.info["stop_reason"] = "terminal_goal_blocked"
+                return np.zeros((2, 1)), self.info
         else:
-            direct = self._explicit_rotation_escape(
-                state, explicit[1], full_points, full_velocities, measured_velocity,
-                full_heights, full_scope)
+            explicit = self.ipath.pending_rotation(state) if compare_candidates else None
+            direct = (self._explicit_rotation_candidate(state, explicit[1],
+                        full_points, full_velocities, measured_velocity, full_heights, full_scope)
+                      if explicit is not None else None)
+            if explicit is None:
+                self._explicit_escape_preference = None
+                terminal_in_horizon = (
+                    self.ipath.curve_index + 1 == self.ipath.curve_number
+                    and np.linalg.norm(nom_input_np[2][:2, -1] - self.ipath.cur_curve[-1][:2, 0])
+                    <= self.ipath.close_threshold
+                )
+                if (heading_delta is not None and terminal_in_horizon
+                        and self.preferred_avoidance_mode in (None, "heading")):
+                    direct = self._explicit_rotation_candidate(
+                        state, heading_delta, full_points, full_velocities, measured_velocity, full_heights, full_scope)
+                    if direct is not None:
+                        # A feasible turn already aligns the chassis with the
+                        # current travel segment. The sweep includes braking from
+                        # the measured velocity and the entire arm geometry.
+                        self.info["explicit_rotation_candidate"]["seed_mode"] = "heading"
+                        self.preferred_avoidance_side = int(np.sign(heading_delta))
+                        self.preferred_avoidance_mode = "heading"
+            elif direct is not None:
+                self._explicit_escape_preference = None
+            else:
+                direct = self._explicit_rotation_escape(
+                    state, explicit[1], full_points, full_velocities, measured_velocity,
+                    full_heights, full_scope)
 
         point_indices = None if points is None else np.arange(points.shape[1])
         self.info["dynamic_input_points"] = 0 if points is None else int(points.shape[1])
@@ -575,6 +585,27 @@ class neupan(torch.nn.Module):
                           first_effort=float(np.max(np.abs(controls[:, 0]) / np.maximum(step, 1e-9))),
                           linearization_error=0., selected=False, conflict_witness=witness or None)
         return rollout, controls, knot_min, diagnostic
+
+    def _terminal_control_candidate(self, state, controls, points, heights, scopes):
+        """Select the staged terminal candidate only after the ordinary swept check."""
+        dense = self._rollout_controls(state, controls, subdivisions=3)
+        times = np.arange(dense.shape[1]) * self.dt / 3.
+        distances = self._sweep_distances(dense, points, None, heights, scopes, times)
+        if distances is not None and not self._candidate_feasibility(distances)[0]:
+            return None
+        d_max = float(self.pan.nrmp_layer.d_max.detach().cpu().item())
+        minima = (np.full(self.T, d_max) if distances is None else
+                  np.minimum(d_max, np.min(distances[3::3], axis=1)))
+        self.info["avoidance_candidates"] = [
+            dict(seed_mode="terminal_pose", feasible=True, selected=True,
+                 min_distance=None if distances is None else float(np.min(distances))),
+        ]
+        self.info["candidate_infeasible"] = False
+        self.pan.current_nom_values = [None, None, None, None]
+        self.pan.dune_layer.min_distance = float("inf") if distances is None else float(np.min(distances))
+        self.pan.dune_layer.obstacle_points = None
+        self.pan.nrmp_layer.obstacle_points = None
+        return np_to_tensor(dense[:, ::3]), np_to_tensor(controls), np_to_tensor(minima.reshape(1, -1))
 
     def _explicit_rotation_candidate(self, state, remaining, points, velocities,
                                      measured_velocity, point_heights, point_scope):

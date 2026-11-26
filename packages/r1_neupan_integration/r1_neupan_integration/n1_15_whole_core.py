@@ -344,7 +344,7 @@ def _restore_planner_state(planner: Any, snapshot: dict[str, Any]) -> None:
         if layer is None or layer_state is None:
             continue
         for name, value in layer_state.items():
-            if value is not None:
+            if value is not None or name == "obstacle_points":
                 setattr(
                     layer,
                     name,
@@ -795,6 +795,26 @@ def _planner_path_matrix(planner: Any) -> np.ndarray:
     return np.hstack([np.asarray(point, dtype=np.float64) for point in initial_path])
 
 
+def _probe_route(planner, matrix, state, points, measured, heights, scope):
+    from .terminal_approach import admissible_result
+
+    previous = _planner_exact_state(planner)
+    try:
+        # The active solve has already returned its info dictionary. Keep
+        # preview mutations from changing the command and horizon we publish.
+        planner.info = dict(planner.info)
+        _set_path(planner, _resolve_route_gears(matrix), resolved=True)
+        planner.reset()
+        planner.pan.current_nom_values = [None, None, None, None]
+        planner.cur_vel_array = np.repeat(measured, planner.T, axis=1)
+        action, info = planner(state, points, measured_velocity=measured,
+                               point_heights=heights, point_scope=scope)
+        return (not info.get("arrive") and
+                admissible_result(planner, state, points, heights, scope, measured, action, info))
+    finally:
+        _restore_planner_state(planner, previous)
+
+
 def same_terminal_pose(previous: np.ndarray | None,
                        current: np.ndarray | None) -> bool:
     if previous is None or current is None:
@@ -1062,6 +1082,11 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
         terminal_abandoned = False
         retry_global_first = False
         terminal_retry_at = 0.
+        terminal_choice = 0
+        terminal_path = None
+        terminal_turning = False
+        regular_arrival_threshold = planner.ipath.arrive_threshold
+        route_preview_retry_at = 0.
         sequence = 0
         while True:
             raw_request = conn.recv_bytes()
@@ -1123,6 +1148,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                 terminal_abandoned = False
                 retry_global_first = False
                 terminal_retry_at = 0.
+                terminal_choice = 0
+                planner.ipath.arrive_threshold = regular_arrival_threshold
             requested_path_version = int(request.get("path_version", path_version))
             requested_goal_version = int(request.get("goal_version", -1))
             requested_goal = (_unpack_array(request["goal"])
@@ -1137,12 +1164,15 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                 terminal_abandoned = False
                 retry_global_first = False
                 terminal_retry_at = 0.
+                terminal_choice = 0
+                planner.ipath.arrive_threshold = regular_arrival_threshold
             if (requested_path_version > path_version and terminal_committed
                     and terminal_started_from_goal_only):
                 from .terminal_approach import goal_only
                 if not goal_only(_unpack_array(request["path"])):
                     terminal_committed = False
                     terminal_abandoned = True
+                    planner.ipath.arrive_threshold = regular_arrival_threshold
             if requested_path_version > path_version and same_goal and terminal_committed:
                 # A late Smac route revision can arrive while the first
                 # terminal source is travelling back to the controller.
@@ -1272,16 +1302,24 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             observed_state = request.get("terminal_state")
             observed_state = state if observed_state is None else _unpack_array(observed_state)
             direct_goal_only = False
+            preview_ready = None
             try:
                 if terminal_observed is not None:
-                    from .terminal_approach import TerminalProgress, admissible_result, goal_only, terminal_reference
+                    from .terminal_approach import (
+                        TerminalProgress, admissible_result, goal_only, observed_approach,
+                        reference_is_clear, terminal_controls, terminal_references,
+                    )
 
                     global_path = _unpack_array(request["path"])
                     direct_goal_only = goal_only(global_path)
                     if terminal_committed and terminal_progress.exhausted(
                             observed_state, active_goal_pose, core_started_monotonic):
                         terminal_committed = False
-                        terminal_abandoned = True
+                        planner.ipath.arrive_threshold = regular_arrival_threshold
+                        terminal_choice += 1
+                        terminal_abandoned = (np.linalg.norm(observed_state[:2] - active_goal_pose[:2]) >
+                                              planner.ipath.terminal_handover_distance)
+                        retry_global_first = not direct_goal_only
                         if not direct_goal_only:
                             _set_path(planner, _resolve_route_gears(global_path), resolved=True)
                             planner.pan.current_nom_values = [None, None, None, None]
@@ -1293,16 +1331,45 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     if (not terminal_committed and not terminal_abandoned and not retry_global_first
                             and terminal_observed and measured_velocity is not None
                             and core_started_monotonic >= terminal_retry_at):
-                        reference = terminal_reference(planner, state, active_goal_pose, measured_velocity,
-                                                       measured_state=observed_state)
-                        if reference is not None:
+                        ray_indices = request.get("terminal_rays")
+                        extents = request.get("terminal_extents")
+                        rays = None if ray_indices is None else _unpack_array(ray_indices)
+                        references = tuple(terminal_references(
+                            planner, observed_state, active_goal_pose, measured_velocity, observed_state))
+                        for index in range(terminal_choice, len(references)):
+                            reference = references[index]
+                            if reference is None:
+                                continue
+                            if rays is not None and not observed_approach(
+                                    observed_state, reference[:3, -1:], points[:, rays],
+                                    np.ones(rays.size, dtype=bool), extents[0],
+                                    planner.ipath.yaw_arrive_threshold, longitudinal_extent=extents[1]):
+                                continue
+                            if not reference_is_clear(
+                                    planner, observed_state, reference, points, point_heights, point_scope):
+                                continue
                             previous = _planner_exact_state(planner)
-                            escape_preference = planner._explicit_escape_preference
                             _set_path(planner, reference, resolved=True)
-                            planner._explicit_escape_preference = escape_preference
+                            inset = np.linalg.norm(reference[:2, -1] - active_goal_pose[:2, 0])
+                            margin = planner.ipath.goal_xy_tolerance - inset
+                            # End a terminal reference only inside the original goal disk.
+                            planner.ipath.arrive_threshold = min(regular_arrival_threshold, max(1.e-6, margin))
                             planner.pan.current_nom_values = [None, None, None, None]
+                            terminal_choice = index
+                            terminal_path = reference
+                            terminal_turning = False
+                            break
+                        if terminal_choice >= len(references) and terminal_choice > 0:
+                            terminal_abandoned = True
                     retry_global_first = False
                     terminal_deferred = direct_goal_only and not terminal_committed and previous is None
+
+                using_terminal = terminal_committed or previous is not None
+                staged_terminal = using_terminal and terminal_path is not None and (
+                    terminal_choice > 0 or np.linalg.norm(
+                        terminal_path[:2, 0] - terminal_path[:2, -1]) <= 1.e-6)
+                if staged_terminal and (measured_velocity is None or not terminal_observed):
+                    terminal_deferred = True
 
                 if terminal_deferred:
                     # A goal-only attempt with no usable reference has no new
@@ -1311,32 +1378,39 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     info = dict(stop=True, arrive=False, stop_reason=(
                         "terminal_goal_blocked" if terminal_abandoned else "terminal_observation_unavailable"))
                 else:
+                    solve_state = observed_state if using_terminal else state
+                    staged = None
+                    if staged_terminal:
+                        staged, terminal_turning = terminal_controls(
+                            planner, solve_state, terminal_path, measured_velocity,
+                            active_goal_pose, terminal_turning)
                     with torch.set_grad_enabled(True):
                         action, info = planner(
-                            state, points,
+                            solve_state, points,
                             measured_velocity=measured_velocity,
                             point_heights=point_heights, point_scope=point_scope,
+                            **({"terminal_controls": staged} if staged is not None else {}),
                         )
                     if previous is not None:
-                        if admissible_result(planner, state, points, point_heights,
+                        if admissible_result(planner, solve_state, points, point_heights,
                                              point_scope, measured_velocity, action, info):
                             terminal_committed = True
                             terminal_started_from_goal_only = direct_goal_only
                             terminal_progress = TerminalProgress(
                                 planner.ipath, observed_state, active_goal_pose, core_started_monotonic)
-                        elif not direct_goal_only:
-                            terminal_deferred = True
-                            retry_global_first = True
+                        else:
+                            terminal_choice += 1
                             terminal_retry_at = time.monotonic() + planner.dt
                             _restore_planner_state(planner, previous)
-                        else:
-                            # Keep searching the short reference; stop only
-                            # when the current observation rules it out.
-                            info["stop"] = True
-                            info["arrive"] = False
-                            info["stop_reason"] = "terminal_goal_blocked"
-                            action = np.zeros((2, 1))
-                            _restore_planner_state(planner, previous)
+                            if not direct_goal_only:
+                                retry_global_first = True
+                                action, info = planner(
+                                    state, points, measured_velocity=measured_velocity,
+                                    point_heights=point_heights, point_scope=point_scope)
+                            else:
+                                terminal_deferred = True
+                                action = np.zeros((2, 1))
+                                info = dict(stop=True, arrive=False, stop_reason="terminal_goal_blocked")
                     elif terminal_committed and info.get("stop"):
                         info["stop_reason"] = "terminal_goal_blocked"
             except Exception as exc:
@@ -1346,6 +1420,19 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     status = "recoverable_solver_failure"
                     solver_failure = {k: ecos_outcome.info[k] for k in ("exitFlag", "pres", "dres", "gap", "iter")}
                     _reset_planner_state(planner)
+            route_preview = request.get("route_preview")
+            if (route_preview is not None and measured_velocity is not None
+                    and not terminal_committed and status == "return-success"
+                    and core_started_monotonic >= route_preview_retry_at):
+                route_preview_retry_at = core_started_monotonic + max(planner.dt * 2., .5)
+                preview_id, preview_matrix = route_preview
+                try:
+                    if _probe_route(planner, _unpack_array(preview_matrix), state, points,
+                                    measured_velocity, point_heights, point_scope):
+                        preview_ready = preview_id
+                except (ValueError, RuntimeError):
+                    # A failed alternative must leave the active result usable.
+                    pass
             core_wall_finished = time.perf_counter_ns()
             core_cpu_finished = time.process_time_ns()
             core_finished_monotonic = time.monotonic()
@@ -1377,6 +1464,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     "terminal_approach": terminal_committed,
                     "terminal_preview_deferred": terminal_deferred,
                     "terminal_fallback": terminal_abandoned,
+                    "validated_route_preview": preview_ready,
                     "dynamic_input_points": int(getattr(planner, "info", {}).get("dynamic_input_points", 0)),
                     "dynamic_selected_points": int(getattr(planner, "info", {}).get("dynamic_selected_points", 0)),
                     "avoidance_side": int(getattr(planner, "info", {}).get("avoidance_side", 0)),

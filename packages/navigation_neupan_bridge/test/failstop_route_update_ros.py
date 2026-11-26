@@ -13,6 +13,7 @@ from nav2_msgs.action import ComputePathToPose, NavigateToPose
 from nav_msgs.msg import Path
 from rclpy.action import ActionServer
 from r1_neupan_runtime.srv import UpdatePath
+from std_msgs.msg import String
 from failstop_navigator_owner_ros import NavigatorOwner
 import failstop_chain_ros as chain
 import failstop_navigator_ros as navigator
@@ -52,16 +53,28 @@ class RouteUpdateNavigator(NavigatorOwner):
     def test_replanning_keeps_uuid_and_updates_material_route(self):
         client, handle, result = self.send_top()
         attempt = self.moving_attempt(result)
+        initial_path = self.context['path_version']
+        proofs = []
+        self.node.create_subscription(String, '/neupan_route_preview',
+            lambda msg: proofs.append(json.loads(msg.data)), 10)
+        self.allow_bend = True
         marker = time.monotonic()
-        self.until(lambda: time.monotonic() >= marker+3.2 or result.done(), 8.)
-        self.assertFalse(result.done())
+        for _ in range(16):
+            self.position += .035
+            next_step = time.monotonic() + .25
+            self.until(lambda: time.monotonic() >= next_step or result.done(), 1.)
+            self.assertFalse(result.done())
+            self.assertEqual(self.context['path_version'], initial_path)
+        self.assertFalse(proofs)
         steady = [(v, w) for t, v, w in self.outputs if marker+.2 < t < time.monotonic()-.1]
         self.assertGreater(len(steady), 20)
         self.assertLess(sum(abs(v) < .005 and abs(w) < .005 for v, w in steady)/len(steady), .05)
-        initial_path = self.context['path_version']
-        self.allow_bend = True
         self.until(lambda: self.context['path_version'] > initial_path or result.done(), 8.)
         self.assertFalse(result.done())
+        self.until(lambda: bool(proofs))
+        self.assertTrue(all(p['navigation_attempt_id'] == attempt and
+                            p['path_version'] == initial_path for p in proofs))
+        self.assertEqual(self.context['path_version'], initial_path + 1)
         attempts = {j['navigation_attempt_id'] for _, j in self.contexts if j['state'] == 'ACTIVE'}
         self.assertEqual(attempts, {attempt})
         self.assertFalse(any(j['state'] == 'END' for _, j in self.contexts))

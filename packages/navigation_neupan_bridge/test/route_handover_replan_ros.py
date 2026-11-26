@@ -94,7 +94,7 @@ class RouteHandoverReplanROS(chain.FailstopChainROS):
         pub = self.node.create_publisher(NavPath, chain.PREFIX + "route_update", 10)
         route = make_nav_path([(0., 0.), (1.5, .5), (3.0, .5), (4., 0.)])
         start = time.monotonic()
-        while self.context["path_version"] == old_path and time.monotonic() - start < 1.5:
+        while self.context["path_version"] == old_path and time.monotonic() - start < 5.5:
             pub.publish(route)
             self.tick()
         self.assertGreater(self.context["path_version"], old_path)
@@ -129,11 +129,14 @@ class RouteHandoverReplanROS(chain.FailstopChainROS):
         self.until(lambda: any(s.get("continuation_parent_request_id", 0) > 0 for _, s in self.statuses), 10.)
 
         old_path = self.context["path_version"]
+        eligible = time.monotonic() + 3.2
+        self.until(lambda: time.monotonic() >= eligible or result.done(), 4.)
+        self.assertFalse(result.done())
         self.hold_source(True)
         pub = self.node.create_publisher(NavPath, chain.PREFIX + "route_update", 10)
         route = make_nav_path([(0., 0.), (1.5, .5), (3.0, .5), (4., 0.)])
         start = time.monotonic()
-        while self.context["path_version"] == old_path and time.monotonic() - start < 1.5:
+        while self.context["path_version"] == old_path and time.monotonic() - start < 5.5:
             pub.publish(route)
             self.tick()
         cand_path = self.context["path_version"]
@@ -164,17 +167,19 @@ class RouteHandoverReplanROS(chain.FailstopChainROS):
                 msg.ranges = ranges
                 original_scan.publish(msg)
 
+        eligible = time.monotonic() + 3.2
+        self.until(lambda: time.monotonic() >= eligible or result.done(), 4.)
+        self.assertFalse(result.done())
         fail_marker = time.monotonic()
         self.hold_source(True)
         self.pubs["worker_scan"] = BlockingWallScan()
         route2 = make_nav_path([(0., 0.), (1.5, -.5), (3.0, -.5), (4., 0.)])
-        p2_start = time.monotonic()
-        while self.context["path_version"] == restored_path and time.monotonic() - p2_start < 1.5:
-            pub.publish(route2)
-            self.tick()
+        pub.publish(route2)
         self.assertEqual(self.future(result, 8.).status, GoalStatus.STATUS_ABORTED)
-        self.assertTrue(any(
-            "route_source_timeout:stage=" in r for r in self.diagnostic_reasons(fail_marker)))
+        self.assertFalse(any(t >= fail_marker and c["path_version"] > restored_path
+                             for t, c in self.contexts))
+        self.assertTrue(any(t >= fail_marker and s.get("reason") == "planner_result_recovery_timeout"
+                            for t, s in self.statuses))
 
     def test_repeated_same_goal_replan_filters_equivalent_and_accepts_bypass(self):
         self.assertEqual(self.worker_mode, "actual-solver")
@@ -216,7 +221,7 @@ class RouteHandoverReplanROS(chain.FailstopChainROS):
         # Now send a material opposite-side detour: must switch once cleanly.
         bypass_route = make_nav_path([(0., 0.), (1.2, -0.5), (2.5, -0.5), (4., 0.)])
         switch_start = time.monotonic()
-        while self.context["path_version"] == baseline_path and time.monotonic() - switch_start < 1.5:
+        while self.context["path_version"] == baseline_path and time.monotonic() - switch_start < 5.5:
             pub.publish(bypass_route)
             self.tick()
         bypass_path = self.context["path_version"]

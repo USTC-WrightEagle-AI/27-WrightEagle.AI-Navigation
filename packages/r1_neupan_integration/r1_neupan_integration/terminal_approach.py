@@ -45,7 +45,8 @@ class TerminalProgress:
     def exhausted(self, state, goal, now):
         distance, angle = self.errors(state, goal)
         self.outside = self.outside + 1 if distance > self.range else 0
-        if distance < self.distance - self.distance_step:
+        if (distance < self.distance - self.distance_step or
+                distance <= self.position_tolerance < self.distance):
             self.distance = distance
             self.last_progress = now
         if distance <= self.position_tolerance and angle < self.angle - self.angle_step:
@@ -91,6 +92,140 @@ def terminal_reference(planner, state, goal, measured, *, measured_state=None):
     else:
         path[2, -1] = goal[2]
     return path
+
+
+def terminal_references(planner, state, goal, measured, measured_state):
+    """A small ordered set of feasible-to-connect references inside goal tolerance."""
+    ipath = planner.ipath
+    measured_xy = measured_state[:2, 0]
+    target = goal[:2, 0]
+    delta = target - measured_xy
+    distance = np.linalg.norm(delta)
+    if distance > ipath.terminal_handover_distance:
+        return
+    # Keep this slot stable while the admissibility angles change.
+    yield terminal_reference(planner, state, goal, measured, measured_state=measured_state)
+
+    if distance > 1.e-6:
+        approach = delta / distance
+    else:
+        approach = np.array([math.cos(goal[2, 0]), math.sin(goal[2, 0])])
+    side = np.array([-approach[1], approach[0]])
+    inset = .9 * ipath.goal_xy_tolerance
+    # The earlier point is tried first. Side offsets are inside the same disk.
+    for offset in (-approach, -.6 * approach + .8 * side, -.6 * approach - .8 * side,
+                   -.5 * approach, np.zeros(2)):
+        stop_xy = target + inset * offset
+        if np.linalg.norm(stop_xy - measured_xy) <= ipath.close_threshold * .25:
+            yield None
+            continue
+        # Keep a usable first motion while rolling. At rest, allow a turn
+        # before translation and defer the goal yaw to the end of the path.
+        displacement = stop_xy - state[:2, 0]
+        length = np.linalg.norm(displacement)
+        if length <= 1.e-6:
+            yield None
+            continue
+        bearing = math.atan2(displacement[1], displacement[0])
+        v = float(measured[0, 0])
+        acceleration_step = planner.robot.acce_bound[0, 0]
+        gear = -1. if v < -acceleration_step else 1.
+        travel_yaw = WrapToPi(bearing + (math.pi if gear < 0. else 0.))
+        turn = abs(WrapToPi(travel_yaw - state[2, 0]))
+        steps = np.arange(1, planner.T + 1)
+        decel = float(planner.robot.max_decel[0, 0] * planner.dt)
+        braking = np.maximum(abs(v) - steps * decel, 0.).sum() * planner.dt
+        if length < braking or (turn > ipath.terminal_bearing_tolerance and abs(v) > decel):
+            yield None
+            continue
+        if (distance > ipath.goal_xy_tolerance and
+                np.dot(stop_xy - measured_xy, approach) <= 0.):
+            yield None
+            continue
+        count = max(1, math.ceil(length / ipath.close_threshold))
+        xy = np.linspace(state[:2, 0], stop_xy, count + 1).T
+        travel = np.vstack((xy, np.full(count + 1, travel_yaw), np.full(count + 1, gear)))
+        if turn > ipath.yaw_arrive_threshold:
+            travel = np.column_stack((np.r_[state[:3, 0], gear], travel))
+        yield np.column_stack((travel, np.r_[stop_xy, goal[2, 0], gear]))
+
+
+def terminal_controls(planner, state, reference, measured, original_goal, turning):
+    """Build an acceleration-bounded candidate to feed NeuPAN's swept check."""
+    target = reference[:3, -1]
+    gear = reference[3, -1]
+    step = planner.robot.acce_bound.reshape(2)
+    limits = planner.robot.max_speed.reshape(2).copy()
+    if gear < 0.:
+        limits[0] = -planner.robot.speed_lower_bound[0, 0]
+    dt = planner.dt
+    xy_tolerance = planner.ipath.goal_xy_tolerance
+    yaw_tolerance = planner.ipath.yaw_arrive_threshold
+
+    def inside_turn_region(pose):
+        return (np.linalg.norm(pose[:2, 0] - original_goal[:2, 0]) <= xy_tolerance and
+                np.linalg.norm(pose[:2, 0] - target[:2]) <= planner.ipath.arrive_threshold)
+
+    def stopping_speed(error, acceleration_step):
+        # Sum the discrete braking profile instead of assuming continuous braking.
+        speed_sum = abs(error) / dt
+        n = math.floor((math.sqrt(1. + 8. * speed_sum / acceleration_step) - 1.) / 2.)
+        return (speed_sum + acceleration_step * n * (n + 1) / 2.) / (n + 1)
+
+    measured_inside = np.linalg.norm(state[:2] - original_goal[:2]) <= xy_tolerance
+    turning = (turning and measured_inside) or inside_turn_region(state)
+    predicted_turn = turning
+    pose = state.copy()
+    speed = measured.reshape(2).copy()
+    controls = np.zeros((2, planner.T))
+    for index in range(planner.T):
+        predicted_turn = predicted_turn or inside_turn_region(pose)
+        delta = target[:2] - pose[:2, 0]
+        distance = np.linalg.norm(delta)
+        heading = (target[2] if predicted_turn else
+                   math.atan2(delta[1], delta[0]) + (math.pi if gear < 0. else 0.))
+        error = WrapToPi(heading - pose[2, 0])
+        angular = math.copysign(min(limits[1], stopping_speed(error, step[1])), error)
+        linear = 0.
+        if not predicted_turn and abs(error) <= planner.ipath.terminal_bearing_tolerance:
+            linear = gear * min(limits[0], stopping_speed(distance * math.cos(error), step[0]))
+        if predicted_turn and abs(error) <= yaw_tolerance * .5:
+            angular = 0.
+        speed = np.clip([linear, angular], speed - step, speed + step)
+        controls[:, index] = speed
+        pose = planner.ipath.motion_predict_model(pose, speed[:, None], planner.robot.L, dt)
+    return controls, turning
+
+
+def reference_is_clear(planner, state, reference, points, heights, scopes):
+    """Sweep the complete nominal reference, including turns beyond one solve horizon."""
+    if reference is None:
+        return False
+    knot = state[:3, 0].copy()
+    controls = []
+    linear, angular = np.asarray(planner.robot.max_speed).reshape(2)
+    for column in reference.T:
+        span = np.linalg.norm(column[:2] - knot[:2])
+        angle = WrapToPi(column[2] - knot[2])
+        if span > 1.e-8:
+            bearing = math.atan2(column[1] - knot[1], column[0] - knot[0])
+            heading = WrapToPi(bearing + (math.pi if column[3] < 0. else 0.))
+            lead = WrapToPi(heading - knot[2])
+            if abs(lead) > 1.e-8:
+                count = math.ceil(abs(lead) / (angular * planner.dt))
+                controls.extend([(0., lead / (count * planner.dt))] * count)
+            count = math.ceil(span / (linear * planner.dt))
+            controls.extend([(column[3] * span / (count * planner.dt), 0.)] * count)
+            angle = WrapToPi(column[2] - heading)
+        if abs(angle) > 1.e-8:
+            count = math.ceil(abs(angle) / (angular * planner.dt))
+            controls.extend([(0., angle / (count * planner.dt))] * count)
+        knot = column[:3]
+    if not controls:
+        controls.append((0., 0.))
+    return planner.validate_remaining_trajectory(
+        state, np.asarray(controls).T, 0., points, point_heights=heights,
+        point_scope=scopes) is not None
 
 
 def observed_approach(state, goal, scan, measured_rays, lateral_extent, yaw_tolerance,

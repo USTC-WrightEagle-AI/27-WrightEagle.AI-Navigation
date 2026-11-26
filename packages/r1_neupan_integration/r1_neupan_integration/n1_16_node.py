@@ -246,6 +246,8 @@ class N116Node(N115Node):
         # Optional context ledger: inert unless N116_CTX_LEDGER names a file.
         self._require_execution_context = bool(self.get_parameter("require_execution_context").value)
         self._execution_store = ExecutionContextStore()
+        self._route_preview = None
+        self._route_preview_pub = self.create_publisher(String, "/neupan_route_preview", 10)
         self._execution_context_sub = self.create_subscription(
             String, str(self.get_parameter("execution_context_topic").value),
             self.execution_context_callback, 20)
@@ -1045,6 +1047,9 @@ class N116Node(N115Node):
                 changed = candidate.accept(payload, time.monotonic())
                 if not changed:
                     self._execution_store = candidate
+                    if (candidate.sequence > previous_store.sequence and candidate.active is not None
+                            and payload.get("state") == "ACTIVE"):
+                        self._route_preview = self._read_route_preview(payload)
                     return
                 context = candidate.active
             matrix = None
@@ -1066,6 +1071,7 @@ class N116Node(N115Node):
                 if self.client.health.fault is not None:
                     return
                 self._execution_store = candidate
+                self._route_preview = self._read_route_preview(payload) if context is not None else None
                 if (getattr(self, "_continuation_worker", None) is not None and
                         (context is None or previous_store.active is None or
                          context.attempt != previous_store.active.attempt)):
@@ -1098,6 +1104,22 @@ class N116Node(N115Node):
                 self._handle_fatal_error("execution_protocol_fault", str(exc))
             else:
                 self._status("invalid_execution_context", str(exc))
+
+    def _read_route_preview(self, payload):
+        preview = payload.get("route_preview")
+        if not isinstance(preview, dict) or type(preview.get("id")) is not int:
+            return None
+        if self._route_preview is not None and self._route_preview[0] == preview["id"]:
+            return self._route_preview
+        try:
+            matrix = np.asarray(preview["path"], dtype=np.float64).T
+        except (KeyError, ValueError, TypeError):
+            return None
+        if matrix.ndim != 2 or matrix.shape[0] != 3 or matrix.shape[1] < 2:
+            return None
+        if not np.isfinite(matrix).all() or tuple(matrix[:, -1]) != tuple(payload["goal"]):
+            return None
+        return preview["id"], matrix
 
     def path_callback(self, message) -> None:
         if getattr(self, "_require_execution_context", True):
@@ -1280,6 +1302,7 @@ class N116Node(N115Node):
                 points = (np.empty((2, 0), dtype=np.float64)
                           if self.obstacle_points is None else self.obstacle_points.copy())
                 path = self.path_matrix.copy()
+                route_preview = self._route_preview if execution_context is not None else None
                 path_version = int(self.path_version)
                 nav2_path_version = int(self.nav2_path_version)
                 goal = None if self.goal is None else self.goal.copy()
@@ -1356,8 +1379,9 @@ class N116Node(N115Node):
             if not self._require_execution_context:
                 self.client.health.update_context(self.client.worker_generation, nav2_path_version, goal_version)
             terminal_observed = None
+            terminal_rays = None
+            terminal_extents = None
             if self.get_parameter("terminal_approach_enabled").value and goal is not None:
-                from .terminal_approach import observed_approach
                 terminal_observed = False
                 if (self._dynamic_neupan_geometry_enabled and measured_velocity is not None
                         and bound_scene is not None and bound_scene[0] is not None
@@ -1371,13 +1395,12 @@ class N116Node(N115Node):
                     # paired, observed rear return with a planar projection.
                     low_rays |= ((origins >= 2) & ((origins & 1) == 1)
                                  & (point_scope[:count] == 1))
-                    terminal_observed = observed_approach(
-                        measured_state, goal, points[:, :count], low_rays,
-                        max(self.planner_base_extents["base_left_m"],
-                            self.planner_base_extents["base_right_m"]),
-                        self._terminal_yaw_tolerance,
-                        longitudinal_extent=max(self.planner_base_extents["base_front_m"],
-                                                self.planner_base_extents["base_rear_m"]))
+                    terminal_rays = np.flatnonzero(low_rays)
+                    terminal_extents = (
+                        max(self.planner_base_extents["base_left_m"], self.planner_base_extents["base_right_m"]),
+                        max(self.planner_base_extents["base_front_m"], self.planner_base_extents["base_rear_m"]),
+                    )
+                    terminal_observed = bool(terminal_rays.size)
             try:
                 self.client.startup(
                     path, state, points, path_version,
@@ -1407,6 +1430,8 @@ class N116Node(N115Node):
                     point_sources=point_sources,
                     terminal_observed=terminal_observed,
                     terminal_state=measured_state if terminal_observed is not None else None,
+                    terminal_rays=terminal_rays, terminal_extents=terminal_extents,
+                    route_preview=route_preview,
                     **geometry_args,
                 )
             except RecoverableSolveError as exc:
@@ -1459,6 +1484,16 @@ class N116Node(N115Node):
                 return
 
             self._solve_budget.success()
+            preview_id = record.get("info", {}).get("validated_route_preview")
+            if (preview_id is not None and execution_context is not None
+                    and not self._freeze_planner_result):
+                proof = dict(execution_context.fields(), preview_id=preview_id,
+                             scan_received_monotonic=scan_receive,
+                             validated_monotonic=record["timings"]["worker_solve_end_monotonic"])
+                with self.state_lock:
+                    if (self._execution_store.active == execution_context and
+                            self._route_preview is not None and self._route_preview[0] == preview_id):
+                        self._route_preview_pub.publish(String(data=json.dumps(proof, allow_nan=False)))
             if record.get("info", {}).get("terminal_preview_deferred"):
                 self._trace_wait_state("terminal_preview", scan_counter=scan_counter)
                 return

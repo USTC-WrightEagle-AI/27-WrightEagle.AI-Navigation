@@ -165,3 +165,55 @@ def test_worker_retains_momentum_and_restarts_terminal_state_for_a_new_attempt(t
         assert peak > 2.8 and info['arrive'], (state, info)
     finally:
         worker.close()
+
+
+def test_table_approach_finishes_inside_original_pose_tolerance(tmp_path):
+    model, payload = body_model()
+    checkpoint = ROOT/'packages/r1_neupan_integration/config/models/dune_model_5000.pth'
+    worker = ProductionWholeCoreClient(
+        str(tmp_path), str(CONFIG/'planner_r1_hw1.yaml'), str(checkpoint), {}, None,
+        torch_intraop=1, torch_interop=1, warmup_count=0, timeout_sec=8.)
+    state = np.array([[-1.10424209], [-.43491286], [-3.13699269]])
+    goal = np.array([[-1.26547], [-.393277], [-2.72372]])
+    path = np.vstack((np.repeat(goal, 2, axis=1), np.ones((1, 2))))
+    wall = np.linspace(-.95, .05, 41)
+    points = np.column_stack((np.vstack((np.full(wall.size, -1.65), wall)),
+                              np.array([[.5, .5], [.6, -1.4]])))
+    velocity = np.zeros((2, 1))
+    directions = set()
+    committed = False
+    try:
+        worker.startup(path, state, points, 1, navigation_loop_mode='terminal')
+        for cycle in range(1, 81):
+            solution, record = worker.solve(
+                state, points, path, 1, cycle, float(cycle), cycle_id=cycle,
+                goal=goal, goal_version=1, navigation_loop_mode='terminal',
+                execution_key=('authority', 'controller', 'table'),
+                terminal_observed=True, measured_velocity=velocity,
+                terminal_rays=np.arange(points.shape[1]), terminal_extents=(.266, .341),
+                dynamic_geometry=dict(snapshot=payload,
+                                      previous_snapshot=dict(payload, stamp_ns=900_000_000),
+                                      chassis_height=model['chassis_z_m'],
+                                      received_monotonic=time.monotonic()),
+                point_heights=np.full(points.shape[1], .20),
+                point_scope=np.zeros(points.shape[1], dtype=np.uint8))
+            info = record['info']
+            committed |= info['terminal_approach']
+            position_error, yaw_error = TerminalProgress.errors(state, goal)
+            if position_error <= .10 and yaw_error <= .05:
+                break
+            assert not info['arrive'], (position_error, yaw_error, info)
+            assert info['terminal_approach'] and not info['stop'], (state, info)
+            velocity = solution['action'][:, :1]
+            v, w = velocity[:, 0]
+            dt = record['semantic']['planner_step_time_sec']
+            yaw = state[2, 0]
+            state[:, 0] += dt * np.array([v * math.cos(yaw), v * math.sin(yaw), w])
+            if abs(v) > .01:
+                directions.add(np.sign(v))
+        assert committed and position_error <= .10 and yaw_error <= .05, (state, info)
+        assert len(directions) == 1
+        print(f'table replay: xy={position_error:.4f} m, heading={math.degrees(yaw_error):.2f} deg, '
+              f'motion directions={sorted(directions)}')
+    finally:
+        worker.close()

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include "r1_neupan_runtime/stall_monitor.hpp"
@@ -163,6 +164,7 @@ private:
   std::string localization_health_topic_{"/r1_localization_health"};
   std::string diagnostics_topic_{"/neupan_controller_status"};
   double envelope_timeout_sec_{0.3};
+  double planner_input_timeout_sec_{0.75};
   double envelope_startup_timeout_sec_{1.0};
   double envelope_recovery_timeout_sec_{5.0};
   double max_linear_{0.15};
@@ -192,7 +194,23 @@ private:
   bool goal_published_{false};
   nav_msgs::msg::Path published_path_, committed_path_;
   bool path_published_{false};
+  struct RoutePreview
+  {
+    nav_msgs::msg::Path path;
+    std::int64_t id;
+    double started;
+    double validated_scan{0.0};
+    double validated_at{0.0};
+  };
   std::optional<nav_msgs::msg::Path> pending_route_;
+  std::optional<RoutePreview> route_preview_;
+  std::int64_t route_preview_id_{0};
+  bool observed_route_source_{false};
+  double last_route_progress_{0.0};
+  double best_route_remaining_{std::numeric_limits<double>::infinity()};
+  double best_route_turn_error_{std::numeric_limits<double>::infinity()};
+  double route_turn_remaining_{std::numeric_limits<double>::infinity()};
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr route_preview_sub_;
   int committed_route_version_{-1};
   std::chrono::steady_clock::time_point plan_published_at_{};
   std::int64_t worker_generation_{-1};

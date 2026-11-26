@@ -187,7 +187,32 @@ void NeuPANController::configure(
     execution_ = std::make_unique<r1_neupan_runtime::ControllerExecution>(
       r1_neupan_runtime::newBootId(), runtime_config, envelope_startup_timeout_sec_);
   }
+  planner_input_timeout_sec_ = runtime_config.input_timeout;
   execution_context_pub_ = node_->create_publisher<std_msgs::msg::String>(execution_context_topic_, 20);
+  route_preview_sub_ = node_->create_subscription<std_msgs::msg::String>(
+    "/neupan_route_preview", 10, [this](std_msgs::msg::String::SharedPtr msg) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (shadow_mode_ || !execution_ || !execution_->active() || !route_preview_) {return;}
+      const auto proof = nlohmann::json::parse(msg->data, nullptr, false);
+      try {
+        if (!proof.is_object() || proof.at("preview_id") != route_preview_->id ||
+          proof.at("authority_boot_id") != execution_->authority() ||
+          proof.at("controller_boot_id") != execution_->boot() ||
+          proof.at("navigation_attempt_id") != execution_->attempt() ||
+          proof.at("path_version") != path_version_ || proof.at("goal_version") != goal_version_)
+        {return;}
+        const double scan = proof.at("scan_received_monotonic").get<double>();
+        const double solved = proof.at("validated_monotonic").get<double>();
+        if (finite(scan) && finite(solved) && scan >= route_preview_->started &&
+          scan <= solved && solved <= monotonicNow() && solved > route_preview_->validated_at)
+        {
+          route_preview_->validated_scan = scan;
+          route_preview_->validated_at = solved;
+        }
+      } catch (const nlohmann::json::exception &) {
+        // Incomplete preview evidence has no effect on the current plan.
+      }
+    });
   motion_grant_pub_ = node_->create_publisher<std_msgs::msg::String>(motion_grant_topic_, 20);
   worker_health_sub_ = node_->create_subscription<std_msgs::msg::String>(worker_health_topic_, 20,
     [this](std_msgs::msg::String::SharedPtr msg) {
@@ -315,6 +340,7 @@ void NeuPANController::cleanup()
   worker_health_sub_.reset();
   odom_sub_.reset();
   execution_context_pub_.reset();
+  route_preview_sub_.reset();
   motion_grant_pub_.reset();
   path_pub_.reset();
   active_path_pub_.reset();
@@ -354,7 +380,7 @@ void NeuPANController::beginExecution(const std::string & authority, const std::
   path_published_ = false; goal_published_ = false; plan_valid_ = false;
   terminal_approach_active_ = false;
   route_timeout_diagnostic_sent_ = false;
-  pending_route_.reset(); committed_route_version_ = -1;
+  pending_route_.reset(); route_preview_.reset(); committed_route_version_ = -1;
   envelope_ = Envelope{}; handover_envelope_ = Envelope{};
   envelope_recovery_active_ = false; guard_stop_active_ = false;
 }
@@ -397,6 +423,13 @@ nlohmann::json NeuPANController::executionContextLocked(const char * state)
   }
   payload["path"] = coordinates;
   if (!coordinates.empty()) {payload["goal"] = coordinates.back();}
+  if (route_preview_ && payload.at("state") == "ACTIVE") {
+    auto poses = nlohmann::json::array();
+    for (const auto & pose : route_preview_->path.poses) {
+      poses.push_back({pose.pose.position.x, pose.pose.position.y, tf2::getYaw(pose.pose.orientation)});
+    }
+    payload["route_preview"] = {{"id", route_preview_->id}, {"path", std::move(poses)}};
+  }
   return payload;
 }
 
@@ -414,6 +447,7 @@ void NeuPANController::endExecutionLocked(const std::string & reason)
   const auto revoke = execution_->end(monotonicNow());
   envelope_ = Envelope{}; plan_valid_ = false;
   pending_route_.reset();
+  route_preview_.reset();
   committed_route_version_ = -1;  // invalidate locally before any IO
   if (execution_context_pub_) {
     std_msgs::msg::String msg; msg.data = end.dump(); execution_context_pub_->publish(msg);
@@ -555,6 +589,7 @@ void NeuPANController::setPlan(const nav_msgs::msg::Path & path)
     throw nav2_core::PlannerException("setPlan_without_current_execution");
   }
   if (path_published_ && sameGoal(navigation_path.poses.back(), published_goal_)) {
+    navigation_path.poses.back() = published_goal_;
     if (r1_neupan_runtime::sameRouteGeometry(navigation_path, published_path_))
     {
       pending_route_.reset();
@@ -588,7 +623,7 @@ void NeuPANController::updateRoute(const geometry_msgs::msg::PoseStamped & pose)
       publishPlanLocked(committed_path_, true);
       return;
     }
-    if (!pending_route_) {return;}
+    if (!active_ || !plan_valid_ || !path_published_) {return;}
   }
   auto route_pose = pose;
   if (pose.header.frame_id != navigation_frame_) {
@@ -601,24 +636,81 @@ void NeuPANController::updateRoute(const geometry_msgs::msg::PoseStamped & pose)
   const double grid = costmap->getResolution();
   const double lookahead = 0.5 * std::min(costmap->getSizeInMetersX(), costmap->getSizeInMetersY());
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!pending_route_ || !active_ || !plan_valid_ ||
+  if (!active_ || !plan_valid_ ||
     (!shadow_mode_ && (!execution_->active() || execution_->faulted()))) {return;}
-  // A goal-only terminal preview may defer without returning a source.
-  const bool terminal_preview = published_path_.poses.size() == 2 &&
-    published_path_.poses.front().pose == published_path_.poses.back().pose;
-  // A live terminal trajectory retains ordinary revisions as a fallback.
-  // When it started without a Smac path, a real route can take over directly.
-  if (!terminal_preview && (terminal_approach_active_ ||
-    (!shadow_mode_ && !execution_->canSupersedeRoute(monotonicNow()))))
-  {
+  const double now = monotonicNow();
+  // Shadow mode has no active-source protocol or motion authority.
+  if (shadow_mode_) {
+    if (pending_route_ &&
+      routeChangesAhead(*pending_route_, published_path_, route_pose.pose, grid, lookahead))
+    {
+      auto candidate = std::move(*pending_route_);
+      pending_route_.reset();
+      publishPlanLocked(candidate);
+    }
     return;
   }
-  // Keep just the newest candidate while a published route is solving or
-  // entering the command chain. Publishing again would invalidate that solve.
-  if (routeChangesAhead(*pending_route_, published_path_, route_pose.pose, grid, lookahead)) {
-    auto candidate = std::move(*pending_route_);
-    pending_route_.reset();
+
+  const auto segments = route_update::forwardSection(
+    published_path_, route_pose.pose, std::numeric_limits<double>::infinity());
+  double remaining = 0.0;
+  for (const auto & segment : segments) {
+    remaining += route_update::distance(segment.start, segment.end);
+  }
+  if (remaining + grid * .4 < best_route_remaining_) {
+    best_route_remaining_ = remaining;
+    last_route_progress_ = now;
+  }
+  const auto turns = route_update::forwardRotations(
+    published_path_, route_pose.pose, grid, lookahead, 0.02);
+  if (!turns.empty() && turns.front().near_start) {
+    if (remaining + grid < route_turn_remaining_) {
+      route_turn_remaining_ = remaining;
+      best_route_turn_error_ = std::numeric_limits<double>::infinity();
+    }
+    const auto error = std::abs(route_update::normalizeAngle(
+      turns.front().end_yaw - route_update::yaw(route_pose.pose.orientation)));
+    if (error + 0.02 < best_route_turn_error_) {
+      best_route_turn_error_ = error;
+      last_route_progress_ = now;
+    }
+  }
+
+  // Only start a preview after sustained lack of progress. The idle
+  // goal-only placeholder can be replaced as soon as a route validates.
+  const bool terminal_preview = published_path_.poses.size() == 2 &&
+    published_path_.poses.front().pose == published_path_.poses.back().pose;
+  constexpr double kRouteProgressWindowSec = 3.0;
+  if ((!terminal_preview &&
+    (!observed_route_source_ || now - last_route_progress_ < kRouteProgressWindowSec)) ||
+    terminal_approach_active_)
+  {
+    route_preview_.reset();
+    return;
+  }
+  if (route_preview_ && now - route_preview_->started >= envelope_recovery_timeout_sec_) {
+    publishDiagnostic("info", "route_preview_expired");
+    route_preview_.reset();
+  }
+  if (route_preview_ && route_preview_->validated_scan > 0.0 &&
+    now - route_preview_->validated_scan <= planner_input_timeout_sec_ &&
+    now - route_preview_->validated_at <= envelope_timeout_sec_ &&
+    (terminal_preview || execution_->canSupersedeRoute(now)))
+  {
+    auto candidate = std::move(route_preview_->path);
+    route_preview_.reset();
+    if (pending_route_ && r1_neupan_runtime::sameRouteGeometry(*pending_route_, candidate)) {
+      pending_route_.reset();
+    }
     publishPlanLocked(candidate);
+    return;
+  }
+  if (!route_preview_ && pending_route_ &&
+    routeChangesAhead(*pending_route_, published_path_, route_pose.pose, grid, lookahead))
+  {
+    route_preview_ = RoutePreview{*pending_route_, ++route_preview_id_, now};
+    publishDiagnostic("info", "route_preview_started");
+    publishExecutionContextLocked("ACTIVE");
   }
 }
 
@@ -651,6 +743,12 @@ void NeuPANController::publishPlanLocked(const nav_msgs::msg::Path & path, bool 
   } else {
     handover_envelope_ = Envelope{};
   }
+  route_preview_.reset();
+  observed_route_source_ = false;
+  last_route_progress_ = now;
+  best_route_remaining_ = std::numeric_limits<double>::infinity();
+  best_route_turn_error_ = std::numeric_limits<double>::infinity();
+  route_turn_remaining_ = std::numeric_limits<double>::infinity();
   ++path_version_;
   published_path_ = path;
   path_published_ = true;
@@ -1124,6 +1222,10 @@ void NeuPANController::envelopeCallback(const std_msgs::msg::String::SharedPtr m
       if (execution_->source(payload, now)) {
         const auto source = r1_neupan_runtime::parseSource(payload, now);
         terminal_approach_active_ = payload.value("terminal_approach", false);
+        if (!observed_route_source_) {
+          observed_route_source_ = true;
+          last_route_progress_ = now;
+        }
         if (!envelope_.valid || source.published != envelope_.planner_result_monotonic) {
           envelope_.linear_x = source.linear; envelope_.angular_z = source.angular;
           envelope_.planner_result_monotonic = source.published;

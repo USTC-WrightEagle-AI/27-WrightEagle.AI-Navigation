@@ -1,33 +1,50 @@
 #!/usr/bin/env python3
 """Same-attempt route handover with real Controller, smoother and Guard."""
+import json
 import os
 from pathlib import Path
 import time
 import unittest
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Path as NavPath
+from std_msgs.msg import String
 import failstop_chain_ros as chain
 chain.CONTROLLER=Path(os.environ["NEUPAN_TEST_CONTROLLER"])
 chain.GUARD=Path(os.environ["NEUPAN_TEST_GUARD"])
 
 class RouteHandoverContinuity(chain.FailstopChainROS):
     controller_plugin="navigation_neupan_bridge/SameUUIDRouteController"
+    def request_handover(self, route, result):
+        old_path = self.context["path_version"]
+        route_pub = self.node.create_publisher(NavPath, chain.PREFIX + "route_update", 10)
+        proof_pub = self.node.create_publisher(String, "/neupan_route_preview", 10)
+        deadline = time.monotonic() + 6.
+        while self.context["path_version"] == old_path and not result.done() and time.monotonic() < deadline:
+            route_pub.publish(route)
+            preview = self.context.get("route_preview")
+            if preview is not None and not self.real_node:
+                proof = {key: self.context[key] for key in (
+                    "authority_boot_id", "controller_boot_id", "navigation_attempt_id",
+                    "path_version", "goal_version")}
+                stamp = time.monotonic()
+                proof.update(preview_id=preview["id"], scan_received_monotonic=stamp,
+                             validated_monotonic=stamp)
+                proof_pub.publish(String(data=json.dumps(proof)))
+                self.source_enabled = False
+            self.tick()
+        self.assertFalse(result.done())
+        self.assertGreater(self.context["path_version"], old_path)
+        self.source_enabled = False
+        return time.monotonic()
+
     def begin_handover(self):
         handle=self.goal();result=handle.get_result_async()
-        self.until(lambda:any(v>.04 for _,v,_ in self.outputs) or result.done())
+        self.until(lambda:any(v>.04 for _,v,_ in self.outputs) or result.done(), 50.)
         self.assertFalse(result.done())
-        self.until(lambda:time.monotonic()-self.contexts[0][0]>2.1)
-        old_path=self.context["path_version"]
         route=NavPath();route.header.frame_id="map"
         for x,y in ((0.,0.),(2.,.4),(4.,0.)):
             p=PoseStamped();p.header.frame_id="map";p.pose.position.x=x;p.pose.position.y=y;p.pose.orientation.w=1.;route.poses.append(p)
-        pub=self.node.create_publisher(NavPath,chain.PREFIX+"route_update",10)
-        self.source_enabled=False
-        marker=time.monotonic()
-        while self.context["path_version"]==old_path and time.monotonic()-marker<.35:
-            pub.publish(route);self.tick()
-        self.assertGreater(self.context["path_version"],old_path)
-        return handle,result,time.monotonic()
+        return handle, result, self.request_handover(route, result)
 
     def test_different_fresh_target_transitions_without_zero(self):
         handle,result,changed=self.begin_handover()
@@ -67,20 +84,12 @@ class RouteHandoverContinuity(chain.FailstopChainROS):
         handle=self.goal();result=handle.get_result_async()
         self.until(lambda:any(v>.04 for _,v,_ in self.outputs) or result.done())
         self.assertFalse(result.done())
-        self.until(lambda:time.monotonic()-self.contexts[0][0]>2.1)
-        old_path=self.context["path_version"]
         old_source=dict(self.sources[-1][1]);old_attempt=self.context["navigation_attempt_id"]
         route=NavPath();route.header.frame_id="map"
         for x,y in ((0.,0.),(2.,.4),(4.,0.)):
             p=PoseStamped();p.header.frame_id="map";p.pose.position.x=x;p.pose.position.y=y;p.pose.orientation.w=1.;route.poses.append(p)
-        pub=self.node.create_publisher(NavPath,chain.PREFIX+"route_update",10)
-        self.source_enabled=False
-        self.until(lambda:len(self.outputs)>10)
-        marker=time.monotonic()
-        while self.context["path_version"]==old_path and time.monotonic()-marker<.35:
-            pub.publish(route);self.tick()
-        self.assertGreater(self.context["path_version"],old_path)
-        changed=time.monotonic()
+        changed = self.request_handover(route, result)
+        marker = changed
         while time.monotonic()<changed+.12:self.tick()
         self.source_enabled=True
         self.until(lambda:any(t>changed and j.get("authorization_state")=="ARMED" and
