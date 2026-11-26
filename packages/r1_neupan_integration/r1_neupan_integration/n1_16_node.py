@@ -418,6 +418,8 @@ class N116Node(N115Node):
             self._continuation_pub = self.create_publisher(
                 String, str(self.get_parameter("continuation_proof_topic").value), 20)
             self._continuation_callback_group = MutuallyExclusiveCallbackGroup()
+            self._continuation_ready = self.create_guard_condition(
+                self._continuation_tick, callback_group=self._continuation_callback_group)
             self._continuation_status_sub = self.create_subscription(
                 String, str(self.get_parameter("continuation_guard_status_topic").value),
                 self._continuation_status_callback, 5)
@@ -434,7 +436,7 @@ class N116Node(N115Node):
         )
         self._planner_scheduler.start()
         if self._uses_fused_origins:
-            self._scene_wake_timer = self.create_timer(.025, self._wake_for_fused_scene)
+            self._scene_wake_timer = self.create_timer(.025, self._retry_waiting_fused_scene)
         self.get_logger().info(
             "N1.16 planner scheduling is scan-driven with a one-slot latest-input queue"
         )
@@ -451,6 +453,7 @@ class N116Node(N115Node):
                 return
             self._arm_geometry_previous = previous
             self._arm_geometry_snapshot = snapshot
+        self._wake_continuation()
         self._planner_input_updated()
 
     def _fused_origin_callback(self, message):
@@ -467,34 +470,38 @@ class N116Node(N115Node):
         self._wake_for_fused_scene()
 
     def _wake_for_fused_scene(self):
+        self._wake_continuation()
+        self._retry_waiting_fused_scene()
+
+    def _retry_waiting_fused_scene(self):
         if self._scene_waiting_scan is not None:
             self._planner_input_updated()
 
-    def _origins_for_processed_scan(self, scan_counter):
+    def _origins_for_processed_scan(self, scan):
         # Both planning and continuation bind the same observation. A scan
         # can wait briefly for its own source transforms, before being used.
         if not self._uses_fused_origins:
             return None
         from .obstacle_scene import paired_beam_origins
         bound_counter, cached = self._bound_fused_origins
-        same_scan = bound_counter == scan_counter
+        same_scan = bound_counter == scan.counter
         if same_scan and cached is not None:
             stamps, _ = cached[0]
             if all(cached[1].get(kind, {}).get("stamp_ns") == stamp
                    for kind, stamp in zip(("front", "rear"), stamps)):
                 return cached
-        stamp = self._last_accepted_scan_stamp_ns
+        stamp = scan.stamp_ns
         data = self._fused_origins.get(stamp)
         if same_scan and cached is not None:
             origins = cached[0]
         else:
             origins = None if data is None else paired_beam_origins(
-                data, stamp, self.latest_scan_ranges, self.latest_scan_beam_indices)
+                data, stamp, scan.ranges, self.latest_scan_beam_indices)
         exact = ({} if origins is None else
                  self._arm_obstacle_scenes.snapshot(origins[0], exact=True, share_points=True))
         if (not same_scan and len(exact) != 2 and
-                time.monotonic() - self.latest_scan_receive_monotonic < .065):
-            self._scene_waiting_scan = scan_counter
+                time.monotonic() - scan.received_monotonic < .065):
+            self._scene_waiting_scan = scan.counter
             return _FUSED_SCENE_PENDING
         self._scene_waiting_scan = None
         if origins is None:
@@ -513,7 +520,7 @@ class N116Node(N115Node):
             bound_scene = (cached[0], updated)
         else:
             bound_scene = (origins, self._arm_obstacle_scenes.snapshot(origins[0], share_points=True))
-        self._bound_fused_origins = (scan_counter, bound_scene)
+        self._bound_fused_origins = (scan.counter, bound_scene)
         return bound_scene
 
     def _make_arm_obstacle_scene(self, points, scan_stamp, snapshot, base_z, base_pose=None,
@@ -605,8 +612,13 @@ class N116Node(N115Node):
                 return
             with self.state_lock:
                 previous = self._continuation_guard_status
-                if previous is None or stamp > previous["monotonic"]:
-                    self._continuation_guard_status = payload
+                if previous is not None and stamp <= previous["monotonic"]:
+                    return
+                self._continuation_guard_status = payload
+                changed = previous is None or (active, pending) != (
+                    previous["trajectory_active_request_id"], previous["trajectory_pending_request_id"])
+            if changed:
+                self._wake_continuation()
         except (ValueError, KeyError, AttributeError, TypeError):
             return  # Proof scheduling can fall back to the latest published source.
 
@@ -711,6 +723,7 @@ class N116Node(N115Node):
                        controls=np.asarray(trajectory["controls"], dtype=np.float64).T, retain=retain)
         self._continuation_plans[request_id] = ContinuationPlan(
             planner_result, planner_result["scan_counter"])
+        self._wake_continuation()
 
     def _publish_continuation_event(self, lane, event, now):
         from .trajectory_continuation import Continuation, make_trajectory_proof, make_trajectory_rejection
@@ -781,10 +794,12 @@ class N116Node(N115Node):
                     self._publish_continuation_event(lane, event, now)
                 except (ValueError, KeyError, TypeError, OverflowError) as exc:
                     self._trace_wait_state("continuation_proof", error=str(exc))
-            scan = self.scan_counter
+            identity = self._processed_scan_identity
+            if identity is None or self.latest_local_scan_points is None:
+                return
+            scan = identity.counter
             lanes = [lane for lane in lanes if scan > lane.last_scan]
-            if (not lanes or getattr(self, "latest_local_scan_counter", -1) != scan or
-                    getattr(self, "latest_local_scan_points", None) is None):
+            if not lanes:
                 return
             geometry = None
             if getattr(self, "_dynamic_neupan_geometry_enabled", False):
@@ -798,14 +813,13 @@ class N116Node(N115Node):
                             "chassis_height": self._chassis_height,
                             "created_monotonic": time.monotonic(),
                             "received_monotonic": snapshot.received_monotonic}
-            scan = self.scan_counter
             local = self.latest_local_scan_points
-            world = self.obstacle_points if hasattr(self, "obstacle_points") else None
-            stamp = self.latest_scan_stamp_sec
-            bound_scene = None if geometry is None else self._origins_for_processed_scan(scan)
+            world = self.obstacle_points
+            stamp = identity.stamp_sec
+            bound_scene = None if geometry is None else self._origins_for_processed_scan(identity)
             if bound_scene is _FUSED_SCENE_PENDING:
                 return
-            received = self.latest_scan_receive_monotonic
+            received = identity.received_monotonic
             base_pose = getattr(self, "latest_scan_base_pose", None)
             if base_pose is None:
                 base_pose = getattr(self, "base_pose_world", None)
@@ -852,6 +866,15 @@ class N116Node(N115Node):
                         retain_pending=scheduled_ids, priority=parent["request_id"] == priority,
                         **scene_extras):
                     lane.last_scan = scan
+
+    def _wake_continuation(self) -> None:
+        ready = getattr(self, "_continuation_ready", None)
+        if ready is not None and not self._shutdown_requested:
+            ready.trigger()
+
+    def _processed_scan_updated(self) -> None:
+        self._wake_continuation()
+        self._planner_input_updated()
 
     def _planner_input_updated(self) -> None:
         """Wake one planner cycle; concurrent updates are deliberately coalesced."""
@@ -1400,7 +1423,7 @@ class N116Node(N115Node):
                 active_gear = int(self.active_gear)
                 requested_gear = int(self.requested_gear)
                 gear_transition_pending = self.pending_gear is not None
-                bound_scene = (self._origins_for_processed_scan(scan_counter)
+                bound_scene = (self._origins_for_processed_scan(self._processed_scan_identity)
                                if getattr(self, "_dynamic_neupan_geometry_enabled", False) else None)
                 if bound_scene is _FUSED_SCENE_PENDING:
                     self._trace_wait_state("fused_scan_sources", scan_counter=scan_counter)

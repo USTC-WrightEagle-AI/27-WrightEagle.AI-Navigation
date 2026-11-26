@@ -8,6 +8,7 @@ import unittest
 import numpy as np
 from unittest.mock import Mock
 
+from r1_neupan_integration.n1_15_node import ProcessedScanIdentity
 from r1_neupan_integration.n1_16_node import ContinuationPlan, N116Node
 from r1_neupan_integration.trajectory_continuation import Continuation
 
@@ -24,7 +25,7 @@ class Producer(unittest.TestCase):
         node._continuation_worker = Mock()
         node._continuation_guard_status = None
         node.scan_counter = 4
-        node.latest_local_scan_counter = 0
+        node._processed_scan_identity = None
         self.now = now = time.monotonic()
         self.fields = dict(authority_boot_id="authority", controller_boot_id="controller",
                            navigation_attempt_id="attempt", path_version=1, goal_version=0)
@@ -61,6 +62,44 @@ class Producer(unittest.TestCase):
         message, = self.node._continuation_pub.publish.call_args_list
         self.assertEqual(json.loads(message.args[0].data)["scan_counter"], 2)
 
+    def test_scan_completion_wakes_continuation_before_the_next_timer(self):
+        node = self.node
+        node._continuation_ready = Mock()
+        node._planner_input_updated = Mock()
+        node._scene_waiting_scan = None
+        node._processed_scan_updated()
+        node._continuation_ready.trigger.assert_called_once_with()
+        node._planner_input_updated.assert_called_once_with()
+        node._wake_for_fused_scene()
+        self.assertEqual(node._continuation_ready.trigger.call_count, 2)
+
+    def test_newer_scan_being_processed_does_not_hide_complete_evidence(self):
+        node = self.node
+        clock = 800.
+        node.scan_counter = 4
+        node._processed_scan_identity = ProcessedScanIdentity(
+            3, int((clock - .05) * 1e9), self.now - .1, np.array([.7]))
+        node.latest_scan_receive_monotonic = self.now - .01
+        node.latest_local_scan_points = np.array([[.7], [0.]])
+        node.obstacle_points = node.latest_local_scan_points.copy()
+        node.get_clock = Mock()
+        node.get_clock().now().nanoseconds = int(clock * 1e9)
+        node.tf_buffer = Mock()
+        node.map_frame, node.base_frame = "map", "base"
+        node.tf_buffer.lookup_transform.return_value = SimpleNamespace(
+            header=SimpleNamespace(stamp=SimpleNamespace(sec=799, nanosec=999999999)),
+            transform=SimpleNamespace(translation=SimpleNamespace(x=0., y=0.),
+                                      rotation=SimpleNamespace(x=0., y=0., z=0., w=1.)))
+        node._continuation_worker.snapshot.return_value = dict(failure=None, events={})
+        node._continuation_tick()
+        sent = node._continuation_worker.submit.call_args.kwargs
+        self.assertEqual(sent["scan_counter"], 3)
+        self.assertEqual(sent["scan_received_monotonic"], self.now - .1)
+        np.testing.assert_array_equal(sent["points"], node.obstacle_points)
+        node.tf_buffer.lookup_transform.assert_called_once()  # current TF only
+        node._continuation_tick()
+        node._continuation_worker.submit.assert_called_once()
+
     def test_late_exact_sources_upgrade_the_same_scan(self):
         node = self.node
         node._uses_fused_origins = True
@@ -79,11 +118,12 @@ class Producer(unittest.TestCase):
             {"front": exact_front, "rear": latest_rear},
             {"front": exact_front, "rear": exact_rear},
         ]
-        first = node._origins_for_processed_scan(5)
+        scan = ProcessedScanIdentity(5, 100, self.now - .1, node.latest_scan_ranges)
+        first = node._origins_for_processed_scan(scan)
         self.assertIs(first[1]["rear"], latest_rear)
-        second = node._origins_for_processed_scan(5)
+        second = node._origins_for_processed_scan(scan)
         self.assertIs(second[1]["rear"], exact_rear)
-        self.assertIs(node._origins_for_processed_scan(5), second)
+        self.assertIs(node._origins_for_processed_scan(scan), second)
 
     def test_completed_scene_survives_queue_but_expires(self):
         proofs = self.published({1: self.event(2, 1)})

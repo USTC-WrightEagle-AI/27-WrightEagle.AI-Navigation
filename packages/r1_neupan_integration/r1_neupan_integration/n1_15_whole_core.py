@@ -1083,7 +1083,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
         terminal_retry_at = 0.
         terminal_choice = 0
         terminal_path = None
-        terminal_turning = False
+        terminal_turn = None
         regular_arrival_threshold = planner.ipath.arrive_threshold
         sequence = 0
         while True:
@@ -1310,13 +1310,14 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     global_path = _unpack_array(request["path"])
                     direct_goal_only = goal_only(global_path)
                     terminal_distance = np.linalg.norm(observed_state[:2] - active_goal_pose[:2])
-                    left_turn_region = (terminal_turning and measured_velocity is not None and
+                    left_turn_region = (terminal_turn is not None and measured_velocity is not None and
                         terminal_distance > planner.ipath.goal_xy_tolerance and
-                        abs(float(measured_velocity[0, 0])) <= planner.robot.acce_bound[0, 0])
+                        abs(float(measured_velocity[0, 0])) * planner.dt <=
+                        planner.ipath.close_threshold * .1)
                     if terminal_committed and (left_turn_region or terminal_progress.exhausted(
                             observed_state, active_goal_pose, core_started_monotonic)):
                         terminal_committed = False
-                        terminal_turning = False
+                        terminal_turn = None
                         planner.ipath.arrive_threshold = regular_arrival_threshold
                         terminal_choice += 1
                         terminal_abandoned = terminal_distance > planner.ipath.terminal_handover_distance
@@ -1361,16 +1362,17 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             planner.pan.current_nom_values = [None, None, None, None]
                             terminal_choice = index
                             terminal_path = reference
-                            terminal_turning = False
+                            terminal_turn = None
                             break
                     retry_global_first = False
                     terminal_deferred = direct_goal_only and not terminal_committed and previous is None
 
                 using_terminal = terminal_committed or previous is not None
-                staged_terminal = using_terminal and terminal_path is not None and (
+                needs_terminal_controls = using_terminal and terminal_path is not None and (
                     terminal_choice > 0 or np.linalg.norm(
                         terminal_path[:2, 0] - terminal_path[:2, -1]) <= 1.e-6)
-                if staged_terminal and (measured_velocity is None or not terminal_observed):
+                can_stage_terminal = using_terminal and terminal_observed and measured_velocity is not None
+                if needs_terminal_controls and not can_stage_terminal:
                     terminal_deferred = True
 
                 if terminal_deferred:
@@ -1382,10 +1384,10 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                 else:
                     solve_state = observed_state if using_terminal else state
                     staged = None
-                    if staged_terminal:
-                        staged, terminal_turning = terminal_controls(
+                    if can_stage_terminal:
+                        staged, terminal_turn = terminal_controls(
                             planner, solve_state, terminal_path, measured_velocity,
-                            active_goal_pose, terminal_turning)
+                            active_goal_pose, terminal_turn, anticipated_state=state)
                     with torch.set_grad_enabled(True):
                         action, info = planner(
                             solve_state, points,

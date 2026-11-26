@@ -1028,6 +1028,9 @@ class neupan(torch.nn.Module):
         arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(knots, axis=0), axis=1))]
         if arc[-1] <= 1.e-6:
             return None
+        last = int(np.flatnonzero(np.diff(arc) > 1.e-8)[-1])
+        end_tangent = (knots[last + 1] - knots[last]) / (arc[last + 1] - arc[last])
+        half_width = .5 * float(np.ptp(self.robot.vertices[1]))
         direction = np.sign(ref_us[0])
         step = np.asarray(self.robot.acce_bound, dtype=float).reshape(2)
         if np.any(step <= 0.):
@@ -1041,11 +1044,18 @@ class neupan(torch.nn.Module):
         for k in range(steps):
             remaining = arc[-1] - progress
             index = min(int(np.searchsorted(arc, progress, side="right")) - 1, ref_us.size - 1)
-            desired_speed = min(abs(ref_us[max(index, 0)]), stopping_speed(remaining, step[0], self.dt))
+            ramp_travel = max(0., direction * previous[0]) * self.dt / 2.
+            desired_speed = min(abs(ref_us[max(index, 0)]),
+                                stopping_speed(remaining - ramp_travel, step[0], self.dt))
             linear = float(np.clip(direction * desired_speed, previous[0] - step[0], previous[0] + step[0]))
-            lead = max(self.ipath.close_threshold, abs(linear) * self.dt)
+            lead = max(self.ipath.close_threshold, self.ipath.route_tracking_tolerance,
+                       2. * abs(linear) * self.dt)
             lookahead = min(arc[-1], progress + lead)
             target = np.array([np.interp(lookahead, arc, knots[:, i]) for i in range(2)])
+            # Continue the final tangent as the lookahead reaches the end.
+            # A short last segment should not amplify a small lateral error.
+            beyond_end = max(0., lead - remaining)
+            target += beyond_end * max(1., half_width / lead) * end_tangent
             offset = target - pose[:2, 0]
             distance_sq = float(offset @ offset)
             yaw = float(pose[2, 0])

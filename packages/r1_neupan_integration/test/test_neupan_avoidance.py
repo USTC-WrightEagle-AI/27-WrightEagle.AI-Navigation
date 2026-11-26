@@ -697,6 +697,17 @@ def test_along_route_prefix_stays_straight_until_the_turn_anchor(monkeypatch):
     assert min(controls[0]) >= -1.e-5
 
 
+def test_short_route_endpoint_does_not_amplify_a_small_lateral_error():
+    core = planner()
+    reference = np.array([[.80, .90, 1.00], [0., 0., 0.], [0., 0., 0.]])
+    state = np.array([[.96], [.012], [0.]])
+    measured = np.array([[.08], [0.]])
+    controls = core._reference_controls(state, reference, np.array([.2, .15]), measured, core.T)
+    assert controls[0, 0] > 0.
+    assert -.10 < controls[1, 0] < 0.
+    assert np.all(controls[0] >= -1.e-8)
+
+
 def test_route_prefix_checks_live_wall_before_allowing_motion():
     core = planner()
     core.set_dynamic_geometry([])

@@ -1,6 +1,7 @@
 """Build a short NeuPAN reference from the live pose and the original goal."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
 import numpy as np
 
@@ -151,8 +152,25 @@ def terminal_references(planner, state, goal, measured, measured_state):
         yield np.column_stack((travel, np.r_[stop_xy, goal[2, 0], gear]))
 
 
-def terminal_controls(planner, state, reference, measured, original_goal, turning):
-    """Build an acceleration-bounded candidate to feed NeuPAN's swept check."""
+@dataclass(frozen=True)
+class TerminalTurn:
+    yaw: float
+    remaining: float
+
+    @classmethod
+    def start(cls, yaw, target, angular_speed, tolerance):
+        remaining = WrapToPi(target - yaw)
+        if abs(remaining) > math.pi - tolerance and remaining * angular_speed < 0.:
+            remaining += math.copysign(2. * math.pi, angular_speed)
+        return cls(yaw, remaining)
+
+    def at(self, yaw):
+        return TerminalTurn(yaw, self.remaining - WrapToPi(yaw - self.yaw))
+
+
+def terminal_controls(planner, state, reference, measured, original_goal, turn,
+                      *, anticipated_state=None):
+    """Retain the chosen approach line and final turn across successive solves."""
     target = reference[:3, -1]
     gear = reference[3, -1]
     step = planner.robot.acce_bound.reshape(2)
@@ -160,42 +178,66 @@ def terminal_controls(planner, state, reference, measured, original_goal, turnin
     if gear < 0.:
         limits[0] = -planner.robot.speed_lower_bound[0, 0]
     dt = planner.dt
-    xy_tolerance = planner.ipath.goal_xy_tolerance
-    yaw_tolerance = planner.ipath.yaw_arrive_threshold
-    pivot_only = np.linalg.norm(reference[:2, 0] - target[:2]) <= 1.e-6
+    ipath = planner.ipath
+    yaw_tolerance = ipath.yaw_arrive_threshold
+    travel = target[:2] - reference[:2, 0]
+    length = np.linalg.norm(travel)
+    pivot_only = length <= 1.e-6
+    course = np.zeros(2) if pivot_only else travel / length
+    normal = np.array([-course[1], course[0]])
+    course_yaw = math.atan2(course[1], course[0]) + (math.pi if gear < 0. else 0.)
+    bearing_tolerance = ipath.terminal_bearing_tolerance
 
-    def can_turn_here(pose, linear_speed):
-        distance = np.linalg.norm(pose[:2, 0] - original_goal[:2, 0])
-        return (distance <= xy_tolerance and
-                (pivot_only or abs(linear_speed) <= stopping_speed(
-                    xy_tolerance - distance, step[0], dt) + step[0]))
+    def ready_to_turn(pose):
+        inside = np.linalg.norm(pose[:2] - original_goal[:2]) <= ipath.goal_xy_tolerance
+        return inside and (target[:2] - pose[:2, 0]) @ course <= ipath.close_threshold
 
     pose = state.copy()
     speed = measured.reshape(2).copy()
-    measured_inside = np.linalg.norm(state[:2] - original_goal[:2]) <= xy_tolerance
-    turning = (turning and measured_inside) or can_turn_here(state, speed[0])
-    predicted_turn = turning
+    if turn is not None:
+        turn = turn.at(float(pose[2, 0]))
+    elif ready_to_turn(pose):
+        turn = TerminalTurn.start(float(pose[2, 0]), target[2], speed[1], yaw_tolerance)
+    predicted_turn = turn
+    # The application pose can already be farther along the approach. Keep
+    # that travel and the velocity smoother's first ramp out of the stop budget.
+    latency_travel = (0. if anticipated_state is None else
+                      max(0., (anticipated_state[:2, 0] - state[:2, 0]) @ course))
+    delay = latency_travel / abs(speed[0]) if abs(speed[0]) > 1.e-4 else 0.
+    # With delayed feedback it takes longer to observe each deceleration
+    # step and request another. Use that effective rate for the stop profile.
+    braking_step = step[0] * dt / (dt + delay)
     controls = np.zeros((2, planner.T))
     for index in range(planner.T):
-        predicted_turn = predicted_turn or can_turn_here(pose, speed[0])
-        delta = target[:2] - pose[:2, 0]
-        distance = np.linalg.norm(delta)
-        heading = (target[2] if predicted_turn or pivot_only else
-                   math.atan2(delta[1], delta[0]) + (math.pi if gear < 0. else 0.))
-        error = WrapToPi(heading - pose[2, 0])
-        # Continue an already moving half turn across the wrap boundary.
-        if abs(error) > math.pi - yaw_tolerance and abs(speed[1]) > 1.e-4 and error * speed[1] < 0.:
-            error += math.copysign(2 * math.pi, speed[1])
-        angular = math.copysign(min(limits[1], stopping_speed(abs(error), step[1], dt)), error)
+        yaw = float(pose[2, 0])
+        if predicted_turn is not None:
+            predicted_turn = predicted_turn.at(yaw)
+        elif ready_to_turn(pose):
+            predicted_turn = TerminalTurn.start(yaw, target[2], speed[1], yaw_tolerance)
+        remaining = float((target[:2] - pose[:2, 0]) @ course)
         linear = 0.
-        if not predicted_turn and not pivot_only and abs(error) <= planner.ipath.terminal_bearing_tolerance:
-            linear = gear * min(limits[0], stopping_speed(distance * math.cos(error), step[0], dt))
-        if predicted_turn and abs(error) <= yaw_tolerance * .5:
-            angular = 0.
+        if predicted_turn is not None or pivot_only:
+            error = (predicted_turn.remaining if predicted_turn is not None else
+                     WrapToPi(target[2] - yaw))
+            # Complete linear braking before committing angular motion.
+            if abs(speed[0]) > step[0] or abs(error) <= yaw_tolerance * .5:
+                error = 0.
+        else:
+            lateral = (target[:2] - pose[:2, 0]) @ normal
+            lead = max(ipath.close_threshold, remaining)
+            correction = float(np.clip(math.atan2(lateral, lead), -bearing_tolerance, bearing_tolerance))
+            error = WrapToPi(course_yaw + correction - yaw)
+            if abs(error) <= bearing_tolerance:
+                ramp_travel = max(0., gear * speed[0]) * dt / 2.
+                distance = max(0., remaining - latency_travel - ramp_travel)
+                linear = gear * min(limits[0], stopping_speed(distance, braking_step, dt))
+        angular_ramp = max(0., math.copysign(1., error) * speed[1]) * dt / 2.
+        angular_budget = max(0., abs(error) - angular_ramp)
+        angular = math.copysign(min(limits[1], stopping_speed(angular_budget, step[1], dt)), error)
         speed = np.clip([linear, angular], speed - step, speed + step)
         controls[:, index] = speed
-        pose = planner.ipath.motion_predict_model(pose, speed[:, None], planner.robot.L, dt)
-    return controls, turning
+        pose = ipath.motion_predict_model(pose, speed[:, None], planner.robot.L, dt)
+    return controls, turn
 
 
 def reference_is_clear(planner, state, reference, points, heights, scopes):

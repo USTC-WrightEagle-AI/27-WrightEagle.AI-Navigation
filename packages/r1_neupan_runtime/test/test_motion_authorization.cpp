@@ -135,6 +135,28 @@ TEST(ContinuationAuthorization, InvalidPendingPlanRevokesOldContinuation) {
  proof["published_monotonic"]=100.62;gate.continuation(proof,100.63);
  ASSERT_EQ(gate.latestSource()->request,1);EXPECT_FALSE(gate.evaluate(100.63).allowed);
 }
+TEST(ContinuationAuthorization, InvalidPendingPlanKeepsCurrentTrackVerifiedOnSameScan) {
+ AuthorizationConfig c;c.continuation_enabled=true;MotionAuthorization gate("guard-a",c);
+ gate.health(health(),100.);gate.source(trajectorySource(),100.);gate.authorization(grant(),100.);
+ gate.authorization(grant("COMMIT",100.,2),100.);
+ gate.health(health(100.3,2),100.3);gate.authorization(grant("COMMIT",100.3,3),100.3);
+ gate.health(health(100.55,3),100.55);gate.authorization(grant("COMMIT",100.55,4),100.55);
+ gate.continuation(continuationProof(),100.56);
+ auto next=source(100.56,2);next["trajectory"]={{"step_sec",.25},{"controls",{{.1,.2},{.15,-.1}}}};
+ gate.source(next,100.56);ASSERT_EQ(gate.pendingTrajectoryRequest(),2);
+
+ auto current=continuationProof();current["sequence"]=2;current["scan_counter"]=3;
+ current["scan_receive_monotonic"]=100.59;current["pose_receive_monotonic"]=100.59;
+ current["validation_started_monotonic"]=100.60;current["validated_monotonic"]=100.61;
+ current["published_monotonic"]=100.62;gate.continuation(current,100.63);
+ auto rejected=current;rejected["valid"]=false;rejected["sequence"]=1;
+ rejected["parent_request_id"]=2;rejected["parent_cycle_id"]=2;
+ rejected["parent_scan_counter"]=2;rejected["plan_started_monotonic"]=100.56;
+ rejected.erase("command");
+ gate.continuation(rejected,100.64);
+ ASSERT_EQ(gate.pendingTrajectoryRequest(),0);ASSERT_EQ(gate.latestSource()->request,1);
+ ASSERT_TRUE(gate.continuationAction(100.64));EXPECT_TRUE(gate.evaluate(100.64).allowed);
+}
 TEST(ContinuationAuthorization, DisabledOrCancelledNeverAllowsProof) {
  MotionAuthorization gate("guard-a");gate.health(health(),100.);gate.source(trajectorySource(),100.);
  gate.authorization(grant(),100.);gate.authorization(grant("COMMIT",100.,2),100.);

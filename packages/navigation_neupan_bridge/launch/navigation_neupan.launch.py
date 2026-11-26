@@ -42,19 +42,12 @@ def _build(context):
         controller_remappings = [(
             "cmd_vel",
             "/neupan_nav2_raw_cmd_vel" if use_velocity_smoother else "/neupan_nav2_cmd_vel")]
-    goal_tolerances = ({
-        "controller_server.ros__parameters.general_goal_checker.xy_goal_tolerance":
-            str(approach["goal_xy_tolerance"]),
-        "controller_server.ros__parameters.general_goal_checker.yaw_goal_tolerance":
-            str(approach["yaw_arrive_threshold"]),
-    } if mode == "hw1" else {})
     configured_params = ParameterFile(
         RewrittenYaml(
             source_file=os.path.join(bridge_share, "config", params_name),
             # RewrittenYaml expects launch substitutions, not Python bools.
             param_rewrites={"use_sim_time": "false", "autostart": "true",
-                            "auto_arm_on_ready": LaunchConfiguration("runtime_auto_arm"),
-                            **goal_tolerances},
+                            "auto_arm_on_ready": LaunchConfiguration("runtime_auto_arm")},
             convert_types=True,
         ),
         allow_substs=True,

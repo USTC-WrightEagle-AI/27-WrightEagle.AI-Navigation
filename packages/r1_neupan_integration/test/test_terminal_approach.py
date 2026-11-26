@@ -13,7 +13,7 @@ from r1_neupan_integration.arm_geometry_snapshot import ArmGeometrySnapshot
 from r1_neupan_integration.n1_16_bridge import ProductionWholeCoreClient
 from r1_neupan_integration.obstacle_scene import assemble_scene
 from r1_neupan_integration.terminal_approach import (
-    TerminalProgress, admissible_pose, observed_approach,
+    TerminalProgress, admissible_pose, observed_approach, terminal_controls,
 )
 
 
@@ -93,6 +93,58 @@ def test_approach_admission_and_progress_use_measured_pose():
     # cannot extend the deadline away from the goal.
     assert not progress.exhausted(np.array([[.01], [0.], [.08]]), goal, 104.)
     assert progress.exhausted(np.array([[.04], [0.], [-.08]]), goal, 105.1)
+
+
+def _step_terminal(pose, speed, _wheelbase, dt):
+    v, w = speed[:, 0]
+    yaw = pose[2, 0]
+    return pose + dt * np.array([[v * math.cos(yaw)], [v * math.sin(yaw)], [w]])
+
+
+def _terminal_planner():
+    return SimpleNamespace(
+        T=20, dt=.25,
+        robot=SimpleNamespace(acce_bound=np.array([[.075], [.15]]),
+                              max_speed=np.array([[.7], [.25]]),
+                              speed_lower_bound=np.array([[-.3], [-.25]]), L=0.),
+        ipath=SimpleNamespace(yaw_arrive_threshold=.05, goal_xy_tolerance=.10,
+                              close_threshold=.05, terminal_bearing_tolerance=math.radians(15),
+                              motion_predict_model=_step_terminal))
+
+
+def test_terminal_brakes_for_application_delay_before_position_overshoots():
+    planner = _terminal_planner()
+    goal = np.array([[.36], [0.], [0.]])
+    path = np.array([[0., .36], [0., 0.], [0., 0.], [1., 1.]])
+    state = np.zeros((3, 1))
+    speed = np.array([[.26], [0.]])
+    queued = speed.copy()
+    track = []
+    turn = None
+    for _ in range(16):
+        delayed_state = _step_terminal(state, queued, 0., planner.dt)
+        controls, turn = terminal_controls(
+            planner, state, path, speed, goal, turn, anticipated_state=delayed_state)
+        # One cycle of command delay and an acceleration-limited base ramp.
+        state = _step_terminal(state, (speed + queued) * .5, 0., planner.dt)
+        speed, queued = queued, controls[:, :1]
+        track.append(state[0, 0])
+        assert np.all(np.abs(controls[1]) < 1.e-8)
+    assert max(track) <= goal[0, 0] + .01
+    assert goal[0, 0] - .1 <= state[0, 0] <= goal[0, 0] + .01
+
+
+def test_terminal_half_turn_keeps_its_direction_when_yaw_noisily_crosses_pi():
+    planner = _terminal_planner()
+    target = np.array([[0.], [0.], [0.]])
+    path = np.array([[0., 0.], [0., 0.], [-math.pi, 0.], [1., 1.]])
+    speed = np.zeros((2, 1))
+    turn = None
+    for yaw in (-math.pi + .01, math.pi - .01, -math.pi + .02):
+        state = np.array([[0.], [0.], [yaw]])
+        controls, turn = terminal_controls(planner, state, path, speed, target, turn)
+        assert controls[1, 0] > 0.
+        assert np.all(controls[0] == 0.)
 
 
 def test_worker_retains_momentum_and_restarts_terminal_state_for_a_new_attempt(tmp_path):

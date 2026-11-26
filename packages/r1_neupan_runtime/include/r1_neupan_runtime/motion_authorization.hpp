@@ -446,7 +446,10 @@ public:
         handover_source_=*handover_pending_source_;
         handover_continuation_=std::move(handover_pending_continuation_);
         handover_rejected_=false;
-      } else {
+      } else if (handover_continuation_.observationScan() < validated_scan_ ||
+        handover_continuation_.observationTime() < validated_input_ ||
+        !handover_continuation_.action(now,config_.input_timeout))
+      {
         handover_continuation_.clear();handover_previous_source_.reset();
         handover_previous_continuation_.clear();handover_rejected_=true;
       }
@@ -509,10 +512,19 @@ public:
           while (handover_new_sources_.size() > 16) {handover_new_sources_.pop_front();}
         }
       } else {
-        // A newly seen wall invalidates the candidate plan; only invalidate the
-        // old-route proof when no separate handover route is being verified.
-        continuation_.clear();continuation_rejected_=true;
-        if (!handover_source_ || pending_source_->context == handover_source_->context) {
+        // A collision on the replacement does not invalidate a different
+        // trajectory independently swept against the same current observation.
+        if (continuation_.observationScan() < validated_scan_ ||
+          continuation_.observationTime() < validated_input_ ||
+          !continuation_.action(now,config_.input_timeout))
+        {
+          continuation_.clear();continuation_rejected_=true;
+        }
+        if ((!handover_source_ || pending_source_->context == handover_source_->context) &&
+          (handover_continuation_.observationScan() < validated_scan_ ||
+          handover_continuation_.observationTime() < validated_input_ ||
+          !handover_continuation_.action(now,config_.input_timeout)))
+        {
           handover_continuation_.clear();handover_previous_source_.reset();
           handover_previous_continuation_.clear();handover_rejected_=true;
         }

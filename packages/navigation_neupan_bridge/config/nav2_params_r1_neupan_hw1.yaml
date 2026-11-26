@@ -44,8 +44,8 @@ controller_server:
     general_goal_checker:
       stateful: False
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.1
-      yaw_goal_tolerance: 0.05
+      xy_goal_tolerance: 0.15
+      yaw_goal_tolerance: 0.2617993877991494
 
     progress_checker:
       plugin: "navigation_neupan_bridge/GuardAwareProgressChecker"

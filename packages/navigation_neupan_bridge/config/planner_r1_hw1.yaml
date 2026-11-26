@@ -29,9 +29,8 @@ ipath:
   curve_style: 'line'
   min_radius: 0.242
   loop: true
-  # NeuPAN must not declare arrival before Nav2's 0.10 m goal checker can
-  # complete the task.  A 0.5 m threshold caused legitimate short paths to
-  # produce a permanent zero command while Nav2 still reported progress due.
+  # Keep NeuPAN's internal arrival inside the Nav2 goal checker's tolerance.
+  # A 0.5 m threshold previously ended the rollout while the task was still active.
   arrive_threshold: 0.05
   close_threshold: 0.05
   route_tracking_tolerance: 0.08

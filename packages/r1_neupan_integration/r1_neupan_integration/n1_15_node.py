@@ -7,6 +7,7 @@ import json
 import os
 import time
 from collections import deque
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -66,6 +67,18 @@ N115_TIMING_FIELDS = [
     "duplicate_scan", "queue_depth", "request_id", "worker_sequence",
     "worker_pid", "worker_failure", "finite", "nan_inf",
 ]
+
+
+@dataclass(frozen=True)
+class ProcessedScanIdentity:
+    counter: int
+    stamp_ns: int
+    received_monotonic: float
+    ranges: np.ndarray
+
+    @property
+    def stamp_sec(self) -> float:
+        return self.stamp_ns * 1e-9
 
 
 def _rotation(yaw: float) -> np.ndarray:
@@ -313,6 +326,7 @@ class N115Node(Node):
         self.obstacle_points = None
         self.raw_environment_points = None
         self.processed_scan_counter = 0
+        self._processed_scan_identity = None
         self.latest_scan_ranges = None
         self.latest_scan_stamp_sec = -1.0
         self.latest_scan_receive_monotonic = -1.0
@@ -395,6 +409,9 @@ class N115Node(Node):
 
     def _planner_input_updated(self) -> None:
         """Hook for N1.16's scan-driven scheduler; N1.15 remains timer-driven."""
+
+    def _processed_scan_updated(self) -> None:
+        self._planner_input_updated()
 
     def make_client(self, output_dir: str, config_path: str, checkpoint_path: str,
                     pan: dict[str, Any], receding: int | None,
@@ -712,6 +729,8 @@ class N115Node(Node):
             self.latest_local_scan_counter = accepted_counter
             self.latest_scan_beam_indices = source_beam_indices
             self.processed_scan_counter = accepted_counter
+            self._processed_scan_identity = ProcessedScanIdentity(
+                accepted_counter, stamp_ns, receive, self.latest_scan_ranges)
             self.latest_scan_update_monotonic = time.monotonic()
             self.latest_scan_metrics = {
                 "scan_processing_ms": (time.perf_counter() - started) * 1000.0,
@@ -754,7 +773,7 @@ class N115Node(Node):
                 "current_pose_mesh_proximity_points": current_pose_mesh_proximity_points,
             }
             self.dynamic_footprint_ready = bool(dynamic_ready)
-        self._planner_input_updated()
+        self._processed_scan_updated()
 
     def _prepare_path(self, message: Path):
         """Prepare legacy path geometry without notifying the scheduler."""
