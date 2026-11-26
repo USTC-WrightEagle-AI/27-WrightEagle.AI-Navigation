@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import numpy as np
 
+from neupan.blocks.initial_path import stopping_speed
 from neupan.util import WrapToPi
 
 
@@ -61,6 +62,10 @@ def terminal_reference(planner, state, goal, measured, *, measured_state=None):
     start, goal = np.asarray(state[:3, 0]), np.asarray(goal[:3, 0])
     delta = goal[:2] - start[:2]
     distance = float(np.linalg.norm(delta))
+    measured_position = state if measured_state is None else measured_state
+    if np.linalg.norm(measured_position[:2] - goal[:2, None]) <= planner.ipath.goal_xy_tolerance:
+        return np.array([[start[0], start[0]], [start[1], start[1]],
+                         [start[2], goal[2]], [1., 1.]])
     step = float(planner.robot.acce_bound[0, 0])
     speed = float(planner.robot.max_speed[0, 0])
     if step <= 0. or speed <= 0.:
@@ -73,10 +78,6 @@ def terminal_reference(planner, state, goal, measured, *, measured_state=None):
     braking = np.maximum(abs(v) - times * step, 0.).sum() * planner.dt
     if distance > reachable or (distance < braking and distance > planner.ipath.arrive_threshold):
         return None
-    measured_position = state if measured_state is None else measured_state
-    if np.linalg.norm(measured_position[:2] - goal[:2, None]) <= planner.ipath.goal_xy_tolerance:
-        return np.array([[start[0], start[0]], [start[1], start[1]],
-                         [start[2], goal[2]], [1., 1.]])
     yaw = math.atan2(delta[1], delta[0])
     gear = 1.
     # A compatible reverse already under way should not be reversed solely
@@ -161,34 +162,34 @@ def terminal_controls(planner, state, reference, measured, original_goal, turnin
     dt = planner.dt
     xy_tolerance = planner.ipath.goal_xy_tolerance
     yaw_tolerance = planner.ipath.yaw_arrive_threshold
+    pivot_only = np.linalg.norm(reference[:2, 0] - target[:2]) <= 1.e-6
 
-    def inside_turn_region(pose):
-        return (np.linalg.norm(pose[:2, 0] - original_goal[:2, 0]) <= xy_tolerance and
-                np.linalg.norm(pose[:2, 0] - target[:2]) <= planner.ipath.arrive_threshold)
+    def can_turn_here(pose, linear_speed):
+        distance = np.linalg.norm(pose[:2, 0] - original_goal[:2, 0])
+        return (distance <= xy_tolerance and
+                (pivot_only or abs(linear_speed) <= stopping_speed(
+                    xy_tolerance - distance, step[0], dt) + step[0]))
 
-    def stopping_speed(error, acceleration_step):
-        # Sum the discrete braking profile instead of assuming continuous braking.
-        speed_sum = abs(error) / dt
-        n = math.floor((math.sqrt(1. + 8. * speed_sum / acceleration_step) - 1.) / 2.)
-        return (speed_sum + acceleration_step * n * (n + 1) / 2.) / (n + 1)
-
-    measured_inside = np.linalg.norm(state[:2] - original_goal[:2]) <= xy_tolerance
-    turning = (turning and measured_inside) or inside_turn_region(state)
-    predicted_turn = turning
     pose = state.copy()
     speed = measured.reshape(2).copy()
+    measured_inside = np.linalg.norm(state[:2] - original_goal[:2]) <= xy_tolerance
+    turning = (turning and measured_inside) or can_turn_here(state, speed[0])
+    predicted_turn = turning
     controls = np.zeros((2, planner.T))
     for index in range(planner.T):
-        predicted_turn = predicted_turn or inside_turn_region(pose)
+        predicted_turn = predicted_turn or can_turn_here(pose, speed[0])
         delta = target[:2] - pose[:2, 0]
         distance = np.linalg.norm(delta)
-        heading = (target[2] if predicted_turn else
+        heading = (target[2] if predicted_turn or pivot_only else
                    math.atan2(delta[1], delta[0]) + (math.pi if gear < 0. else 0.))
         error = WrapToPi(heading - pose[2, 0])
-        angular = math.copysign(min(limits[1], stopping_speed(error, step[1])), error)
+        # Continue an already moving half turn across the wrap boundary.
+        if abs(error) > math.pi - yaw_tolerance and abs(speed[1]) > 1.e-4 and error * speed[1] < 0.:
+            error += math.copysign(2 * math.pi, speed[1])
+        angular = math.copysign(min(limits[1], stopping_speed(abs(error), step[1], dt)), error)
         linear = 0.
-        if not predicted_turn and abs(error) <= planner.ipath.terminal_bearing_tolerance:
-            linear = gear * min(limits[0], stopping_speed(distance * math.cos(error), step[0]))
+        if not predicted_turn and not pivot_only and abs(error) <= planner.ipath.terminal_bearing_tolerance:
+            linear = gear * min(limits[0], stopping_speed(distance * math.cos(error), step[0], dt))
         if predicted_turn and abs(error) <= yaw_tolerance * .5:
             angular = 0.
         speed = np.clip([linear, angular], speed - step, speed + step)

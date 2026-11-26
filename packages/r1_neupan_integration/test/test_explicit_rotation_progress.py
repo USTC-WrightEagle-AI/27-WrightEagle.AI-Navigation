@@ -126,3 +126,22 @@ def test_short_route_pivots_before_running_translation_search(monkeypatch):
     assert info["explicit_rotation_candidate"]["selected"]
     assert action[0, 0] == 0.
     assert action[1, 0] > 0.
+
+
+def test_translation_waits_for_the_observed_end_of_an_explicit_turn():
+    from test_neupan_avoidance import planner
+
+    core = planner()
+    core.set_initial_path([point(0., 0.), point(0., 35.), point(1., 35.)])
+    observed = np.array([[0.], [0.], [np.deg2rad(28.)]])
+    predicted = np.array([[0.], [0.], [np.deg2rad(36.)]])
+    still = np.zeros((2, 1))
+    action, info = core(predicted, None, measured_velocity=still, observed_state=observed)
+    assert core.ipath.point_index == 0
+    assert info["route_tracking"]["decision"] == "explicit_turn"
+    assert action[0, 0] == 0. and action[1, 0] > 0.
+
+    overshot = np.array([[0.], [0.], [np.deg2rad(40.)]])
+    action, _ = core(overshot, None, measured_velocity=still, observed_state=overshot)
+    assert core.ipath.point_index == 0
+    assert action[0, 0] == 0. and action[1, 0] < 0.

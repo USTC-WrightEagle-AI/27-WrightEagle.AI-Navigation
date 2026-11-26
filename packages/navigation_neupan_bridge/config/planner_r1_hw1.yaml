@@ -34,6 +34,7 @@ ipath:
   # produce a permanent zero command while Nav2 still reported progress due.
   arrive_threshold: 0.05
   close_threshold: 0.05
+  route_tracking_tolerance: 0.08
   arrive_index_threshold: 3
   goal_xy_tolerance: 0.10
   yaw_arrive_threshold: 0.05

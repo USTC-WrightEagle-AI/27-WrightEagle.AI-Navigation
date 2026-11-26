@@ -542,7 +542,8 @@ class ProductionWholeCoreClient:
                         for key, value in outputs.items()},
         }
         candidates = record["info"].get("avoidance_candidates", ())
-        for candidate in candidates:
+        tracking = record["info"].get("route_tracking") or {}
+        for candidate in (*candidates, tracking):
             witness = candidate.get("conflict_witness")
             if witness:
                 describe_obstacle_witness(witness, point_sources or (), dynamic_geometry)

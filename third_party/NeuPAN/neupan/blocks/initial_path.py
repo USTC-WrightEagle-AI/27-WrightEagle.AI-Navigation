@@ -53,6 +53,13 @@ def infer_route_gears(path):
     return np.r_[directions, directions[-1]]
 
 
+def stopping_speed(distance, velocity_step, dt):
+    """Largest first knot whose discrete braking rollout fits in distance."""
+    speed_sum = max(0., distance) / dt
+    n = math.floor((math.sqrt(1. + 8. * speed_sum / velocity_step) - 1.) / 2.)
+    return (speed_sum + velocity_step * n * (n + 1) / 2.) / (n + 1)
+
+
 class InitialPath:
     """
     generate initial path from the given waypoints
@@ -83,6 +90,7 @@ class InitialPath:
         self.interval = kwargs.get("interval", self.dt * self.ref_speed)
         self.arrive_threshold = kwargs.get("arrive_threshold", 0.1)
         self.close_threshold = kwargs.get("close_threshold", 0.1)
+        self.route_tracking_tolerance = float(kwargs.get("route_tracking_tolerance", self.close_threshold))
         self.ind_range = kwargs.get("ind_range", 10)
         self.arrive_index_threshold = kwargs.get("arrive_index_threshold", 1)
         self.arrive_flag = False
@@ -126,7 +134,16 @@ class InitialPath:
         angular_speed = float(cur_vel_array[1, 0] if measured_velocity is None
                               else np.asarray(measured_velocity).reshape(-1)[1])
 
-        speeds = self._curvature_speed_limits(ref_speed) if self.robot.path_relative_cost else None
+        path_cost = getattr(self.robot, "path_relative_cost", False)
+        speeds = self._curvature_speed_limits(ref_speed) if path_cost else None
+        stop_distances = None
+        if path_cost and not self.loop and self.robot.kinematics == "diff":
+            stop_distances = self._distances_to_stop()
+            if not started_rotation:
+                # Use the progress of the pose at command application, including
+                # fractional progress, without crossing an observed turn knot.
+                ref_index, ref_state = self._project_reference(state, ref_index)
+                state_ref_list[0] = ref_state
         for t in range(self.T):
             pre_state = self.motion_predict_model(
                 pre_state, cur_vel_array[:, t : t + 1], self.robot.L, self.dt
@@ -135,6 +152,11 @@ class InitialPath:
 
             if speeds is not None:
                 speed_profile[t] = speeds[min(ref_index, len(speeds) - 1)]
+            if stop_distances is not None and not self._is_rotation(ref_index):
+                remaining = stop_distances[ref_index] - self._edge_progress(ref_index, ref_state)
+                step = float(self.robot.acce_bound[0, 0])
+                if step > 0.:
+                    speed_profile[t] = min(speed_profile[t], stopping_speed(remaining, step, self.dt))
             ref_speed_forward = speed_profile[t] * self.dt
             if self._is_rotation(ref_index):
                 angular_limit = float(np.asarray(self.robot.max_speed).reshape(-1)[1])
@@ -199,6 +221,46 @@ class InitialPath:
         ref_us = np.maximum(ref_us, float(self.robot.speed_lower_bound[0, 0]))
 
         return nom_s, nom_u, ref_s, ref_us
+
+    def _distances_to_stop(self):
+        knots = np.hstack(self.cur_curve)
+        distances = np.linalg.norm(np.diff(knots[:2], axis=1), axis=0)
+        heading_changes = np.diff(knots[2])
+        rotations = (distances <= 1.e-3) & (np.abs(np.arctan2(
+            np.sin(heading_changes), np.cos(heading_changes))) > 1.e-6)
+        arc = np.r_[0., np.cumsum(distances)]
+        stops = np.r_[np.flatnonzero(rotations), len(arc) - 1]
+        next_stop = stops[np.searchsorted(stops, np.arange(len(arc)))]
+        return arc[next_stop] - arc
+
+    def _edge_progress(self, index, state):
+        if index + 1 >= len(self.cur_curve):
+            return 0.
+        a, b = self.cur_curve[index:index + 2]
+        edge = b[:2, 0] - a[:2, 0]
+        length = np.linalg.norm(edge)
+        return 0. if length <= 1.e-8 else float(np.clip(
+            (state[:2, 0] - a[:2, 0]) @ edge / length, 0., length))
+
+    def _project_reference(self, state, start):
+        best_index = start
+        best = self.cur_curve[start][:3].copy()
+        best_distance = np.linalg.norm(state[:2] - best[:2])
+        for index in range(start, min(start + self.ind_range, len(self.cur_curve) - 1)):
+            if self._is_rotation(index):
+                break
+            a, b = self.cur_curve[index:index + 2]
+            edge = b[:2, 0] - a[:2, 0]
+            length = np.linalg.norm(edge)
+            if length <= 1.e-8:
+                continue
+            fraction = self._edge_progress(index, state) / length
+            xy = a[:2, 0] + fraction * edge
+            distance = np.linalg.norm(state[:2, 0] - xy)
+            if distance < best_distance - 1.e-8:
+                yaw = float(a[2, 0]) + fraction * self._angle_delta(float(a[2, 0]), float(b[2, 0]))
+                best_index, best, best_distance = index, np.r_[xy, yaw][:, None], distance
+        return best_index, best
 
     def _curvature_speed_limits(self, speed):
         if len(self.cur_curve) < 2:
@@ -400,8 +462,23 @@ class InitialPath:
                 break
             delta = self._angle_delta(float(a[2, 0]), float(b[2, 0]))
             progress = self._angle_delta(float(a[2, 0]), float(state[2, 0]))
+            continuing = (self._is_rotation(self.point_index + 1) and np.sign(delta) ==
+                          np.sign(self._angle_delta(float(b[2, 0]),
+                              float(self.cur_curve[self.point_index + 2][2, 0]))))
+            passed = np.sign(delta) * progress >= abs(delta)
+            downstream = False
+            if passed and not continuing and self.point_index + 2 < len(self.cur_curve):
+                # A refreshed anchor can be behind a robot already travelling
+                # on the following edge. Do not pull it back to a passed turn.
+                edge = self.cur_curve[self.point_index + 2][:2, 0] - b[:2, 0]
+                length = np.linalg.norm(edge)
+                if length > 1.e-8:
+                    offset = state[:2, 0] - b[:2, 0]
+                    along = (offset @ edge) / length
+                    downstream = (along > threshold and
+                                  np.linalg.norm(offset - along * edge / length) <= threshold)
             if (abs(self._angle_delta(float(state[2, 0]), float(b[2, 0]))) <= self.yaw_arrive_threshold
-                    or np.sign(delta) * progress >= abs(delta)):
+                    or (passed and (continuing or downstream))):
                 self.point_index += 1
                 was_rotating = True
             else:

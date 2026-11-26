@@ -6238,6 +6238,37 @@
         [-0.003971, 0.105008, 0.058906],
         [-0.003711, 0.114253, 0.05552]
       ]
+    },
+    {
+      "description": "2026-11-26 paired front-cloud residual at the right elbow",
+      "frame": "right_link4",
+      "neighbor_frame": "right_link3",
+      "sensor_frame": "lidar_link",
+      "radius_m": 0.006,
+      "points_m": [
+        [
+          -0.1879549,
+          0.0100333,
+          0.196212
+        ],
+        [
+          -0.186816,
+          0.0089797,
+          0.2017431
+        ]
+      ],
+      "neighbor_points_m": [
+        [
+          0.2816685,
+          0.0100333,
+          -0.0047355
+        ],
+        [
+          0.2847934,
+          0.0089797,
+          -0.0094394
+        ]
+      ]
     }
   ]
 }

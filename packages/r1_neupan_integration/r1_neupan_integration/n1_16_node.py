@@ -1520,7 +1520,7 @@ class N116Node(N115Node):
                     execution_key=execution_context.identity if execution_context is not None else None,
                     point_sources=point_sources,
                     terminal_observed=terminal_observed,
-                    terminal_state=measured_state if terminal_observed is not None else None,
+                    terminal_state=measured_state,
                     terminal_rays=terminal_rays, terminal_extents=terminal_extents,
                     search_deadline=(scan_receive + self._continuation_timeout - .05
                                      if self._continuation_worker is not None else None),

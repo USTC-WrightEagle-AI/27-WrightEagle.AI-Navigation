@@ -631,3 +631,40 @@ def test_elapsed_search_budget_returns_first_checked_trial_and_defers_alternativ
     assert len(info["avoidance_candidates"]) == 1
     assert info["avoidance_candidates"][0]["seed_mode"] is not None
     assert core.candidate_search_cursor > before
+
+
+@pytest.mark.parametrize("gear,speed", [(1., .35), (-1., -.25)])
+def test_terminal_reference_plans_braking_on_the_global_route(gear, speed):
+    core = planner()
+    core.set_dynamic_geometry([])
+    core.set_initial_path([np.array([[gear * x], [0.], [0.], [gear]])
+                           for x in np.linspace(0., 4., 41)])
+    core.ipath.point_index = 37
+    state = np.array([[gear * 3.955], [0.], [0.]])
+    observed = np.array([[gear * 3.80], [0.], [0.]])
+    measured = np.array([[speed], [0.]])
+    _, _, reference, target_speed = core.ipath.generate_nom_ref_state(
+        state, np.repeat(measured, core.T, axis=1), core.ref_speed, measured)
+    assert target_speed[0] * gear < .15
+    assert np.max(reference[0] * gear) <= 4. + 1.e-9
+    action, info = core(state, np.array([[4.], [2.]]), measured_velocity=measured,
+                        observed_state=observed)
+    assert not info["stop"] and not info["arrive"]
+    assert 0. < action[0, 0] * gear <= abs(speed) - .07
+
+
+def test_route_clearance_below_comfort_distance_does_not_force_a_detour():
+    core = planner()
+    core.set_dynamic_geometry([])
+    core.last_valid_avoidance_seed = (1, "reverse")
+    core.preferred_avoidance_side, core.preferred_avoidance_mode = 1, "reverse"
+    x = np.linspace(.35, 2.8, 26)
+    scene = np.vstack((np.tile(x, 2), np.repeat([.37, -.37], x.size)))
+    state = np.zeros((3, 1))
+    action, info = core(state, scene, measured_velocity=np.array([[.15], [0.]]))
+    tracking = info["route_tracking"]
+    assert 0. < tracking["reference_clearance_m"] < .15
+    assert tracking["decision"] == "follow_reference"
+    assert action[0, 0] > .15 and abs(action[1, 0]) < .005
+    assert len(info["avoidance_candidates"]) == 1
+    assert info["avoidance_candidates"][0]["verified_route_tracking"]

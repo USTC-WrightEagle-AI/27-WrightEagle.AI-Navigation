@@ -1309,13 +1309,17 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
 
                     global_path = _unpack_array(request["path"])
                     direct_goal_only = goal_only(global_path)
-                    if terminal_committed and terminal_progress.exhausted(
-                            observed_state, active_goal_pose, core_started_monotonic):
+                    terminal_distance = np.linalg.norm(observed_state[:2] - active_goal_pose[:2])
+                    left_turn_region = (terminal_turning and measured_velocity is not None and
+                        terminal_distance > planner.ipath.goal_xy_tolerance and
+                        abs(float(measured_velocity[0, 0])) <= planner.robot.acce_bound[0, 0])
+                    if terminal_committed and (left_turn_region or terminal_progress.exhausted(
+                            observed_state, active_goal_pose, core_started_monotonic)):
                         terminal_committed = False
+                        terminal_turning = False
                         planner.ipath.arrive_threshold = regular_arrival_threshold
                         terminal_choice += 1
-                        terminal_abandoned = (np.linalg.norm(observed_state[:2] - active_goal_pose[:2]) >
-                                              planner.ipath.terminal_handover_distance)
+                        terminal_abandoned = terminal_distance > planner.ipath.terminal_handover_distance
                         retry_global_first = terminal_abandoned and not direct_goal_only
                         if not direct_goal_only:
                             _set_path(planner, _resolve_route_gears(global_path), resolved=True)
@@ -1388,6 +1392,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             measured_velocity=measured_velocity,
                             point_heights=point_heights, point_scope=point_scope,
                             terminal_controls=staged, search_deadline=request.get("search_deadline"),
+                            observed_state=observed_state,
                         )
                     if previous is not None:
                         if admissible_result(planner, solve_state, points, point_heights,
@@ -1405,7 +1410,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                                 action, info = planner(
                                     state, points, measured_velocity=measured_velocity,
                                     point_heights=point_heights, point_scope=point_scope,
-                                    search_deadline=request.get("search_deadline"))
+                                    search_deadline=request.get("search_deadline"),
+                                    observed_state=observed_state)
                             else:
                                 terminal_deferred = True
                                 action = np.zeros((2, 1))
@@ -1455,6 +1461,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     "terminal_preview_deferred": terminal_deferred,
                     "candidate_search_deferred": bool(info.get("candidate_search_deferred", False)),
                     "terminal_fallback": terminal_abandoned,
+                    "route_tracking": info.get("route_tracking"),
                     "dynamic_input_points": int(getattr(planner, "info", {}).get("dynamic_input_points", 0)),
                     "dynamic_selected_points": int(getattr(planner, "info", {}).get("dynamic_selected_points", 0)),
                     "avoidance_side": int(getattr(planner, "info", {}).get("avoidance_side", 0)),
