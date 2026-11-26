@@ -237,7 +237,7 @@ def _build(context):
             "rear_scan_enabled": scan_source == "dual",
             "filter_body_meshes": use_3d,
             "base_volume_model_file": body_height_model,
-            "base_volume_padding_m": 0.05,
+            "base_volume_padding_m": 0.02,
             # Calibrated return samples follow their own link TF, never base_link.
             # Only the front Livox cloud uses these samples; the rear scan uses geometry.
             "confirmed_livox_echo_file": os.path.join(config_dir, "confirmed_livox_link_echo.json"),
