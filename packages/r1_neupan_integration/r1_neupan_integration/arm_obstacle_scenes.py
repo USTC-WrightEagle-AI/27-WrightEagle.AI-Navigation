@@ -38,7 +38,7 @@ class LatestArmObstacleScenes:
         self._wake.set()
         return True
 
-    def snapshot(self, source_stamps=None, *, exact=False):
+    def snapshot(self, source_stamps=None, *, exact=False, share_points=False):
         with self._lock:
             selected = {} if exact else dict(self._results)
             if source_stamps is not None:
@@ -47,7 +47,7 @@ class LatestArmObstacleScenes:
                         if item["stamp_ns"] == stamp:
                             selected[kind] = item
                             break
-            return {kind: {**item, "points": item["points"].copy()}
+            return {kind: {**item, "points": item["points"] if share_points else item["points"].copy()}
                     for kind, item in selected.items()}
 
     def close(self):
@@ -69,6 +69,8 @@ class LatestArmObstacleScenes:
         else:
             world, source_indices = project_scan_to_world(
                 message, self.bin_ns, self.max_span_ns, lookup, with_source_indices=True)
+        world.setflags(write=False)
+        source_indices.setflags(write=False)
         return dict(sequence=sequence, stamp_ns=header, received_monotonic=received,
                     processed_monotonic=time.monotonic(), points=world, source_indices=source_indices)
 

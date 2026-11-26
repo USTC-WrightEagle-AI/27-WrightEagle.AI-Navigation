@@ -91,7 +91,7 @@ TEST(NeuPANTerminalBehaviorTree, PreservesOriginalGoalAndAdmitsNearbyGoalOnlyPat
     factory.registerFromPlugin(WAIT_PLUGIN_PATH);
     auto blackboard = BT::Blackboard::create();
     auto node = std::make_shared<rclcpp::Node>("test_neupan_terminal_bt");
-    node->declare_parameter("neupan_terminal_preview_range_m", 1.5);
+    node->declare_parameter("neupan_terminal_preview_range_m", .50);
     auto tf = std::make_shared<tf2_ros::Buffer>(node->get_clock());
     geometry_msgs::msg::TransformStamped base;
     base.header.frame_id = "map";
@@ -104,10 +104,10 @@ TEST(NeuPANTerminalBehaviorTree, PreservesOriginalGoalAndAdmitsNearbyGoalOnlyPat
     Pose original;
     original.header.frame_id = "map";
     original.header.stamp.sec = 2;
-    original.pose.position.x = .63;
+    original.pose.position.x = .49;
     original.pose.orientation.w = 1.;
     auto rounded = original;
-    rounded.pose.position.x = .6;
+    rounded.pose.position.x = .45;
     Path candidate;
     candidate.header.frame_id = "map";
     candidate.poses.push_back(rounded);
@@ -150,9 +150,20 @@ TEST(NeuPANTerminalBehaviorTree, PreservesOriginalGoalAndAdmitsNearbyGoalOnlyPat
     EXPECT_EQ(candidate.poses.front(), original);
     EXPECT_EQ(candidate.poses.back(), original);
 
-    original.pose.position.x = 2.0;
+    original.pose.position.x = .51;
     blackboard->set("goal", original);
     EXPECT_EQ(fallback.tickRoot(), BT::NodeStatus::FAILURE);
+    original.pose.position.x = -.40;
+    blackboard->set("goal", original);
+    EXPECT_EQ(fallback.tickRoot(), BT::NodeStatus::FAILURE);
+    original.pose.position.x = .40;
+    original.pose.orientation.w = std::cos(.2);
+    original.pose.orientation.z = std::sin(.2);
+    blackboard->set("goal", original);
+    EXPECT_EQ(fallback.tickRoot(), BT::NodeStatus::FAILURE);
+    original.pose.position.x = .08;
+    blackboard->set("goal", original);
+    EXPECT_EQ(fallback.tickRoot(), BT::NodeStatus::SUCCESS);
   }
   rclcpp::shutdown();
 }

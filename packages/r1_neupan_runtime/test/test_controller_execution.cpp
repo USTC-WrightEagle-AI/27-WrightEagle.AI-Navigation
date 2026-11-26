@@ -345,6 +345,37 @@ TEST_F(Execution, RouteRevisionInvalidatesOldGrantAndAllowsNewSource) {
   runtime.guard(ack, 100.06);
   EXPECT_TRUE(runtime.permitted(100.06));
 }
+TEST(ControllerContinuation, ExpiredCandidateRestoresOnlyAStillVerifiedRoute)
+{
+  AuthorizationConfig config;
+  config.recovery_timeout = .15;
+  ControllerExecution runtime("controller-a", config);
+  runtime.guard(guard(), 100.);
+  ASSERT_TRUE(runtime.arm(100., true));
+  runtime.begin("authority-a", "attempt-a", 100.);
+  runtime.plan(1, 0, 100.);
+  runtime.health(health(), 100.);
+  ASSERT_TRUE(runtime.tick(100.));
+  ASSERT_TRUE(runtime.source(source(), 100.));
+  runtime.guard(guard(100.01, 2, "PREPARED", runtime.grantId()), 100.01);
+  ASSERT_TRUE(runtime.tick(100.01));
+  runtime.guard(guard(100.02, 3, "ARMED", runtime.grantId()), 100.02);
+
+  runtime.plan(2, 1, 100.03);
+  ASSERT_TRUE(runtime.tick(100.03));
+  EXPECT_FALSE(runtime.expiredRouteCanRestore(100.10));
+  EXPECT_THROW(runtime.restoreRoute(3, 2, 100.10), std::runtime_error);
+  EXPECT_NO_THROW(runtime.check("authority-a", "attempt-a", 100.20));
+  ASSERT_TRUE(runtime.expiredRouteCanRestore(100.20));
+  runtime.restoreRoute(3, 2, 100.20);
+  const auto replacement = runtime.tick(100.20);
+  ASSERT_TRUE(replacement);
+  EXPECT_EQ((*replacement)["path_version"], 3);
+  ASSERT_TRUE(runtime.handoverSource());
+  EXPECT_EQ(runtime.handoverSource()->context.path, 1);
+  EXPECT_FALSE(runtime.expiredRouteCanRestore(100.21));
+}
+
 TEST_F(Execution, RepeatedRouteChangesCannotRestartFirstSourceGrace) {
   armed();
   for (int i = 1; i <= 22; ++i) {

@@ -75,7 +75,7 @@ def test_fused_scan_waits_for_matching_sources_before_binding(monkeypatch):
         _bound_fused_origins=(-1, None),
         _last_accepted_scan_stamp_ns=scan_stamp,
         _fused_origins={scan_stamp: [scan_stamp, *source_stamps, encoded]},
-        _arm_obstacle_scenes=SimpleNamespace(snapshot=lambda stamps, *, exact: dict(sources)),
+        _arm_obstacle_scenes=SimpleNamespace(snapshot=lambda stamps, *, exact, share_points: dict(sources)),
         latest_scan_ranges=ranges,
         latest_scan_beam_indices=np.array([0]),
         latest_scan_receive_monotonic=10.,

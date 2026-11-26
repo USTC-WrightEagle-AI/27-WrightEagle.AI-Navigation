@@ -19,6 +19,7 @@
 #include "nav_msgs/msg/path.hpp"
 #include "nav2_util/robot_utils.hpp"
 #include "tf2_geometry_msgs/tf2_geometry_msgs.hpp"
+#include "tf2/utils.h"
 #include "tf2_ros/buffer.h"
 #include "rclcpp/rclcpp.hpp"
 #include "std_msgs/msg/string.hpp"
@@ -322,8 +323,23 @@ public:
         state, *tf_, frame, base, node_->get_parameter_or<double>("transform_tolerance", .3))) {
       return BT::NodeStatus::FAILURE;
     }
-    if (std::hypot(goal->pose.position.x - state.pose.position.x,
-        goal->pose.position.y - state.pose.position.y) > budget) {
+    const double dx = goal->pose.position.x - state.pose.position.x;
+    const double dy = goal->pose.position.y - state.pose.position.y;
+    const double distance = std::hypot(dx, dy);
+    const double position_tolerance = node_->get_parameter_or(
+      "neupan_terminal_position_tolerance", .10);
+    const double yaw = tf2::getYaw(state.pose.orientation);
+    const double heading_error = tf2::getYaw(goal->pose.orientation) - yaw;
+    const double bearing_error = std::atan2(dy, dx) - yaw;
+    const auto angle_error = [](double angle) {
+      return std::abs(std::atan2(std::sin(angle), std::cos(angle)));
+    };
+    if (distance > budget || (distance > position_tolerance &&
+      (angle_error(heading_error) > node_->get_parameter_or(
+        "neupan_terminal_heading_tolerance", .17453292519943295) ||
+      angle_error(bearing_error) > node_->get_parameter_or(
+        "neupan_terminal_bearing_tolerance", .2617993877991494))))
+    {
       return BT::NodeStatus::FAILURE;
     }
     // A goal-only reference has two identical knots and is never used as a

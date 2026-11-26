@@ -932,19 +932,19 @@ class neupan(torch.nn.Module):
         return self._rollout_controls(state, controls), controls, ref, candidate_speed
 
     def _verified_route_tracking(self, state, candidate, ref_s, ref_us, measured_velocity,
-                                 points, velocities, point_heights, point_scope, desired):
-        """Check the fast path; failed checks leave all motion candidates available."""
+                                 points, velocities, point_heights, point_scope, desired, *, padding=None):
+        """Return the verified clearance and path progress for a tracking candidate."""
         if candidate["escaping"] or points is None:
-            return False
+            return None
         trajectory, controls = map(tensor_to_np, candidate["result"][:2])
         direction = np.sign(ref_us[0])
         if direction == 0 or np.any(direction * controls[0] < -1e-5):
-            return False
+            return None
         previous = (controls[:, :1] if measured_velocity is None else
                     np.asarray(measured_velocity).reshape(2, 1))
         changes = np.abs(np.diff(np.hstack((previous, controls)), axis=1))
         if np.any(changes > np.asarray(self.robot.acce_bound).reshape(2, 1) + 1e-5):
-            return False
+            return None
 
         starts = ref_s[:2, :-1].T
         segments = np.diff(ref_s[:2], axis=1).T
@@ -952,18 +952,77 @@ class neupan(torch.nn.Module):
         offsets = trajectory[:2].T[:, None, :] - starts[None, :, :]
         projection = np.clip(np.sum(offsets * segments, axis=2) /
                              np.maximum(lengths, 1e-12), 0., 1.)
-        error = np.min(np.linalg.norm(offsets - projection[:, :, None] * segments, axis=2), axis=1)
+        distances = np.linalg.norm(offsets - projection[:, :, None] * segments, axis=2)
+        nearest = np.argmin(distances, axis=1)
+        error = distances[np.arange(len(nearest)), nearest]
+        segment_length = np.sqrt(lengths)
+        arc_start = np.r_[0., np.cumsum(segment_length[:-1])]
+        arc = arc_start[nearest] + projection[np.arange(len(nearest)), nearest] * segment_length[nearest]
+        progress = float(arc[-1] - arc[0])
+        if progress <= 1.e-5:
+            return None
         tolerance = float(self.ipath.arrive_threshold)
         if not (np.max(error) <= tolerance or
                 (error[0] > tolerance and error[-1] < error[0] and
                  np.max(error) <= error[0] + tolerance)):
-            return False
+            return None
 
         dense = self._rollout_controls(state, controls, subdivisions=3)
         times = np.arange(dense.shape[1]) * self.dt / 3
+        radius = desired if padding is None else padding
         distances = self._sweep_distances(dense, points, velocities,
-                                          point_heights, point_scope, times, padding=desired)
-        return distances is None or float(np.min(distances)) >= desired
+                                          point_heights, point_scope, times, padding=radius)
+        clearance = radius if distances is None else float(np.min(distances))
+        return (clearance, progress) if clearance >= desired else None
+
+    def _track_clear_route(self, state, nominal, measured_velocity, scene, desired, influence):
+        """Solve the pure tracking hypothesis, then check the observed full scene."""
+        from diffcp.cone_program import SolverError
+
+        _, _, ref, ref_speed = nominal
+        measured = None if measured_velocity is None else np_to_tensor(measured_velocity)
+        # A previous bypass can leave a nominal rollout on the wrong side
+        # of the route. Use the reference itself for this tracking hypothesis.
+        velocity = nominal[1]
+        seed = ref.copy()
+        seed[:, 0] = state[:3, 0]
+        try:
+            planned, controls, clearance_model = self.pan(
+                np_to_tensor(seed), np_to_tensor(velocity), np_to_tensor(ref),
+                np_to_tensor(ref_speed), None, None, measured)
+        except SolverError:
+            return None
+        actual = tensor_to_np(controls)
+        if not np.isfinite(actual).all() or not np.isfinite(tensor_to_np(planned)).all():
+            return None
+        rollout = self._rollout_controls(state, actual)
+        result = (np_to_tensor(rollout), controls, clearance_model)
+        checked = self._verified_route_tracking(
+            state, {"escaping": False, "result": result}, ref, ref_speed,
+            measured_velocity, *scene, desired, padding=influence)
+        if checked is None:
+            return None
+
+        clearance, progress = checked
+        step = np.asarray(self.robot.acce_bound).reshape(2)
+        effort = float(np.max(np.abs(actual[:, 0]) / np.maximum(step, 1e-9)))
+        if effort <= .05:
+            return None
+        cost = self._candidate_cost(
+            state, rollout, actual, ref, ref_speed, None, None, measured_velocity)[0]
+        self.preferred_avoidance_side = 0
+        self.preferred_avoidance_mode = None
+        self.candidate_search_cursor = 0
+        self.motion_intent = [seq[0] if seq else old
+                              for seq, old in zip(_control_sequences(actual), self.motion_intent)]
+        self.pan.dune_layer.min_distance = clearance
+        self.info.update(candidate_infeasible=False, avoidance_side=0, avoidance_candidates=[
+            dict(side=0, seed_mode=None, selected=True, feasible=True, escaping=False,
+                 verified_route_tracking=True, min_distance=clearance, obstacle_cost=0.,
+                 cost=cost, progress=progress, first_effort=effort,
+                 linearization_error=float(np.max(np.linalg.norm(
+                     rollout[:2] - tensor_to_np(planned)[:2], axis=0))))])
+        return result
 
     def _opposes_travel(self, controls, direction, measured_speed):
         # Decelerating from existing motion is part of following the route.
@@ -1071,6 +1130,13 @@ class neupan(torch.nn.Module):
                 np.arange(ref_s.shape[1]) * self.dt, padding=d_max)
             observed_ref_dist = np.empty((0, 0)) if checked is None else checked
         reference_clearance = (float(np.min(observed_ref_dist)) if observed_ref_dist.size else float("inf"))
+        if (route_mode and full_points is not None and reference_clearance >= desired
+                and getattr(self.pan, "dynamic_geometry", None) is not None):
+            tracking = self._track_clear_route(
+                state, nominal, measured_velocity,
+                (full_points, full_velocities, full_heights, full_scope), desired, d_max)
+            if tracking is not None:
+                return tracking
         route_blocked = reference_clearance < -1e-6
         explore = reference_clearance < d_max
         observed_v = 0.0 if measured_velocity is None else float(np.asarray(measured_velocity).reshape(-1)[0])
@@ -1325,7 +1391,7 @@ class neupan(torch.nn.Module):
                 if priority and route_mode:
                     priority = self._verified_route_tracking(
                         state, nominal_candidate, ref_s, ref_us, measured_velocity,
-                        full_points, full_velocities, full_heights, full_scope, desired)
+                        full_points, full_velocities, full_heights, full_scope, desired) is not None
                 if priority:
                     queue = queue[:2] if heading_delta is not None else queue[:1]
                     explore = False

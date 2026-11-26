@@ -31,13 +31,8 @@ def _build(context):
                         and LaunchConfiguration("scan_source").perform(context) == "dual"
                         and LaunchConfiguration("use_mesh_self_filter").perform(context) == "true"
                         and LaunchConfiguration("mesh_filter_mode").perform(context) == "3d")
-    robot = planner_profile["robot"]
-    count, dt = planner_profile["receding"], planner_profile["step_time"]
-    step = min(robot["max_accel"][0], robot["max_decel"][0]) * dt
-    # The goal-only fallback starts within a horizon that can accelerate and
-    # stop from rest. Moving approaches also get checked with measured speed.
-    preview_range = (dt * sum(min(robot["max_speed"][0], step * min(k, count - k + 1))
-                              for k in range(1, count + 1))) if terminal_enabled else 0.
+    approach = planner_profile["ipath"]
+    preview_range = approach["terminal_handover_distance"] if terminal_enabled else 0.0
     use_sim_time = False
     controller_remappings = [("cmd_vel", "/cmd_vel")]
     use_velocity_smoother = mode == "hw1" and command_profile == "smoothed"
@@ -47,12 +42,19 @@ def _build(context):
         controller_remappings = [(
             "cmd_vel",
             "/neupan_nav2_raw_cmd_vel" if use_velocity_smoother else "/neupan_nav2_cmd_vel")]
+    goal_tolerances = ({
+        "controller_server.ros__parameters.general_goal_checker.xy_goal_tolerance":
+            str(approach["goal_xy_tolerance"]),
+        "controller_server.ros__parameters.general_goal_checker.yaw_goal_tolerance":
+            str(approach["yaw_arrive_threshold"]),
+    } if mode == "hw1" else {})
     configured_params = ParameterFile(
         RewrittenYaml(
             source_file=os.path.join(bridge_share, "config", params_name),
             # RewrittenYaml expects launch substitutions, not Python bools.
             param_rewrites={"use_sim_time": "false", "autostart": "true",
-                            "auto_arm_on_ready": LaunchConfiguration("runtime_auto_arm")},
+                            "auto_arm_on_ready": LaunchConfiguration("runtime_auto_arm"),
+                            **goal_tolerances},
             convert_types=True,
         ),
         allow_substs=True,
@@ -114,7 +116,12 @@ def _build(context):
             executable="bt_navigator",
             name="bt_navigator",
             output="screen",
-            parameters=[configured_params, {"neupan_terminal_preview_range_m": preview_range}],
+            parameters=[configured_params, {
+                "neupan_terminal_preview_range_m": preview_range,
+                "neupan_terminal_heading_tolerance": approach["terminal_heading_tolerance"],
+                "neupan_terminal_bearing_tolerance": approach["terminal_bearing_tolerance"],
+                "neupan_terminal_position_tolerance": approach["goal_xy_tolerance"],
+            }],
             remappings=remappings,
         ),
         # ControllerServer constructs its Costmap2DROS before exposing its

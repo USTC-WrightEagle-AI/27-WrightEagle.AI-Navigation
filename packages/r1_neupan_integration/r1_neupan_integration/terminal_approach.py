@@ -11,7 +11,52 @@ def goal_only(path):
     return path.shape[1] == 2 and np.array_equal(path[:3, 0], path[:3, 1])
 
 
-def terminal_reference(planner, state, goal, measured):
+def admissible_pose(ipath, state, goal):
+    start, target = np.asarray(state[:3, 0]), np.asarray(goal[:3, 0])
+    delta = target[:2] - start[:2]
+    distance = float(np.linalg.norm(delta))
+    if distance <= ipath.goal_xy_tolerance:
+        return True
+    yaw_error = abs(WrapToPi(target[2] - start[2]))
+    bearing_error = abs(WrapToPi(math.atan2(delta[1], delta[0]) - start[2]))
+    return (distance <= ipath.terminal_handover_distance
+            and yaw_error <= ipath.terminal_heading_tolerance
+            and bearing_error <= ipath.terminal_bearing_tolerance)
+
+
+class TerminalProgress:
+    """Track the best measured progress of this short approach."""
+    def __init__(self, ipath, state, goal, now):
+        self.distance, self.angle = self.errors(state, goal)
+        self.last_progress = now
+        self.outside = 0
+        self.position_tolerance = ipath.goal_xy_tolerance
+        self.distance_step = ipath.close_threshold * .5
+        self.angle_step = ipath.yaw_arrive_threshold * .5
+        self.range = ipath.terminal_handover_distance
+        self.timeout = ipath.terminal_progress_timeout
+
+    @staticmethod
+    def errors(state, goal):
+        distance = float(np.linalg.norm(state[:2] - goal[:2]))
+        angle = abs(WrapToPi(float(goal[2, 0] - state[2, 0])))
+        return distance, angle
+
+    def exhausted(self, state, goal, now):
+        distance, angle = self.errors(state, goal)
+        self.outside = self.outside + 1 if distance > self.range else 0
+        if distance < self.distance - self.distance_step:
+            self.distance = distance
+            self.last_progress = now
+        if distance <= self.position_tolerance and angle < self.angle - self.angle_step:
+            self.angle = angle
+            self.last_progress = now
+        return self.outside >= 2 or now - self.last_progress >= self.timeout
+
+
+def terminal_reference(planner, state, goal, measured, *, measured_state=None):
+    if not admissible_pose(planner.ipath, state if measured_state is None else measured_state, goal):
+        return None
     start, goal = np.asarray(state[:3, 0]), np.asarray(goal[:3, 0])
     delta = goal[:2] - start[:2]
     distance = float(np.linalg.norm(delta))
@@ -27,8 +72,9 @@ def terminal_reference(planner, state, goal, measured):
     braking = np.maximum(abs(v) - times * step, 0.).sum() * planner.dt
     if distance > reachable or (distance < braking and distance > planner.ipath.arrive_threshold):
         return None
-    if distance < planner.ipath.arrive_threshold:
-        return np.array([[goal[0], goal[0]], [goal[1], goal[1]],
+    measured_position = state if measured_state is None else measured_state
+    if np.linalg.norm(measured_position[:2] - goal[:2, None]) <= planner.ipath.goal_xy_tolerance:
+        return np.array([[start[0], start[0]], [start[1], start[1]],
                          [start[2], goal[2]], [1., 1.]])
     yaw = math.atan2(delta[1], delta[0])
     gear = 1.

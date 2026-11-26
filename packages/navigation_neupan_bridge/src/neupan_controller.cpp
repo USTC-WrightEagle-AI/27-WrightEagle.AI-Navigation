@@ -435,6 +435,17 @@ void NeuPANController::endExecution(const std::string & authority, const std::st
   }
 }
 
+bool NeuPANController::goalCompletionReady()
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (shadow_mode_) {return true;}
+  const auto age = std::chrono::duration<double>(
+    std::chrono::steady_clock::now() - localization_health_.received_at).count();
+  return active_ && plan_valid_ && execution_ && execution_->active() && !execution_->faulted() &&
+         (!require_localization_ready_ || (localization_health_.valid &&
+         localization_health_.state == "READY" && age <= localization_health_timeout_sec_));
+}
+
 void NeuPANController::runtimeTick()
 {
   if (shadow_mode_) {return;}
@@ -522,8 +533,7 @@ void NeuPANController::setPlan(const nav_msgs::msg::Path & path)
     throw nav2_core::PlannerException("setPlan_without_current_execution");
   }
   if (path_published_ && sameGoal(navigation_path.poses.back(), published_goal_)) {
-    if (terminal_approach_active_ ||
-      r1_neupan_runtime::sameRouteGeometry(navigation_path, published_path_))
+    if (r1_neupan_runtime::sameRouteGeometry(navigation_path, published_path_))
     {
       pending_route_.reset();
     } else {
@@ -542,6 +552,15 @@ void NeuPANController::updateRoute(const geometry_msgs::msg::PoseStamped & pose)
 {
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!shadow_mode_ && active_ && plan_valid_ &&
+      committed_route_version_ >= 0 && !committed_path_.poses.empty() &&
+      !r1_neupan_runtime::sameRouteGeometry(published_path_, committed_path_) &&
+      execution_->expiredRouteCanRestore(monotonicNow()))
+    {
+      publishDiagnostic("info", "route_candidate_expired_restoring_committed");
+      publishPlanLocked(committed_path_, true);
+      return;
+    }
     if (!pending_route_) {return;}
   }
   auto route_pose = pose;
@@ -555,12 +574,16 @@ void NeuPANController::updateRoute(const geometry_msgs::msg::PoseStamped & pose)
   const double grid = costmap->getResolution();
   const double lookahead = 0.5 * std::min(costmap->getSizeInMetersX(), costmap->getSizeInMetersY());
   std::lock_guard<std::mutex> lock(mutex_);
-  if (!pending_route_ || !active_ || !plan_valid_ || terminal_approach_active_ ||
+  if (!pending_route_ || !active_ || !plan_valid_ ||
     (!shadow_mode_ && (!execution_->active() || execution_->faulted()))) {return;}
   // A goal-only terminal preview may defer without returning a source.
   const bool terminal_preview = published_path_.poses.size() == 2 &&
     published_path_.poses.front().pose == published_path_.poses.back().pose;
-  if (!shadow_mode_ && !terminal_preview && !execution_->canSupersedeRoute(monotonicNow())) {
+  // A live terminal trajectory retains ordinary revisions as a fallback.
+  // When it started without a Smac path, a real route can take over directly.
+  if (!terminal_preview && (terminal_approach_active_ ||
+    (!shadow_mode_ && !execution_->canSupersedeRoute(monotonicNow()))))
+  {
     return;
   }
   // Keep just the newest candidate while a published route is solving or
@@ -572,7 +595,7 @@ void NeuPANController::updateRoute(const geometry_msgs::msg::PoseStamped & pose)
   }
 }
 
-void NeuPANController::publishPlanLocked(const nav_msgs::msg::Path & path)
+void NeuPANController::publishPlanLocked(const nav_msgs::msg::Path & path, bool restore)
 {
   const auto & goal = path.poses.back();
   const double now = monotonicNow();
@@ -614,7 +637,8 @@ void NeuPANController::publishPlanLocked(const nav_msgs::msg::Path & path)
   plan_published_at_ = std::chrono::steady_clock::now();
   envelope_recovery_active_ = false;
   if (!shadow_mode_) {
-    execution_->plan(path_version_, goal_version_, now);
+    if (restore) {execution_->restoreRoute(path_version_, goal_version_, now);}
+    else {execution_->plan(path_version_, goal_version_, now);}
     const auto grant = ownerReadyLocked(now) ? execution_->tick(now) : std::nullopt;
     if (grant) {
       std_msgs::msg::String msg;
@@ -633,7 +657,8 @@ void NeuPANController::markRouteCommittedLocked(double now)
   if (!path_published_ || committed_route_version_ == path_version_ ||
     !execution_->routeCommitted(now)) {return;}
   committed_route_version_ = path_version_;
-  auto path = published_path_;
+  committed_path_ = published_path_;
+  auto path = committed_path_;
   path.header.stamp = node_->now();
   active_path_pub_->publish(path);
   publishDiagnostic("info", "path_committed:" + std::to_string(path_version_));
@@ -1071,8 +1096,7 @@ void NeuPANController::envelopeCallback(const std_msgs::msg::String::SharedPtr m
       const double now = monotonicNow();
       if (execution_->source(payload, now)) {
         const auto source = r1_neupan_runtime::parseSource(payload, now);
-        terminal_approach_active_ |= payload.value("terminal_approach", false);
-        if (terminal_approach_active_) {pending_route_.reset();}
+        terminal_approach_active_ = payload.value("terminal_approach", false);
         if (!envelope_.valid || source.published != envelope_.planner_result_monotonic) {
           envelope_.linear_x = source.linear; envelope_.angular_z = source.angular;
           envelope_.planner_result_monotonic = source.published;

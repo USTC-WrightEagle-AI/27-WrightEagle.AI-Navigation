@@ -194,6 +194,15 @@ TEST(ContinuationAuthorization, RouteResultOlderThanOldRouteProofMustBeRevalidat
  EXPECT_FALSE(gate.handoverNewSourceFresh(100.70));
  ASSERT_TRUE(gate.handoverNewAction(100.70));
  EXPECT_TRUE(gate.handoverMatchesNewCommand(.1,.2,100.69,100.70));
+ // A newer scan had already revalidated request 2. A replacement computed
+ // from an older observation must wait for its own proof, even in PREPARE.
+ auto late=source(100.68,3);late["path_version"]=2;late["goal_version"]=1;
+ late["trajectory"]=candidate["trajectory"];
+ gate.source(late,100.70);
+ ASSERT_TRUE(gate.latestSource());
+ EXPECT_EQ(gate.latestSource()->request,2);
+ EXPECT_EQ(gate.pendingTrajectoryRequest(),3);
+ EXPECT_TRUE(gate.handoverMatchesNewCommand(.1,.2,100.69,100.70));
  auto commit=next;commit["state"]="COMMIT";commit["sequence"]=6;commit["monotonic"]=100.70;
  gate.authorization(commit,100.70);EXPECT_TRUE(gate.evaluate(100.70).allowed);
  ASSERT_TRUE(gate.continuationAction(100.70));

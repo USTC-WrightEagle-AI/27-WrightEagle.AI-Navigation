@@ -383,7 +383,8 @@ public:
       if (source_ && candidate.context == source_->context) {
         // A later revalidation has seen a newer scene. A solve computed from
         // an older scan must never overwrite it, especially after wall denial.
-        if (config_.continuation_enabled && committed_ && !source_->trajectory.empty() &&
+        if (config_.continuation_enabled && (committed_ || handover_source_) &&
+            !source_->trajectory.empty() &&
             (candidate.scan < validated_scan_ || candidate.input < validated_input_)) {
           // Keep the current certified action while the candidate is checked
           // against a scan at least as new as the last observed scene.

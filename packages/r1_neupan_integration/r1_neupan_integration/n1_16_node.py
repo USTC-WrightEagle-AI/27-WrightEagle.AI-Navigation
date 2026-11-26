@@ -467,7 +467,8 @@ class N116Node(N115Node):
         data = self._fused_origins.get(stamp)
         origins = None if data is None else paired_beam_origins(
             data, stamp, self.latest_scan_ranges, self.latest_scan_beam_indices)
-        exact = {} if origins is None else self._arm_obstacle_scenes.snapshot(origins[0], exact=True)
+        exact = ({} if origins is None else
+                 self._arm_obstacle_scenes.snapshot(origins[0], exact=True, share_points=True))
         if (len(exact) != 2 and
                 time.monotonic() - self.latest_scan_receive_monotonic < .065):
             self._scene_waiting_scan = scan_counter
@@ -475,8 +476,8 @@ class N116Node(N115Node):
         self._scene_waiting_scan = None
         # Partial provenance still resolves the exact source that is present.
         # Other points keep the conservative height validity they already had.
-        bound_scene = (None if origins is None else
-                       (origins, exact if len(exact) == 2 else self._arm_obstacle_scenes.snapshot(origins[0])))
+        bound_scene = (None if origins is None else (origins, exact if len(exact) == 2 else
+                       self._arm_obstacle_scenes.snapshot(origins[0], share_points=True)))
         self._bound_fused_origins = (scan_counter, bound_scene)
         return bound_scene
 
@@ -501,7 +502,7 @@ class N116Node(N115Node):
         geometry=DynamicGeometry([base,*snapshot.planner_components(previous)],
                                  source_age_sec=0. if age is None else age)
         mono_now=time.monotonic()
-        origins, sensors = ((None, self._arm_obstacle_scenes.snapshot())
+        origins, sensors = ((None, self._arm_obstacle_scenes.snapshot(share_points=True))
                             if bound_scene is None else bound_scene)
         front,rear=select_sensor_scenes(
             sensors, min(origins[0]) if origins is not None else int(round(scan_stamp*1e9)),
@@ -578,6 +579,29 @@ class N116Node(N115Node):
         return [plans[key] for key in ids if key in plans and
                 now < plans[key].end_monotonic and
                 self._continuation_context_is_live(plans[key].source, active)][:2]
+
+    def _replacement_to_validate_first(self, active, now):
+        ids = self._continuation_guard_ids(active, now)
+        if not ids:
+            return 0
+        current, pending = ids
+        plans = self._continuation_plans
+        lane = plans.get(current)
+        if lane is None or pending == current or pending not in plans:
+            return 0
+        status = self._continuation_guard_status
+        if (status.get("continuation_parent_request_id") != current or
+                abs(status.get("output_linear_x", 1.)) > .005 or
+                abs(status.get("output_angular_z", 1.)) > .005 or
+                abs(status.get("actual_linear_x", 1.)) > .02 or
+                abs(status.get("actual_angular_z", 1.)) > .04):
+            return 0
+        trajectory = lane.source["trajectory"]
+        elapsed = now - lane.source["planner_result_monotonic"]
+        knot = max(0, int(elapsed / trajectory["step_sec"]))
+        stationary_tail = all(abs(v) <= .005 and abs(w) <= .005
+                              for v, w in trajectory["controls"][knot:])
+        return pending if stationary_tail else 0
 
     def _remember_continuation(self, planner_result, active):
         worker = self._continuation_worker
@@ -704,9 +728,11 @@ class N116Node(N115Node):
                             "point_sources": sources}
         with self.state_lock:
             current = self._execution_store.active
-            scheduled = self._continuation_sources(current, time.monotonic())
+            now = time.monotonic()
+            scheduled = self._continuation_sources(current, now)
             scheduled_ids = [lane.source["request_id"] for lane in scheduled]
-            for lane in lanes:
+            priority = self._replacement_to_validate_first(current, now)
+            for lane in sorted(lanes, key=lambda lane: lane.source["request_id"] != priority):
                 parent = lane.source
                 if parent["request_id"] not in scheduled_ids or scan <= lane.last_scan:
                     continue
@@ -717,7 +743,8 @@ class N116Node(N115Node):
                         scan_counter=scan, scan_received_monotonic=scene["scan_received_monotonic"],
                         pose_received_monotonic=scene["pose_received_monotonic"],
                         input_timeout=self._continuation_timeout, state=scene["state"], points=scene["points"],
-                        retain_pending=scheduled_ids, **scene_extras):
+                        retain_pending=scheduled_ids, priority=parent["request_id"] == priority,
+                        **scene_extras):
                     lane.last_scan = scan
 
     def _planner_input_updated(self) -> None:
@@ -1256,6 +1283,7 @@ class N116Node(N115Node):
             ros_now = self.get_clock().now().nanoseconds * 1e-9
             tf_age = ros_now - tf_stamp
             estimated_solve = self._solve_latency.estimate()
+            measured_state = state
             state, prediction_sec = predict_pose(
                 state, measured_velocity, tf_age, estimated_solve,
                 self._continuation_timeout)
@@ -1303,7 +1331,7 @@ class N116Node(N115Node):
                     low_rays |= ((origins >= 2) & ((origins & 1) == 1)
                                  & (point_scope[:count] == 1))
                     terminal_observed = observed_approach(
-                        state, goal, points[:, :count], low_rays,
+                        measured_state, goal, points[:, :count], low_rays,
                         max(self.planner_base_extents["base_left_m"],
                             self.planner_base_extents["base_right_m"]),
                         self._terminal_yaw_tolerance,
@@ -1337,6 +1365,7 @@ class N116Node(N115Node):
                     execution_key=execution_context.identity if execution_context is not None else None,
                     point_sources=point_sources,
                     terminal_observed=terminal_observed,
+                    terminal_state=measured_state if terminal_observed is not None else None,
                     **geometry_args,
                 )
             except RecoverableSolveError as exc:

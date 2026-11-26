@@ -31,7 +31,8 @@
 namespace navigation_neupan_bridge
 {
 
-class NeuPANController : public nav2_core::Controller, public r1_neupan_runtime::ExecutionObserver
+class NeuPANController : public nav2_core::Controller,
+  public r1_neupan_runtime::ExecutionObserver, public r1_neupan_runtime::GoalCompletionObserver
 {
 public:
   NeuPANController() = default;
@@ -53,12 +54,13 @@ public:
 
   void beginExecution(const std::string & authority, const std::string & attempt) override;
   void checkExecution(const std::string & authority, const std::string & attempt) override;
+  bool goalCompletionReady() override;
   void endExecution(const std::string & authority, const std::string & attempt,
     const std::string & reason) noexcept override;
 
 private:
   void runtimeTick();
-  void publishPlanLocked(const nav_msgs::msg::Path & path);
+  void publishPlanLocked(const nav_msgs::msg::Path & path, bool restore = false);
   void updateRoute(const geometry_msgs::msg::PoseStamped & pose);
   void markRouteCommittedLocked(double now);
   bool ownerReadyLocked(double now);
@@ -187,7 +189,7 @@ private:
   int goal_version_{-1};
   geometry_msgs::msg::PoseStamped published_goal_;
   bool goal_published_{false};
-  nav_msgs::msg::Path published_path_;
+  nav_msgs::msg::Path published_path_, committed_path_;
   bool path_published_{false};
   std::optional<nav_msgs::msg::Path> pending_route_;
   int committed_route_version_{-1};

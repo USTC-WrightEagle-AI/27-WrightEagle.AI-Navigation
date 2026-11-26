@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -59,6 +60,13 @@ void GuardAwareProgressChecker::initialize(
   guard_status_sub_ = node->create_subscription<std_msgs::msg::String>(
     guard_status_topic, rclcpp::QoS(20),
     std::bind(&GuardAwareProgressChecker::guardStatusCallback, this, std::placeholders::_1));
+  route_sub_ = node->create_subscription<nav_msgs::msg::Path>(
+    "/neupan_active_path", rclcpp::QoS(1).transient_local(),
+    [this](nav_msgs::msg::Path::SharedPtr path) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      route_ = std::move(*path);
+      route_replaced_ = true;
+    });
   neupan_semantics_sub_ = node->create_subscription<std_msgs::msg::String>(
     neupan_semantics_topic, rclcpp::QoS(20),
     std::bind(&GuardAwareProgressChecker::neupanSemanticsCallback, this, std::placeholders::_1));
@@ -185,6 +193,60 @@ bool GuardAwareProgressChecker::movedEnough(const geometry_msgs::msg::Pose2D & p
          required_movement_angle_;
 }
 
+std::optional<bool> GuardAwareProgressChecker::advancedOnRoute(
+  const geometry_msgs::msg::PoseStamped & stamped)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (route_.poses.size() < 2 || route_.header.frame_id != stamped.header.frame_id) {
+    return std::nullopt;
+  }
+  if (route_replaced_) {
+    best_arc_.reset();
+    route_replaced_ = false;
+  }
+  const auto pose = toPose2D(stamped);
+  double best_distance = std::numeric_limits<double>::infinity();
+  double arc = 0.0, length = 0.0;
+  std::optional<double> rotation;
+  for (std::size_t i = 1; i < route_.poses.size(); ++i) {
+    const auto from = toPose2D(route_.poses[i - 1]);
+    const auto to = toPose2D(route_.poses[i]);
+    const double dx = to.x - from.x;
+    const double dy = to.y - from.y;
+    const double segment = std::hypot(dx, dy);
+    const double fraction = segment > 1.e-6 ? std::clamp(
+      ((pose.x - from.x) * dx + (pose.y - from.y) * dy) / (segment * segment), 0., 1.) : 0.;
+    const double distance = std::hypot(pose.x - from.x - fraction * dx, pose.y - from.y - fraction * dy);
+    const bool pivot = segment <= 1.e-6 &&
+      std::abs(normalizeAngle(to.theta - from.theta)) > required_movement_angle_;
+    if (distance < best_distance - 1.e-6 ||
+      (pivot && std::abs(distance - best_distance) <= 1.e-6 && std::abs(length - arc) <= 1.e-6))
+    {
+      best_distance = distance;
+      arc = length + fraction * segment;
+      rotation = pivot ? std::optional<double>(to.theta) : std::nullopt;
+    }
+    length += segment;
+  }
+  const auto goal = toPose2D(route_.poses.back());
+  if (length - arc <= required_movement_radius_) {rotation = goal.theta;}
+  bool advanced = best_arc_ && arc > *best_arc_ + required_movement_radius_;
+  if (!best_arc_ || advanced) {best_arc_ = arc;}
+  if (rotation) {
+    const double error = std::abs(normalizeAngle(*rotation - pose.theta));
+    if (!turn_target_ ||
+      std::abs(normalizeAngle(*rotation - *turn_target_)) > required_movement_angle_)
+    {
+      turn_target_ = rotation;
+      best_turn_error_ = error;
+    } else if (error < *best_turn_error_ - required_movement_angle_) {
+      best_turn_error_ = error;
+      advanced = true;
+    }
+  }
+  return advanced;
+}
+
 void GuardAwareProgressChecker::resetBaseline(
   const geometry_msgs::msg::Pose2D & pose, const rclcpp::Time & now)
 {
@@ -230,7 +292,8 @@ bool GuardAwareProgressChecker::check(geometry_msgs::msg::PoseStamped & current_
     return true;
   }
   guard_blocked_since_set_ = false;
-  if (!baseline_pose_set_ || movedEnough(pose)) {
+  const auto route_progress = advancedOnRoute(current_pose);
+  if (!baseline_pose_set_ || route_progress.value_or(movedEnough(pose))) {
     resetBaseline(pose, now);
     return true;
   }
@@ -249,6 +312,9 @@ void GuardAwareProgressChecker::reset()
   std::lock_guard<std::mutex> lock(mutex_);
   neupan_infeasibility_ = NeupanInfeasibility{};
   neupan_wait_ = NeupanWait{};
+  best_arc_.reset();
+  best_turn_error_.reset();
+  turn_target_.reset();
   baseline_pose_set_ = false;
   guard_blocked_since_set_ = false;
 }

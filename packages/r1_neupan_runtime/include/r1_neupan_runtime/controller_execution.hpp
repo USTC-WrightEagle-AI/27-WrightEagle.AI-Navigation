@@ -220,6 +220,22 @@ public:
            guard_payload_.value("authorization_state", "") == "ARMED";
   }
 
+  bool expiredRouteCanRestore(double now) const
+  {
+    return active_ && !faulted() && task_failure_.empty() && route_wait_since_ &&
+           now - *route_wait_since_ > config_.recovery_timeout &&
+           monitor_.handoverFresh(now);
+  }
+
+  void restoreRoute(std::int64_t path, std::int64_t goal, double now)
+  {
+    if (!expiredRouteCanRestore(now)) {
+      throw std::runtime_error("route_restore_without_fresh_handover");
+    }
+    route_wait_since_.reset();
+    plan(path, goal, now);
+  }
+
   bool canSupersedeRoute(double now) const
   {
     if (routeCommitted(now)) {return true;}
@@ -367,7 +383,9 @@ private:
       fail("action_loop_stale");
     } else if (!freshGuard(now)) {
       fail("guard_status_stale");
-    } else if (route_wait_since_ && now - *route_wait_since_ > config_.recovery_timeout) {
+    } else if (route_wait_since_ && now - *route_wait_since_ > config_.recovery_timeout &&
+      !monitor_.handoverFresh(now))
+    {
       task_failure_ = "route_source_timeout";
     } else if (!first_source_ && now - started_ > startup_timeout_) {
       task_failure_ = "initial_source_timeout";

@@ -575,13 +575,16 @@ void ControllerServer::computeControl()
         r.sleep();
       }
 
-      checkRuntimeExecution();
       updateGlobalPath();
+      if (runtime_execution_ && isGoalReached()) {
+        RCLCPP_INFO(get_logger(), "Reached the goal!");
+        break;
+      }
+      checkRuntimeExecution();
       applyRuntimePathUpdate();
-
       computeAndPublishVelocity();
 
-      if (isGoalReached()) {
+      if (!runtime_execution_ && isGoalReached()) {
         RCLCPP_INFO(get_logger(), "Reached the goal!");
         break;
       }
@@ -783,6 +786,11 @@ void ControllerServer::publishZeroVelocity()
 
 bool ControllerServer::isGoalReached()
 {
+  auto * completion = dynamic_cast<r1_neupan_runtime::GoalCompletionObserver *>(
+    controllers_.at(current_controller_).get());
+  if (completion && !completion->goalCompletionReady()) {
+    return false;
+  }
   geometry_msgs::msg::PoseStamped pose;
 
   if (!getRobotPose(pose)) {
@@ -794,9 +802,12 @@ bool ControllerServer::isGoalReached()
 
   geometry_msgs::msg::PoseStamped transformed_end_pose;
   rclcpp::Duration tolerance(rclcpp::Duration::from_seconds(costmap_ros_->getTransformTolerance()));
-  nav_2d_utils::transformPose(
-    costmap_ros_->getTfBuffer(), costmap_ros_->getGlobalFrameID(),
-    end_pose_, transformed_end_pose, tolerance);
+  if (!nav_2d_utils::transformPose(
+      costmap_ros_->getTfBuffer(), costmap_ros_->getGlobalFrameID(),
+      end_pose_, transformed_end_pose, tolerance))
+  {
+    return false;
+  }
 
   return goal_checkers_[current_goal_checker_]->isGoalReached(
     pose.pose, transformed_end_pose.pose,

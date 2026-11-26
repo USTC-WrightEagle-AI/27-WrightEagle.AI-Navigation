@@ -86,7 +86,12 @@ class InitialPath:
         self.ind_range = kwargs.get("ind_range", 10)
         self.arrive_index_threshold = kwargs.get("arrive_index_threshold", 1)
         self.arrive_flag = False
-        self.yaw_arrive_threshold = 0.05
+        self.yaw_arrive_threshold = float(kwargs.get("yaw_arrive_threshold", 0.05))
+        self.goal_xy_tolerance = float(kwargs.get("goal_xy_tolerance", .10))
+        self.terminal_handover_distance = float(kwargs.get("terminal_handover_distance", .50))
+        self.terminal_heading_tolerance = float(kwargs.get("terminal_heading_tolerance", math.radians(10)))
+        self.terminal_bearing_tolerance = float(kwargs.get("terminal_bearing_tolerance", math.radians(15)))
+        self.terminal_progress_timeout = float(kwargs.get("terminal_progress_timeout", 3.0))
 
         self.cg = curve_generator()
         # initial path and gear
@@ -121,12 +126,15 @@ class InitialPath:
         angular_speed = float(cur_vel_array[1, 0] if measured_velocity is None
                               else np.asarray(measured_velocity).reshape(-1)[1])
 
+        speeds = self._curvature_speed_limits(ref_speed) if self.robot.path_relative_cost else None
         for t in range(self.T):
             pre_state = self.motion_predict_model(
                 pre_state, cur_vel_array[:, t : t + 1], self.robot.L, self.dt
             )
             state_pre_list.append(pre_state)
 
+            if speeds is not None:
+                speed_profile[t] = speeds[min(ref_index, len(speeds) - 1)]
             ref_speed_forward = speed_profile[t] * self.dt
             if self._is_rotation(ref_index):
                 angular_limit = float(np.asarray(self.robot.max_speed).reshape(-1)[1])
@@ -191,6 +199,22 @@ class InitialPath:
         ref_us = np.maximum(ref_us, float(self.robot.speed_lower_bound[0, 0]))
 
         return nom_s, nom_u, ref_s, ref_us
+
+    def _curvature_speed_limits(self, speed):
+        if len(self.cur_curve) < 2:
+            return None
+        knots = np.hstack(self.cur_curve)
+        delta = np.diff(knots[:3], axis=1)
+        distance = np.linalg.norm(delta[:2], axis=0)
+        angle = np.abs(np.arctan2(np.sin(delta[2]), np.cos(delta[2])))
+        yaw_limit = float(self.robot.max_speed[1, 0])
+        limits = np.full(distance.shape, speed, dtype=float)
+        turning = (distance > 1.e-5) & (angle > 1.e-5)
+        limits[turning] = np.minimum(speed, yaw_limit * distance[turning] / angle[turning])
+        decel = float(self.robot.acce_bound[0, 0]) / self.dt
+        for i in range(len(limits) - 2, -1, -1):
+            limits[i] = min(limits[i], math.sqrt(limits[i + 1] ** 2 + 2. * decel * distance[i]))
+        return limits
 
     def set_initial_path(self, path):
 

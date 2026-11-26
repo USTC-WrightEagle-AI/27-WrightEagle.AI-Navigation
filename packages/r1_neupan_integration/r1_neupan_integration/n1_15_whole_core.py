@@ -1057,6 +1057,9 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
         active_goal_pose = _planner_path_matrix(planner)[:3, -1:].copy()
         approach_execution = None
         terminal_committed = False
+        terminal_started_from_goal_only = False
+        terminal_progress = None
+        terminal_abandoned = False
         retry_global_first = False
         terminal_retry_at = 0.
         sequence = 0
@@ -1115,6 +1118,9 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             if execution_changed:
                 approach_execution = request.get("execution_key")
                 terminal_committed = False
+                terminal_started_from_goal_only = False
+                terminal_progress = None
+                terminal_abandoned = False
                 retry_global_first = False
                 terminal_retry_at = 0.
             requested_path_version = int(request.get("path_version", path_version))
@@ -1126,8 +1132,17 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             same_goal = same_terminal_pose(active_goal_pose, next_goal_pose)
             if not same_goal:
                 terminal_committed = False
+                terminal_started_from_goal_only = False
+                terminal_progress = None
+                terminal_abandoned = False
                 retry_global_first = False
                 terminal_retry_at = 0.
+            if (requested_path_version > path_version and terminal_committed
+                    and terminal_started_from_goal_only):
+                from .terminal_approach import goal_only
+                if not goal_only(_unpack_array(request["path"])):
+                    terminal_committed = False
+                    terminal_abandoned = True
             if requested_path_version > path_version and same_goal and terminal_committed:
                 # A late Smac route revision can arrive while the first
                 # terminal source is travelling back to the controller.
@@ -1239,15 +1254,32 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             terminal_deferred = False
             previous = None
             terminal_observed = request.get("terminal_observed")
+            observed_state = request.get("terminal_state")
+            observed_state = state if observed_state is None else _unpack_array(observed_state)
             direct_goal_only = False
             try:
                 if terminal_observed is not None:
-                    from .terminal_approach import admissible_result, goal_only, terminal_reference
+                    from .terminal_approach import TerminalProgress, admissible_result, goal_only, terminal_reference
 
-                    direct_goal_only = goal_only(_unpack_array(request["path"]))
-                    if (not terminal_committed and not retry_global_first and terminal_observed
-                            and measured_velocity is not None and core_started_monotonic >= terminal_retry_at):
-                        reference = terminal_reference(planner, state, active_goal_pose, measured_velocity)
+                    global_path = _unpack_array(request["path"])
+                    direct_goal_only = goal_only(global_path)
+                    if terminal_committed and terminal_progress.exhausted(
+                            observed_state, active_goal_pose, core_started_monotonic):
+                        terminal_committed = False
+                        terminal_abandoned = True
+                        if not direct_goal_only:
+                            _set_path(planner, _resolve_route_gears(global_path), resolved=True)
+                            planner.pan.current_nom_values = [None, None, None, None]
+                            planner._explicit_escape_preference = None
+                            planner.preferred_avoidance_side = 0
+                            planner.preferred_avoidance_mode = None
+                            planner.last_valid_avoidance_seed = None
+                            planner.candidate_search_cursor = 0
+                    if (not terminal_committed and not terminal_abandoned and not retry_global_first
+                            and terminal_observed and measured_velocity is not None
+                            and core_started_monotonic >= terminal_retry_at):
+                        reference = terminal_reference(planner, state, active_goal_pose, measured_velocity,
+                                                       measured_state=observed_state)
                         if reference is not None:
                             previous = _planner_exact_state(planner)
                             escape_preference = planner._explicit_escape_preference
@@ -1258,10 +1290,11 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     terminal_deferred = direct_goal_only and not terminal_committed and previous is None
 
                 if terminal_deferred:
-                    # No new motion evidence. The ROS side leaves the
-                    # acknowledged continuation lane alone on this scan.
+                    # A goal-only attempt with no usable reference has no new
+                    # motion evidence. Its controller can accept a real Smac route.
                     action = np.zeros((2, 1))
-                    info = dict(stop=True, arrive=False, stop_reason="terminal_observation_unavailable")
+                    info = dict(stop=True, arrive=False, stop_reason=(
+                        "terminal_goal_blocked" if terminal_abandoned else "terminal_observation_unavailable"))
                 else:
                     with torch.set_grad_enabled(True):
                         action, info = planner(
@@ -1273,6 +1306,9 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                         if admissible_result(planner, state, points, point_heights,
                                              point_scope, measured_velocity, action, info):
                             terminal_committed = True
+                            terminal_started_from_goal_only = direct_goal_only
+                            terminal_progress = TerminalProgress(
+                                planner.ipath, observed_state, active_goal_pose, core_started_monotonic)
                         elif not direct_goal_only:
                             terminal_deferred = True
                             retry_global_first = True
@@ -1325,6 +1361,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     "stop_reason": str(info.get("stop_reason", "none")),
                     "terminal_approach": terminal_committed,
                     "terminal_preview_deferred": terminal_deferred,
+                    "terminal_fallback": terminal_abandoned,
                     "dynamic_input_points": int(getattr(planner, "info", {}).get("dynamic_input_points", 0)),
                     "dynamic_selected_points": int(getattr(planner, "info", {}).get("dynamic_selected_points", 0)),
                     "avoidance_side": int(getattr(planner, "info", {}).get("avoidance_side", 0)),

@@ -22,6 +22,14 @@ public:
     const std::string & reason) noexcept = 0;
 };
 
+// Optional completion evidence from a controller that consumes localization health.
+class GoalCompletionObserver
+{
+public:
+  virtual ~GoalCompletionObserver() = default;
+  virtual bool goalCompletionReady() = 0;
+};
+
 // Exact-identity, at-most-once cleanup, including exceptions during begin or
 // path installation. No locks or ROS callbacks held by this adapter.
 class ExecutionSession

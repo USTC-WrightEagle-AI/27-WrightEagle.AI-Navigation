@@ -129,7 +129,7 @@ class ContinuationWorker:
 
     def submit(self, *, context, scan_counter, scan_received_monotonic, pose_received_monotonic,
                input_timeout, state, points, geometry=None, point_heights=None, point_scope=None,
-               request_id=None, retain_pending=None, point_sources=()):
+               request_id=None, retain_pending=None, point_sources=(), priority=False):
         with self._lock:
             if self._closed or self._failure or not self._plans:
                 return False
@@ -150,7 +150,8 @@ class ContinuationWorker:
                 geometry=copy.deepcopy(geometry), point_sources=tuple(point_sources),
                 point_heights=None if point_heights is None else np.asarray(point_heights, dtype=float).copy(),
                 point_scope=None if point_scope is None else np.asarray(point_scope, dtype=np.uint8).copy())
-            self._pending[request_id] = dict(epoch=epoch, sequence=self._sequence, plan=plan, scene=scene)
+            self._pending[request_id] = dict(epoch=epoch, sequence=self._sequence,
+                                             plan=plan, scene=scene, priority=priority)
             return True
 
     def snapshot(self):
@@ -200,7 +201,8 @@ class ContinuationWorker:
                         # Retain at most the latest job for each parent without
                         # starving the other parent during a continuous scan stream.
                         key = min(self._pending, key=lambda key: (
-                            key == previous_request, self._pending[key]["sequence"]))
+                            not self._pending[key]["priority"], key == previous_request,
+                            self._pending[key]["sequence"]))
                         job = self._pending.pop(key)
                         previous_request = key
                         busy = True

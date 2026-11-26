@@ -35,6 +35,12 @@ ipath:
   arrive_threshold: 0.05
   close_threshold: 0.05
   arrive_index_threshold: 3
+  goal_xy_tolerance: 0.10
+  yaw_arrive_threshold: 0.05
+  terminal_handover_distance: 0.50
+  terminal_heading_tolerance: 0.17453292519943295
+  terminal_bearing_tolerance: 0.2617993877991494
+  terminal_progress_timeout: 3.0
 
 pan:
   iter_num: 3

@@ -5,11 +5,13 @@
 #define NAVIGATION_NEUPAN_BRIDGE__GUARD_AWARE_PROGRESS_CHECKER_HPP_
 
 #include <mutex>
+#include <optional>
 #include <string>
 
 #include "geometry_msgs/msg/pose2_d.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "nav2_core/progress_checker.hpp"
+#include "nav_msgs/msg/path.hpp"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
 #include "std_msgs/msg/string.hpp"
@@ -62,12 +64,19 @@ private:
   static geometry_msgs::msg::Pose2D toPose2D(const geometry_msgs::msg::PoseStamped & pose);
   static double normalizeAngle(double angle);
   bool movedEnough(const geometry_msgs::msg::Pose2D & pose) const;
+  std::optional<bool> advancedOnRoute(const geometry_msgs::msg::PoseStamped & pose);
   void resetBaseline(const geometry_msgs::msg::Pose2D & pose, const rclcpp::Time & now);
 
   rclcpp::Clock::SharedPtr clock_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr guard_status_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr neupan_semantics_sub_;
+  rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr route_sub_;
   mutable std::mutex mutex_;
+  nav_msgs::msg::Path route_;
+  bool route_replaced_{true};
+  std::optional<double> best_arc_;
+  std::optional<double> best_turn_error_;
+  std::optional<double> turn_target_;
   GuardStatus guard_status_;
   NeupanInfeasibility neupan_infeasibility_;
   NeupanWait neupan_wait_;

@@ -2,6 +2,7 @@
 import json
 import math
 from pathlib import Path
+from types import SimpleNamespace
 import time
 
 import numpy as np
@@ -10,7 +11,9 @@ from neupan.dynamic_geometry import DynamicGeometry
 from r1_neupan_integration.arm_geometry_snapshot import ArmGeometrySnapshot
 from r1_neupan_integration.n1_16_bridge import ProductionWholeCoreClient
 from r1_neupan_integration.obstacle_scene import assemble_scene
-from r1_neupan_integration.terminal_approach import observed_approach
+from r1_neupan_integration.terminal_approach import (
+    TerminalProgress, admissible_pose, observed_approach,
+)
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -70,6 +73,27 @@ def test_terminal_requires_coverage_in_the_approach_and_rotation_sectors():
     assert not observed_approach(state, goal, scan, low, .27, .05)
 
 
+def test_approach_admission_and_progress_use_measured_pose():
+    config = SimpleNamespace(
+        goal_xy_tolerance=.10, terminal_handover_distance=.50,
+        terminal_heading_tolerance=math.radians(10), terminal_bearing_tolerance=math.radians(15),
+        close_threshold=.05, yaw_arrive_threshold=.05, terminal_progress_timeout=3.)
+    state = np.zeros((3, 1))
+    goal = np.array([[.49], [0.], [0.]])
+    assert admissible_pose(config, state, goal)
+    for position, angle in [((.51, 0.), 0.), ((-.40, 0.), 0.), ((.35, .20), 0.),
+                            ((.49, 0.), math.radians(11.))]:
+        assert not admissible_pose(config, state, np.array([*position, angle])[:, None])
+    assert admissible_pose(config, state, np.array([[.08], [0.], [math.pi]]))
+
+    progress = TerminalProgress(config, state, goal, 100.)
+    assert not progress.exhausted(np.array([[.04], [0.], [0.]]), goal, 102.)
+    # Returning to a previous pose and turning in alternating directions
+    # cannot extend the deadline away from the goal.
+    assert not progress.exhausted(np.array([[.01], [0.], [.08]]), goal, 104.)
+    assert progress.exhausted(np.array([[.04], [0.], [-.08]]), goal, 105.1)
+
+
 def test_worker_retains_momentum_and_restarts_terminal_state_for_a_new_attempt(tmp_path):
     model, payload = body_model()
     checkpoint = ROOT/'packages/r1_neupan_integration/config/models/dune_model_5000.pth'
@@ -78,7 +102,7 @@ def test_worker_retains_momentum_and_restarts_terminal_state_for_a_new_attempt(t
         torch_intraop=1, torch_interop=1, warmup_count=0, timeout_sec=8.)
     state = np.zeros((3, 1))
     points = np.array([[1.8, 1.8, -1.8, -1.8], [1.8, -1.8, -1.8, 1.8]])
-    x = np.linspace(-.15, .65, 17)
+    x = np.linspace(-.15, .45, 17)
     global_path = np.vstack((x, np.zeros_like(x), np.zeros_like(x), np.ones_like(x)))
     goal = global_path[:3, -1:]
     sequence = 0
@@ -111,6 +135,13 @@ def test_worker_retains_momentum_and_restarts_terminal_state_for_a_new_attempt(t
         revised[1, :-1] = .7
         third, info = solve(revised, 2, 'moving', False, second)
         assert info['terminal_approach'] and third[0, 0] > .15, (third, info)
+
+        state[0, 0] = -.16
+        _, info = solve(revised, 2, 'moving', True, second)
+        assert info['terminal_approach']
+        _, info = solve(revised, 2, 'moving', True, second)
+        assert info['terminal_fallback'] and not info['terminal_approach']
+        state[:] = 0.
 
         still = np.zeros((2, 1))
         direct = np.vstack((np.repeat(goal, 2, axis=1), np.ones((1, 2))))
