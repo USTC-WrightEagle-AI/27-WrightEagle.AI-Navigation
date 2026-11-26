@@ -19,6 +19,7 @@ class LatestArmObstacleScenes:
         self._stopped=False
         self._pending = {kind: deque(maxlen=3) for kind in ("front", "rear")}
         self._on_ready = on_ready
+        self._preferred_stamps = None
         self._results={}
         self._history = {kind: deque(maxlen=8) for kind in ("front", "rear")}
         self._errors={}
@@ -37,6 +38,17 @@ class LatestArmObstacleScenes:
             self._pending[kind].append((self._sequence,message,received,time.monotonic()))
         self._wake.set()
         return True
+
+    def prioritize(self, source_stamps):
+        stamps = tuple(int(stamp) for stamp in source_stamps)
+        with self._lock:
+            if self._stopped or (self._preferred_stamps is not None and
+                    min(stamps) < min(self._preferred_stamps)):
+                return
+            if stamps == self._preferred_stamps:
+                return
+            self._preferred_stamps = stamps
+        self._wake.set()
 
     def snapshot(self, source_stamps=None, *, exact=False, share_points=False):
         with self._lock:
@@ -87,25 +99,32 @@ class LatestArmObstacleScenes:
                     pending[kind] = (retries[kind] + list(queue))[-queue.maxlen:]
                     queue.clear()
                     retries[kind].clear()
-            for kind, work in pending.items():
-                for sample in work:
-                    sequence, message, received, queued = sample
-                    try:
-                        item = self._project(kind, sequence, message, received)
-                    except Exception as exc:
-                        with self._lock:
-                            self._errors[kind] = type(exc).__name__ + ":" + str(exc)
-                        # A lookup can miss the last point's TF temporarily.
-                        # Keep the original reception time and bound the work.
-                        if not isinstance(exc, (ValueError, TypeError, OverflowError)) and time.monotonic() - queued < .10:
-                            retries[kind].append(sample)
-                        continue
+                preferred = dict(zip(self._pending, self._preferred_stamps or ()))
+            work = [(kind, sample) for kind, queue in pending.items() for sample in queue]
+            def priority(item):
+                kind, sample = item
+                stamp = sample[1].header.stamp
+                ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+                return ns != preferred.get(kind), -sample[0]
+
+            for kind, sample in sorted(work, key=priority):
+                sequence, message, received, queued = sample
+                try:
+                    item = self._project(kind, sequence, message, received)
+                except Exception as exc:
                     with self._lock:
-                        old = self._results.get(kind)
-                        if any(record["stamp_ns"] == item["stamp_ns"] for record in self._history[kind]):
-                            continue
-                        self._history[kind].append(item)
-                        if old is None or item["stamp_ns"] > old["stamp_ns"]:
-                            self._results[kind] = item
-                    if self._on_ready is not None:
-                        self._on_ready()
+                        self._errors[kind] = type(exc).__name__ + ":" + str(exc)
+                    # A lookup can miss the last point's TF temporarily.
+                    # Keep the original reception time and bound the work.
+                    if not isinstance(exc, (ValueError, TypeError, OverflowError)) and time.monotonic() - queued < .10:
+                        retries[kind].append(sample)
+                    continue
+                with self._lock:
+                    old = self._results.get(kind)
+                    if any(record["stamp_ns"] == item["stamp_ns"] for record in self._history[kind]):
+                        continue
+                    self._history[kind].append(item)
+                    if old is None or item["stamp_ns"] > old["stamp_ns"]:
+                        self._results[kind] = item
+                if self._on_ready is not None:
+                    self._on_ready()

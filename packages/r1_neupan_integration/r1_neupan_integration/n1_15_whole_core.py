@@ -800,8 +800,7 @@ def _probe_route(planner, matrix, state, points, measured, heights, scope):
 
     previous = _planner_exact_state(planner)
     try:
-        # The active solve has already returned its info dictionary. Keep
-        # preview mutations from changing the command and horizon we publish.
+        # Keep each proposal independent of the previous preview state.
         planner.info = dict(planner.info)
         _set_path(planner, _resolve_route_gears(matrix), resolved=True)
         planner.reset()
@@ -1086,7 +1085,6 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
         terminal_path = None
         terminal_turning = False
         regular_arrival_threshold = planner.ipath.arrive_threshold
-        route_preview_retry_at = 0.
         sequence = 0
         while True:
             raw_request = conn.recv_bytes()
@@ -1302,7 +1300,6 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             observed_state = request.get("terminal_state")
             observed_state = state if observed_state is None else _unpack_array(observed_state)
             direct_goal_only = False
-            preview_ready = None
             try:
                 if terminal_observed is not None:
                     from .terminal_approach import (
@@ -1390,7 +1387,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             solve_state, points,
                             measured_velocity=measured_velocity,
                             point_heights=point_heights, point_scope=point_scope,
-                            **({"terminal_controls": staged} if staged is not None else {}),
+                            terminal_controls=staged, search_deadline=request.get("search_deadline"),
                         )
                     if previous is not None:
                         if admissible_result(planner, solve_state, points, point_heights,
@@ -1407,7 +1404,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                                 retry_global_first = True
                                 action, info = planner(
                                     state, points, measured_velocity=measured_velocity,
-                                    point_heights=point_heights, point_scope=point_scope)
+                                    point_heights=point_heights, point_scope=point_scope,
+                                    search_deadline=request.get("search_deadline"))
                             else:
                                 terminal_deferred = True
                                 action = np.zeros((2, 1))
@@ -1425,19 +1423,6 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     status = "recoverable_solver_failure"
                     solver_failure = {k: ecos_outcome.info[k] for k in ("exitFlag", "pres", "dres", "gap", "iter")}
                     _reset_planner_state(planner)
-            route_preview = request.get("route_preview")
-            if (route_preview is not None and measured_velocity is not None
-                    and not terminal_committed and status == "return-success"
-                    and core_started_monotonic >= route_preview_retry_at):
-                route_preview_retry_at = core_started_monotonic + max(planner.dt * 2., .5)
-                preview_id, preview_matrix = route_preview
-                try:
-                    if _probe_route(planner, _unpack_array(preview_matrix), state, points,
-                                    measured_velocity, point_heights, point_scope):
-                        preview_ready = preview_id
-                except (ValueError, RuntimeError):
-                    # A failed alternative must leave the active result usable.
-                    pass
             core_wall_finished = time.perf_counter_ns()
             core_cpu_finished = time.process_time_ns()
             core_finished_monotonic = time.monotonic()
@@ -1468,8 +1453,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     "stop_reason": str(info.get("stop_reason", "none")),
                     "terminal_approach": terminal_committed,
                     "terminal_preview_deferred": terminal_deferred,
+                    "candidate_search_deferred": bool(info.get("candidate_search_deferred", False)),
                     "terminal_fallback": terminal_abandoned,
-                    "validated_route_preview": preview_ready,
                     "dynamic_input_points": int(getattr(planner, "info", {}).get("dynamic_input_points", 0)),
                     "dynamic_selected_points": int(getattr(planner, "info", {}).get("dynamic_selected_points", 0)),
                     "avoidance_side": int(getattr(planner, "info", {}).get("avoidance_side", 0)),

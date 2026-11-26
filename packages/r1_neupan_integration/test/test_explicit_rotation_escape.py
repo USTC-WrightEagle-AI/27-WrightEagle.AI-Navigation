@@ -3,7 +3,7 @@ import numpy as np
 from test_neupan_avoidance import planner
 
 
-def test_blocked_turn_retreats_then_pivots_without_overlap():
+def _turn_at_corner():
     core = planner()
     core.set_dynamic_geometry([
         [[-.34, -.265], [.34, -.265], [.34, .265], [-.34, .265]],
@@ -14,6 +14,11 @@ def test_blocked_turn_retreats_then_pivots_without_overlap():
         np.array([[0.], [0.], [np.pi / 2], [1.]]),
         *[np.array([[0.], [y], [np.pi / 2], [1.]]) for y in np.linspace(.1, 1., 10)],
     ])
+    return core
+
+
+def test_blocked_turn_retreats_then_pivots_without_overlap():
+    core = _turn_at_corner()
     obstacle = np.array([[.56], [.33]])
     state, measured = np.zeros((3, 1)), np.zeros((2, 1))
     modes, actions = [], []
@@ -41,3 +46,18 @@ def test_blocked_turn_retreats_then_pivots_without_overlap():
     action, info = core(state, obstacle, measured_velocity=measured)
     assert not info["stop"] and core.ipath.point_index >= 1
     assert action[0, 0] > .025
+
+def test_a_clear_observation_does_not_discard_the_active_turn_escape():
+    core = _turn_at_corner()
+    state, still = np.zeros((3, 1)), np.zeros((2, 1))
+    obstacle = np.array([[.56], [.33]])
+    control, info = core(state, obstacle, measured_velocity=still)
+    assert not info["stop"] and control[0, 0] < 0.
+    retained = core._explicit_escape_preference
+    assert retained is not None
+    _, info = core(state, np.array([[5.], [5.]]), measured_velocity=control)
+    assert not info["stop"]
+    assert core._explicit_escape_preference == retained
+    control, info = core(state, obstacle, measured_velocity=control)
+    assert not info["stop"] and control[0, 0] < 0.
+    assert core._explicit_escape_preference == retained

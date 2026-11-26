@@ -5,6 +5,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+import numpy as np
 from unittest.mock import Mock
 
 from r1_neupan_integration.n1_16_node import ContinuationPlan, N116Node
@@ -52,6 +53,37 @@ class Producer(unittest.TestCase):
         self.node._continuation_tick()
         return [json.loads(call.args[0].data)
                 for call in self.node._continuation_pub.publish.call_args_list]
+
+    def test_worker_completion_publishes_without_waiting_for_scene_timer(self):
+        self.node._continuation_result_ready(dict(self.event(2, 1), request_id=1))
+        self.node._continuation_result_ready(dict(self.event(2, 1), request_id=1))
+        self.node._continuation_result_ready(dict(self.event(3, 2), request_id=999))
+        message, = self.node._continuation_pub.publish.call_args_list
+        self.assertEqual(json.loads(message.args[0].data)["scan_counter"], 2)
+
+    def test_late_exact_sources_upgrade_the_same_scan(self):
+        node = self.node
+        node._uses_fused_origins = True
+        node._bound_fused_origins = (-1, None)
+        node._last_accepted_scan_stamp_ns = 100
+        node.latest_scan_receive_monotonic = self.now - .1
+        node.latest_scan_ranges = np.array([.7], dtype=np.float32)
+        node.latest_scan_beam_indices = np.array([0])
+        word = (int(node.latest_scan_ranges.view(np.uint32)[0]) << 32) | 3
+        node._fused_origins = {100: [100, 105, 100, word]}
+        exact_front, exact_rear = {"stamp_ns": 105}, {"stamp_ns": 100}
+        latest_rear = {"stamp_ns": 110}
+        node._arm_obstacle_scenes = Mock()
+        node._arm_obstacle_scenes.snapshot.side_effect = [
+            {"front": exact_front},
+            {"front": exact_front, "rear": latest_rear},
+            {"front": exact_front, "rear": exact_rear},
+        ]
+        first = node._origins_for_processed_scan(5)
+        self.assertIs(first[1]["rear"], latest_rear)
+        second = node._origins_for_processed_scan(5)
+        self.assertIs(second[1]["rear"], exact_rear)
+        self.assertIs(node._origins_for_processed_scan(5), second)
 
     def test_completed_scene_survives_queue_but_expires(self):
         proofs = self.published({1: self.event(2, 1)})

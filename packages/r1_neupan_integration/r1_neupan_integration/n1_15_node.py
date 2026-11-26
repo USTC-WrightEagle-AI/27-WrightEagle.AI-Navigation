@@ -569,6 +569,7 @@ class N115Node(Node):
         rear_retained_count = 0
         nearest_rear_xy = None
         local_scan_snapshot = None
+        scan_base_pose = None
         nearest_distance = None
         nearest_xy = None
         nearest_environment_distance = None
@@ -687,6 +688,8 @@ class N115Node(Node):
                     rclpy.time.Time(nanoseconds=stamp_ns),
                     timeout=Duration(seconds=0.05))
                 tf_lookup_ms += (time.perf_counter() - scan_tf_started) * 1000.0
+                from .obstacle_cloud import transform_matrix
+                scan_base_pose = transform_matrix(scan_tf.transform)
                 scan_yaw = quat_to_yaw(scan_tf.transform.rotation)
                 scan_xy = np.asarray([[float(scan_tf.transform.translation.x)],
                                       [float(scan_tf.transform.translation.y)]])
@@ -705,6 +708,7 @@ class N115Node(Node):
             self.obstacle_points = None if points is None else points.copy()
             self.raw_environment_points = None if raw_points is None else raw_points.copy()
             self.latest_local_scan_points = local_scan_snapshot
+            self.latest_scan_base_pose = scan_base_pose
             self.latest_local_scan_counter = accepted_counter
             self.latest_scan_beam_indices = source_beam_indices
             self.processed_scan_counter = accepted_counter

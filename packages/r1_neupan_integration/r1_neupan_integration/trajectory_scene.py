@@ -22,7 +22,8 @@ def project_scan_to_map(local_points, scan_pose, current_pose):
 
 
 def make_time_aligned_scene(local_points, scan_stamp_sec, scan_received_monotonic,
-                            ros_now_sec, monotonic_now, input_timeout, lookup_pose):
+                            ros_now_sec, monotonic_now, input_timeout, lookup_pose, *,
+                            world_points=None):
     """Build a scene only with a matching scan-time TF and a fresh current TF.
 
     lookup_pose(stamp) returns (x,y,yaw,tf_stamp_sec); None requests latest.
@@ -37,18 +38,21 @@ def make_time_aligned_scene(local_points, scan_stamp_sec, scan_received_monotoni
             ros_now_sec<scan_stamp_sec or ros_now_sec-scan_stamp_sec>input_timeout):
         return None
     try:
-        scan_tf=lookup_pose(scan_stamp_sec)
-        current_tf=lookup_pose(None)
-        a=np.asarray(scan_tf,dtype=np.float64).reshape(-1)
-        b=np.asarray(current_tf,dtype=np.float64).reshape(-1)
-        if a.shape!=(4,) or b.shape!=(4,) or not np.isfinite(a).all() or not np.isfinite(b).all():
+        b = np.asarray(lookup_pose(None), dtype=np.float64).reshape(-1)
+        if (b.shape != (4,) or not np.isfinite(b).all() or b[3] <= 0 or
+                b[3] > ros_now_sec or ros_now_sec - b[3] > input_timeout):
             return None
-        # The timestamped lookup must describe the scan instant; the latest
-        # transform must still be fresh rather than merely newly retrieved.
-        tf_time_tolerance=1e-6
-        if abs(a[3]-scan_stamp_sec)>tf_time_tolerance or b[3]<=0 or b[3]>ros_now_sec or ros_now_sec-b[3]>input_timeout:
-            return None
-        current,points=project_scan_to_map(local_points,a[:3],b[:3])
+        if world_points is None:
+            a = np.asarray(lookup_pose(scan_stamp_sec), dtype=np.float64).reshape(-1)
+            if a.shape != (4,) or not np.isfinite(a).all() or abs(a[3] - scan_stamp_sec) > 1e-6:
+                return None
+            current, points = project_scan_to_map(local_points, a[:3], b[:3])
+        else:
+            # A scan-time transform was already verified by the scan handler.
+            points = np.asarray(world_points, dtype=np.float64)
+            if points.ndim != 2 or points.shape[0] != 2 or not np.isfinite(points).all():
+                return None
+            current = b[:3].reshape(3, 1).copy()
         # Convert the TF header age into the same monotonic clock without ever
         # making the pose look newer than its actual transform timestamp.
         pose_time=monotonic_now-(ros_now_sec-b[3])

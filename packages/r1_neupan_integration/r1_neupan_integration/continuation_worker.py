@@ -84,7 +84,7 @@ def _run(conn, config_path, checkpoint_path):
 class ContinuationWorker:
     """One validator process, with at most one pending scene per scheduled plan."""
 
-    def __init__(self, config_path, checkpoint_path):
+    def __init__(self, config_path, checkpoint_path, on_result=None):
         ctx = mp.get_context("spawn")
         self._parent, child = ctx.Pipe()
         self._process = ctx.Process(
@@ -101,6 +101,7 @@ class ContinuationWorker:
         self._closed = False
         self._ready = False
         self._failure = None
+        self._on_result = on_result
         self._thread = threading.Thread(target=self._io, daemon=True)
         self._thread.start()
 
@@ -169,6 +170,7 @@ class ContinuationWorker:
             while not self._closed:
                 if self._parent.poll(.01):
                     message = self._parent.recv()
+                    notify = False
                     with self._lock:
                         kind = message.get("type")
                         if kind == "ready":
@@ -191,6 +193,9 @@ class ContinuationWorker:
                                     if (message.get("outcome") in ("obstacle_conflict", "validated") or
                                             request_id not in self._events):
                                         self._events[request_id] = message
+                                        notify = True
+                    if notify and self._on_result is not None:
+                        self._on_result(message)
                 if not self._process.is_alive():
                     with self._lock:
                         self._failure = self._failure or "continuation_worker_exited"

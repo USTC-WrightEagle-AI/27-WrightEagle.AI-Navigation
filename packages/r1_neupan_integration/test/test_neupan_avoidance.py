@@ -612,3 +612,22 @@ def test_retreat_is_not_progress_if_it_leads_back_to_the_same_wall():
     candidate = {'result': (None, controls, None)}
     assert core._checked_route_retreat(
         candidate, state, 1, tangent, end, .7, np.zeros((2, 1)), scene, baseline) is None
+
+
+def test_elapsed_search_budget_returns_first_checked_trial_and_defers_alternatives():
+    core = planner()
+    core.set_dynamic_geometry([])
+    state = np.zeros((3, 1))
+    still = np.zeros((2, 1))
+    wall = np.vstack((np.full(21, .45), np.linspace(-.7, .7, 21)))
+    action, info = core(state, wall, measured_velocity=still, search_deadline=0.)
+    assert len(info["avoidance_candidates"]) == 1
+    # A wall that closes this first hypothesis must not become a wider
+    # multi-candidate search on the old scan.
+    assert info["candidate_search_deferred"]
+    assert np.linalg.norm(action) < .015
+    before = core.candidate_search_cursor
+    _, info = core(state, wall, measured_velocity=still, search_deadline=0.)
+    assert len(info["avoidance_candidates"]) == 1
+    assert info["avoidance_candidates"][0]["seed_mode"] is not None
+    assert core.candidate_search_cursor > before

@@ -18,6 +18,7 @@ You should have received a copy of the GNU General Public License
 along with NeuPAN planner. If not, see <https://www.gnu.org/licenses/>.
 '''
 
+import time
 import yaml
 import torch
 from neupan.robot import robot
@@ -153,7 +154,7 @@ class neupan(torch.nn.Module):
     @time_it("neupan forward")
     def forward(self, state, points, velocities=None,
                 measured_velocity=None, point_heights=None, point_scope=None,
-                terminal_controls=None):
+                terminal_controls=None, search_deadline=None):
         """
         state: current state of the robot, matrix (3, 1), x, y, theta
         points: current input obstacle point positions, matrix (2, N), N is the number of obstacle points.
@@ -170,6 +171,7 @@ class neupan(torch.nn.Module):
             if points is None or point_scope.shape != (points.shape[1],) or np.any(point_scope > 2):
                 raise ValueError("point scopes must match obstacle points")
         self.info["stop_reason"] = "none"
+        retry_search = self.info.pop("candidate_search_deferred", False)
         self.info.pop("avoidance_candidates", None)
         self.info.pop("avoidance_side", None)
         self.info.pop("candidate_infeasible", None)
@@ -222,9 +224,11 @@ class neupan(torch.nn.Module):
                         self.info["explicit_rotation_candidate"]["seed_mode"] = "heading"
                         self.preferred_avoidance_side = int(np.sign(heading_delta))
                         self.preferred_avoidance_mode = "heading"
-            elif direct is not None:
-                self._explicit_escape_preference = None
-            else:
+            elif direct is None:
+                # Retain the chosen escape until this turn knot is consumed.
+                # A clear scan can resume the turn while braking from the
+                # actual velocity. If it is blocked again, test the same
+                # escape first with the new geometry.
                 direct = self._explicit_rotation_escape(
                     state, explicit[1], full_points, full_velocities, measured_velocity,
                     full_heights, full_scope)
@@ -289,7 +293,9 @@ class neupan(torch.nn.Module):
             opt_state_tensor, opt_vel_tensor, opt_distance_tensor = self._solve_candidates(
                 state, nom_input_np, points, velocities, measured_velocity, point_heights, point_scope,
                 full_points, full_heights, full_scope, heading_delta=heading_delta,
-                ordinary_translation=(explicit is None), full_velocities=full_velocities, point_indices=point_indices)
+                ordinary_translation=(explicit is None), full_velocities=full_velocities,
+                point_indices=point_indices, search_deadline=search_deadline,
+                retry_search=retry_search)
             if escape_diagnostics:
                 self.info['avoidance_candidates'][1:1] = escape_diagnostics
         else:
@@ -754,7 +760,6 @@ class neupan(torch.nn.Module):
 
         self.info["avoidance_candidates"] = diagnostics
         if not candidates:
-            self._explicit_escape_preference = None
             return None
         viable = [candidate for candidate in candidates if candidate[0]]
         if viable:
@@ -1141,33 +1146,36 @@ class neupan(torch.nn.Module):
 
     def _solve_candidates(self, state, nominal, points, velocities, measured_velocity, point_heights=None,
                           point_scope=None, full_points=None, full_heights=None, full_scope=None,
-                          heading_delta=None, ordinary_translation=True, full_velocities=None, point_indices=None):
+                          heading_delta=None, ordinary_translation=True, full_velocities=None,
+                          point_indices=None, search_deadline=None, retry_search=False):
         from diffcp.cone_program import SolverError
         nom_s, nom_u, ref_s, ref_us = nominal
         measured = None if measured_velocity is None else np_to_tensor(measured_velocity)
         obstacle = None if points is None or points.shape[1] == 0 else np_to_tensor(points)
         velocity = None if velocities is None else np_to_tensor(velocities)
-        ref_dist = (self._candidate_distances(ref_s, points, velocities, point_heights=point_heights, point_scope=point_scope)
-                    if obstacle is not None else np.empty((0, 0)))
         d_max = float(self.pan.nrmp_layer.d_max.detach().cpu().item())
         desired = float(self.pan.nrmp_layer.d_min.detach().cpu().item())
         moving_ref = ref_us[np.abs(ref_us) > 1e-6]
         route_mode = ordinary_translation and heading_delta is None and moving_ref.size > 0
         route_sign = int(np.sign(moving_ref[0])) if route_mode else 0
-        observed_ref_dist = ref_dist
+        articulated = getattr(self.pan, "dynamic_geometry", None) is not None
+        reference_clearance = None
         if route_mode and full_points is not None:
             checked = self._sweep_distances(
                 ref_s, full_points, full_velocities, full_heights, full_scope,
                 np.arange(ref_s.shape[1]) * self.dt, padding=d_max)
-            observed_ref_dist = np.empty((0, 0)) if checked is None else checked
-        reference_clearance = (float(np.min(observed_ref_dist)) if observed_ref_dist.size else float("inf"))
-        if (route_mode and full_points is not None and reference_clearance >= desired
-                and getattr(self.pan, "dynamic_geometry", None) is not None):
-            tracking = self._track_clear_route(
-                state, nominal, measured_velocity,
-                (full_points, full_velocities, full_heights, full_scope), desired, d_max)
-            if tracking is not None:
-                return tracking
+            reference_clearance = float(np.min(checked)) if checked is not None and checked.size else float("inf")
+            if reference_clearance >= desired and articulated:
+                tracking = self._track_clear_route(
+                    state, nominal, measured_velocity,
+                    (full_points, full_velocities, full_heights, full_scope), desired, d_max)
+                if tracking is not None:
+                    return tracking
+        ref_dist = (self._candidate_distances(ref_s, points, velocities,
+                    point_heights=point_heights, point_scope=point_scope)
+                    if obstacle is not None else np.empty((0, 0)))
+        if reference_clearance is None:
+            reference_clearance = float(np.min(ref_dist)) if ref_dist.size else float("inf")
         route_blocked = reference_clearance < -1e-6
         explore = reference_clearance < d_max
         observed_v = 0.0 if measured_velocity is None else float(np.asarray(measured_velocity).reshape(-1)[0])
@@ -1198,7 +1206,6 @@ class neupan(torch.nn.Module):
         initial_mode = "reverse" if reverse_first else "forward"
         if previous_side in (-1, 1) and self.preferred_avoidance_mode in ("forward", "reverse", "turn", "retreat"):
             initial_mode = self.preferred_avoidance_mode
-        articulated = getattr(self.pan, "dynamic_geometry", None) is not None
         initial_seeds = []
         if explore:
             # Prepare both longitudinal directions; solve them only as needed.
@@ -1305,7 +1312,24 @@ class neupan(torch.nn.Module):
         try_opposite_heading = (obstacle is not None and heading_delta is not None
                                 and abs(heading_delta) >= np.pi - 0.1)
         heading_goal = None if heading_delta is None else float(state[2, 0]) + heading_delta
+        if retry_search and search_deadline is not None and explore and cached_route is None:
+            # A previous scan used its budget before finding an advance.
+            # Test a different hypothesis first on this new observation.
+            alternatives = list(dict.fromkeys(initial_seeds + fallbacks))
+            if alternatives:
+                seed = alternatives[self.candidate_search_cursor % len(alternatives)]
+                enqueue(*seed)
+                if queue[-1][:2] == seed:
+                    queue.insert(0, queue.pop())
+                initial_seeds = [entry for entry in initial_seeds if entry != seed]
+        budget_cut = False
+        previous_trial_sec = 0.
         while index < len(queue):
+            trial_started = time.monotonic()
+            if (candidates and search_deadline is not None and
+                    trial_started + previous_trial_sec >= search_deadline):
+                budget_cut = True
+                break
             side, mode, seed_s, seed_u, seed_ref, seed_speed = queue[index]
             index += 1
             result_candidate = None
@@ -1369,6 +1393,7 @@ class neupan(torch.nn.Module):
                         candidates.append(result_candidate)
             except SolverError as error:
                 last_error = error
+            previous_trial_sec = time.monotonic() - trial_started
             if mode == "heading" and try_opposite_heading:
                 # Near a half turn, both directions approach the same yaw.
                 # Try the other only if the first cannot make progress.
@@ -1583,7 +1608,9 @@ class neupan(torch.nn.Module):
             self.preferred_avoidance_side = 0
             self.preferred_avoidance_mode = None
         self.info["candidate_infeasible"] = not bool(nonoverlap)
-        if explore and not progressing:
+        self.info["candidate_search_deferred"] = budget_cut and (
+            not nonoverlap or best["first_effort"] <= 0.05)
+        if self.info["candidate_search_deferred"] or (explore and not progressing):
             self.candidate_search_cursor += 1
         else:
             self.candidate_search_cursor = 0
