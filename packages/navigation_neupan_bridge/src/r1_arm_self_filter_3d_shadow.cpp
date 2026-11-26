@@ -33,6 +33,7 @@
 #include <nlohmann/json.hpp>
 #include "navigation_neupan_bridge/arm_mesh_resources.hpp"
 #include "navigation_neupan_bridge/mesh_surface_query.hpp"
+#include "navigation_neupan_bridge/base_volume_filter.hpp"
 #include "navigation_neupan_bridge/joint_echo_region.hpp"
 #include "navigation_neupan_bridge/sensor_time_bins.hpp"
 
@@ -130,6 +131,11 @@ public:
       Eigen::AlignedBox3d bounds;
       for (const auto & vertex : vertices) {bounds.extend(vertex);}
       meshes_.push_back({resource.frame, std::move(geometry), bounds});
+    }
+    const auto base_volume_model = declare_parameter<std::string>("base_volume_model_file", "");
+    const double base_volume_padding = declare_parameter<double>("base_volume_padding_m", 0.);
+    if (!base_volume_model.empty()) {
+      loadBaseVolume(base_volume_model, base_volume_padding);
     }
     if (joint_echo_padding_m_ > 0.) {
       const auto mesh_index = [this](const std::string & frame) {
@@ -319,6 +325,55 @@ private:
     }
     return valid>0;
   }
+  void loadBaseVolume(const std::string & filename, double padding)
+  {
+    const auto base = std::find_if(meshes_.begin(), meshes_.end(),
+      [](const MeshEntry & mesh) {return mesh.frame == "base_link";});
+    if (base == meshes_.end()) {throw std::invalid_argument("missing_base_volume_pose");}
+    std::ifstream stream(filename);
+    nlohmann::json model;
+    if (!stream || !(stream >> model) || model.value("schema", "") != "r1_body_height_v1" ||
+      !model.at("base_sections").is_array() || model.at("base_sections").empty())
+    {
+      throw std::invalid_argument("invalid_base_volume_model:" + filename);
+    }
+    const auto flatten = [](const nlohmann::json & rows) {
+      std::vector<double> xy;
+      if (!rows.is_array()) {throw std::invalid_argument("invalid_base_volume_polygon");}
+      for (const auto & row : rows) {
+        if (!row.is_array() || row.size() != 2) {
+          throw std::invalid_argument("invalid_base_volume_vertex");
+        }
+        xy.push_back(row[0].get<double>());
+        xy.push_back(row[1].get<double>());
+      }
+      return xy;
+    };
+    const auto & heights = model.at("chassis_z_m");
+    if (!heights.is_array() || heights.size() != 2) {
+      throw std::invalid_argument("invalid_base_volume_heights");
+    }
+    base_volume_.emplace_back(flatten(model.at("chassis_xy_m")),
+      heights[0].get<double>(), heights[1].get<double>(), padding);
+    for (const auto & section : model.at("base_sections")) {
+      base_volume_.emplace_back(flatten(section.at("polygon_xy")),
+        section.at("z_min").get<double>(), section.at("z_max").get<double>(), padding);
+    }
+    base_mesh_index_ = static_cast<std::size_t>(base - meshes_.begin());
+    RCLCPP_INFO(get_logger(), "loaded %zu base volume slices with %.3f m padding",
+      base_volume_.size(), padding);
+  }
+
+  bool insideBaseVolume(const fcl::Vector3d & point, const Poses & poses) const
+  {
+    if (!base_mesh_index_ || !poses[*base_mesh_index_]) {return false;}
+    const fcl::Vector3d position = *poses[*base_mesh_index_] * point;
+    return std::any_of(base_volume_.begin(), base_volume_.end(),
+      [&position](const BaseVolumeSlice & slice) {
+        return slice.contains(position.x(), position.y(), position.z());
+      });
+  }
+
   std::vector<JointEchoRegion> jointRegions(const Poses & poses) const
   {
     std::vector<JointEchoRegion> regions;
@@ -380,7 +435,8 @@ private:
     std_msgs::msg::String m;
     m.data=nlohmann::json{{"schema","r1_self_filter_3d_shadow_v1"},
       {"sensor",sensor},{"state",state},{"reason",reason},{"input_points",input},
-      {"filtered_points",removed},{"removed_by_mesh",removed_by_mesh_},{"removed_sample",removed_sample_},{"processing_ms",ms},{"queue_age_sec",age},
+      {"filtered_points",removed},{"filtered_base_volume_points",filtered_base_volume_points_},
+      {"removed_by_mesh",removed_by_mesh_},{"removed_sample",removed_sample_},{"processing_ms",ms},{"queue_age_sec",age},
       {"dropped_frames",dropped},{"output_published",published},
       {"input_stamp_ns",input_stamp},{"output_stamp_ns",output_stamp},
       {"max_pose_time_error_sec",pose_error},{"mesh_parts",meshes_.size()},{"closed_meshes",closed_meshes_},
@@ -451,24 +507,30 @@ private:
       const auto bin=*sensorTimeBin(start,stamp,bin_ns_,span_ns_);
       std::string matched_frame;
       const auto & regions = joint_regions.at(bin.index);
+      const auto & mesh_poses = poses.at(bin.index);
       const fcl::Vector3d point(x, y, z);
-      const auto region = std::find_if(regions.begin(), regions.end(),
+      const bool base_echo = insideBaseVolume(point, mesh_poses);
+      const auto region = base_echo ? regions.end() : std::find_if(regions.begin(), regions.end(),
         [&point](const JointEchoRegion & candidate) {return candidate.contains(point);});
       const bool joint_echo = region != regions.end();
-      if (joint_echo) {
+      if (base_echo) {
+        matched_frame = "base_link";
+        ++filtered_base_volume_points_;
+        ++removed_by_mesh_[matched_frame];
+      } else if (joint_echo) {
         matched_frame = meshes_[region->link].frame;
         ++removed_by_mesh_[matched_frame];
       }
-      const bool mesh_echo = !joint_echo && nearAnySurface(point, poses.at(bin.index), matched_frame);
-      const bool calibrated_echo = !joint_echo && !mesh_echo &&
-        nearConfirmedEcho(point, poses.at(bin.index), input.header.frame_id, matched_frame);
-      if (joint_echo || mesh_echo || calibrated_echo) {
+      const bool mesh_echo = !base_echo && !joint_echo && nearAnySurface(point, mesh_poses, matched_frame);
+      const bool calibrated_echo = !base_echo && !joint_echo && !mesh_echo &&
+        nearConfirmedEcho(point, mesh_poses, input.header.frame_id, matched_frame);
+      if (base_echo || joint_echo || mesh_echo || calibrated_echo) {
         if (removed_sample_.size()<64) {
           removed_sample_.push_back({{"index",static_cast<std::size_t>(row)*output.width+col},
             {"xyz_sensor",{x,y,z}},{"point_stamp_ns",stamp},
             {"pose_stamp_ns",bin.representative_ns},
-            {"reason", joint_echo ? "joint_echo_region" :
-              (calibrated_echo ? "confirmed_link_echo" : "robot_mesh")},
+            {"reason", base_echo ? "base_volume" : (joint_echo ? "joint_echo_region" :
+              (calibrated_echo ? "confirmed_link_echo" : "robot_mesh"))},
             {"mesh_frame",matched_frame}});
           if (joint_echo) {
             removed_sample_.back()["joint_frame"] = meshes_[region->joint].frame;
@@ -537,6 +599,7 @@ private:
     std::uint64_t lost;
     {std::lock_guard<std::mutex> lock(mutex_);if(queue.empty())return;item=queue.front();lost=drops;}
     const auto start=Steady::now();std::size_t removed=0,samples=0;
+    filtered_base_volume_points_ = 0;
     removed_by_mesh_.clear();
     removed_sample_.clear();
     missing_mesh_frames_.clear();
@@ -553,6 +616,7 @@ private:
       // links. Unknown-link points remain untouched; only current verified
       // transforms classify points. Never refresh an old sensor stamp.
       allow_partial_=true;
+      filtered_base_volume_points_ = 0;
       removed=0;samples=0;removed_by_mesh_.clear();removed_sample_.clear();
       result=(this->*function)(*item.msg,removed,samples);
       age=std::chrono::duration<double>(Steady::now()-item.received).count();
@@ -609,6 +673,9 @@ private:
   }
   tf2_ros::Buffer tf_;tf2_ros::TransformListener listener_;
   std::vector<MeshEntry> meshes_;
+  std::vector<BaseVolumeSlice> base_volume_;
+  std::optional<std::size_t> base_mesh_index_;
+  std::size_t filtered_base_volume_points_{0};
   std::vector<EchoTemplate> echo_templates_;
   std::vector<std::pair<std::size_t, std::size_t>> joint_mesh_pairs_;
   double joint_echo_padding_m_{0.};
