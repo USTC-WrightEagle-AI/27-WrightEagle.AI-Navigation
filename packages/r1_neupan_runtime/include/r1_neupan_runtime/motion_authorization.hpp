@@ -471,12 +471,20 @@ public:
       handover_rejected_ = !j.at("valid").get<bool>();
       if (handover_rejected_) {handover_previous_source_.reset();handover_previous_continuation_.clear();}
       // Delayed old-route proof may carry a newer scene than an already
-      // received new-route solve. Require that solve to catch up as well.
-      if (source_ && (source_->scan < validated_scan_ || source_->input < validated_input_)) {
-        if (!source_->trajectory.empty()) {
+      // received new-route solve. Require uncertified solves (or any prior
+      // solve when the old route itself just hit an obstacle) to catch up,
+      // without clobbering an already continuation-certified handover source on
+      // a routine clear scan tick or regressing pending_source_.
+      const bool must_catch_up = !j.at("valid").get<bool>() || !handoverNewAction(now).has_value();
+      const auto effective_scan = std::max<std::int64_t>(source_ ? source_->scan : 0, continuation_.observationScan());
+      const auto effective_input = std::max(source_ ? source_->input : 0.0, continuation_.observationTime());
+      if (source_ && must_catch_up && (effective_scan < validated_scan_ || effective_input < validated_input_)) {
+        if (!source_->trajectory.empty() && (!pending_source_ || source_->request > pending_source_->request)) {
           pending_source_ = *source_;
           pending_continuation_.install(*source_,source_->trajectory_step,source_->trajectory);
-        } else {pending_source_.reset();pending_continuation_.clear();}
+        } else if (!pending_source_) {
+          pending_continuation_.clear();
+        }
         source_.reset();handover_new_sources_.clear();
       }
       return;
@@ -501,10 +509,13 @@ public:
           while (handover_new_sources_.size() > 16) {handover_new_sources_.pop_front();}
         }
       } else {
-        // A newly seen wall invalidates both the new plan and old proof.
+        // A newly seen wall invalidates the candidate plan; only invalidate the
+        // old-route proof when no separate handover route is being verified.
         continuation_.clear();continuation_rejected_=true;
-        handover_continuation_.clear();handover_previous_source_.reset();
-        handover_previous_continuation_.clear();handover_rejected_=true;
+        if (!handover_source_ || pending_source_->context == handover_source_->context) {
+          handover_continuation_.clear();handover_previous_source_.reset();
+          handover_previous_continuation_.clear();handover_rejected_=true;
+        }
       }
       pending_source_.reset();pending_continuation_.clear();
       return;
@@ -677,6 +688,8 @@ public:
           committed_ = false;
           source_stale_since_.reset();
           source_.reset();
+          continuation_.clear();
+          continuation_rejected_ = false;
         } else if (grant_ && id != grant_id_) {return;}
         grant_ = context;
         grant_id_ = id;
@@ -744,7 +757,10 @@ public:
   const std::optional<Context> & grantContext() const {return grant_;}
   std::string attemptId() const {return grant_ ? grant_->attempt : "";}
   const std::optional<Source> & latestSource() const {return source_;}
+  const std::optional<Source> & pendingSource() const {return pending_source_;}
   const std::optional<Source> & handoverSource() const {return handover_source_;}
+  bool continuationRejected() const {return continuation_rejected_;}
+  bool handoverRejected() const {return handover_rejected_;}
   bool handoverFresh(double now) const
   {
     return handover_source_ && !handover_rejected_ &&

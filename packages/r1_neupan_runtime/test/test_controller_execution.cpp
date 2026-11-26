@@ -437,3 +437,367 @@ TEST_F(Execution, RetryQueryNeverClearsFatalLatch) {
   EXPECT_TRUE(runtime.faulted());
   EXPECT_FALSE(runtime.arm(100.05, true));
 }
+
+TEST(ControllerContinuation, ArmedContinuationRouteClearsWaitTimerNoFalseTimeout) {
+  AuthorizationConfig c;
+  c.continuation_enabled = true;
+  c.source_timeout = 0.1;
+  c.recovery_timeout = 0.5;
+  ControllerExecution runtime("controller-a", c);
+  runtime.guard(guard(), 100.);
+  ASSERT_TRUE(runtime.arm(100., true));
+  runtime.begin("authority-a", "attempt-a", 100.);
+  runtime.plan(1, 0, 100.);
+  runtime.health(health(), 100.);
+  ASSERT_TRUE(runtime.tick(100.));
+  auto src = source();
+  src["trajectory"] = {{"step_sec", .25}, {"controls", {{.1, 0.}, {.15, -.1}, {.2, 0.}, {.25, 0.}}}};
+  ASSERT_TRUE(runtime.source(src, 100.));
+  runtime.guard(guard(100.01, 2, "PREPARED", runtime.grantId()), 100.01);
+  ASSERT_TRUE(runtime.tick(100.01));
+  runtime.guard(guard(100.02, 3, "ARMED", runtime.grantId()), 100.02);
+  runtime.health(health(100.3, 2), 100.3);
+  runtime.guard(guard(100.3, 4, "ARMED", runtime.grantId()), 100.3);
+  runtime.check("authority-a", "attempt-a", 100.3);
+  ASSERT_TRUE(runtime.tick(100.3));
+  runtime.health(health(100.55, 3), 100.55);
+  runtime.guard(guard(100.55, 5, "ARMED", runtime.grantId()), 100.55);
+  runtime.check("authority-a", "attempt-a", 100.55);
+  ASSERT_TRUE(runtime.tick(100.55));
+  auto proof = src;
+  proof.erase("trajectory");
+  proof["schema"] = kTrajectoryProofSchema;
+  proof["parent_request_id"] = 1;
+  proof["parent_cycle_id"] = 1;
+  proof["parent_scan_counter"] = 1;
+  proof["sequence"] = 1;
+  proof["scan_counter"] = 2;
+  proof["plan_started_monotonic"] = 100.;
+  proof["scan_receive_monotonic"] = 100.52;
+  proof["pose_receive_monotonic"] = 100.52;
+  proof["validation_started_monotonic"] = 100.53;
+  proof["validated_monotonic"] = 100.54;
+  proof["published_monotonic"] = 100.55;
+  proof["valid"] = true;
+  proof["command"] = {{"linear_x", .2}, {"angular_z", 0.}};
+  runtime.continuation(proof, 100.56);
+
+  runtime.plan(2, 1, 100.56);
+  EXPECT_TRUE(runtime.routeWaiting());
+  ASSERT_TRUE(runtime.tick(100.56));
+  auto next = source(100.56, 2, "attempt-a", 2, 1);
+  next["trajectory"] = {{"step_sec", .25}, {"controls", {{.1, 0.}, {.15, -.1}, {.2, 0.}, {.2, 0.}}}};
+  EXPECT_FALSE(runtime.source(next, 100.56));
+  EXPECT_TRUE(runtime.routeWaiting());
+
+  auto checked = proof;
+  checked["path_version"] = 2;
+  checked["goal_version"] = 1;
+  checked["parent_request_id"] = 2;
+  checked["parent_cycle_id"] = 2;
+  checked["parent_scan_counter"] = 2;
+  checked["scan_counter"] = 3;
+  checked["plan_started_monotonic"] = 100.56;
+  checked["scan_receive_monotonic"] = 100.59;
+  checked["pose_receive_monotonic"] = 100.59;
+  checked["validation_started_monotonic"] = 100.60;
+  checked["validated_monotonic"] = 100.61;
+  checked["published_monotonic"] = 100.62;
+  checked["command"] = {{"linear_x", .1}, {"angular_z", 0.}};
+  runtime.continuation(checked, 100.63);
+  EXPECT_TRUE(runtime.routeWaiting());
+
+  auto ack = guard(100.70, 6, "ROUTE_HANDOVER", runtime.grantId());
+  ack["path_version"] = 2;
+  ack["goal_version"] = 1;
+  ack["handover_new_parent_request_id"] = 2;
+  ack["handover_new_scan_counter"] = 3;
+  runtime.guard(ack, 100.70);
+  const auto grant = runtime.tick(100.70);
+  ASSERT_TRUE(grant);
+  EXPECT_EQ((*grant)["state"], "COMMIT");
+  // Still awaiting Guard ARMED: wait timer stays active until Guard confirms.
+  EXPECT_TRUE(runtime.routeWaiting());
+  EXPECT_FALSE(runtime.routeArmed());
+
+  auto mismatch = guard(100.705, 7, "ARMED", runtime.grantId());
+  mismatch["path_version"] = 2;
+  mismatch["goal_version"] = 1;
+  mismatch["worker_generation"] = 99;
+  runtime.guard(mismatch, 100.705);
+  EXPECT_FALSE(runtime.routeArmed());
+  EXPECT_TRUE(runtime.routeWaiting());
+
+  auto armed_ack = guard(100.71, 8, "ARMED", runtime.grantId());
+  armed_ack["path_version"] = 2;
+  armed_ack["goal_version"] = 1;
+  armed_ack["continuation_parent_request_id"] = 2;
+  armed_ack["continuation_scan_counter"] = 3;
+  runtime.guard(armed_ack, 100.71);
+  EXPECT_TRUE(runtime.routeArmed());
+  EXPECT_FALSE(runtime.routeWaiting());
+  EXPECT_TRUE(runtime.routeCommitted(100.71));
+  EXPECT_TRUE(runtime.permitted(100.71));
+
+  // Keep 2Hz loop/authority healthy across 100.95 -> 101.18 (well past 101.06).
+  runtime.health(health(100.95, 4, "attempt-a", 2, 1), 100.95);
+  armed_ack["sequence"] = 9;
+  armed_ack["monotonic"] = 100.95;
+  runtime.guard(armed_ack, 100.95);
+  runtime.check("authority-a", "attempt-a", 100.95);
+  ASSERT_TRUE(runtime.tick(100.95));
+  auto c2 = checked;
+  c2["sequence"] = 2;
+  c2["scan_counter"] = 4;
+  c2["scan_receive_monotonic"] = 101.00;
+  c2["pose_receive_monotonic"] = 101.00;
+  c2["validation_started_monotonic"] = 101.08;
+  c2["validated_monotonic"] = 101.09;
+  c2["published_monotonic"] = 101.10;
+  c2["command"] = {{"linear_x", .2}, {"angular_z", 0.}};
+  runtime.continuation(c2, 101.15);
+  armed_ack["sequence"] = 10;
+  armed_ack["monotonic"] = 101.18;
+  armed_ack["continuation_scan_counter"] = 4;
+  runtime.guard(armed_ack, 101.18);
+  EXPECT_NO_THROW(runtime.check("authority-a", "attempt-a", 101.18));
+  EXPECT_TRUE(runtime.taskFailure().empty());
+  EXPECT_TRUE(runtime.permitted(101.18));
+  EXPECT_TRUE(runtime.continuationAction(101.18).has_value());
+}
+
+TEST(ControllerContinuation, ConfirmationVsTimeoutRaceRespectsExactDeadline) {
+  auto run_order = [](bool guard_first, double check_time) {
+    AuthorizationConfig c;
+    c.recovery_timeout = 0.25;
+    ControllerExecution runtime("controller-a", c);
+    runtime.guard(guard(), 100.);
+    EXPECT_TRUE(runtime.arm(100., true));
+    runtime.begin("authority-a", "attempt-a", 100.);
+    runtime.plan(1, 0, 100.);
+    runtime.health(health(), 100.);
+    EXPECT_TRUE(runtime.tick(100.).has_value());
+    EXPECT_TRUE(runtime.source(source(), 100.));
+    runtime.guard(guard(100.01, 2, "PREPARED", runtime.grantId()), 100.01);
+    EXPECT_TRUE(runtime.tick(100.01).has_value());
+    runtime.guard(guard(100.02, 3, "ARMED", runtime.grantId()), 100.02);
+
+    // Keep authority alive; at 100.625, old route from 100.0 expired (>0.5s).
+    runtime.health(health(100.375, 2), 100.375);
+    runtime.guard(guard(100.375, 4, "ARMED", runtime.grantId()), 100.375);
+    runtime.check("authority-a", "attempt-a", 100.375);
+    EXPECT_TRUE(runtime.tick(100.375).has_value());
+    runtime.plan(2, 1, 100.375);  // exact dyadic deadline = 100.625
+    EXPECT_TRUE(runtime.tick(100.375).has_value());
+    EXPECT_TRUE(runtime.source(source(check_time - 0.02, 2, "attempt-a", 2, 1), check_time - 0.02));
+    auto prep = guard(check_time - 0.01, 5, "PREPARED", runtime.grantId());
+    prep["path_version"] = 2;
+    prep["goal_version"] = 1;
+    runtime.guard(prep, check_time - 0.01);
+    EXPECT_TRUE(runtime.tick(check_time - 0.01).has_value());
+
+    auto arm_ack = prep;
+    arm_ack["sequence"] = 6;
+    arm_ack["monotonic"] = check_time;
+    arm_ack["authorization_state"] = "ARMED";
+    bool check_ok = false;
+    if (guard_first) {
+      runtime.guard(arm_ack, check_time);
+      try { runtime.check("authority-a", "attempt-a", check_time); check_ok = true; }
+      catch (const std::exception &) { check_ok = false; }
+    } else {
+      try { runtime.check("authority-a", "attempt-a", check_time); check_ok = true; }
+      catch (const std::exception &) { check_ok = false; }
+      runtime.guard(arm_ack, check_time);
+    }
+    return std::tuple{check_ok, runtime.routeCommitted(check_time), runtime.taskFailure()};
+  };
+
+  for (bool guard_first : {true, false}) {
+    const auto [ok_on_deadline, committed_on_deadline, fail_on_deadline] =
+      run_order(guard_first, 100.625);
+    EXPECT_TRUE(ok_on_deadline);
+    EXPECT_TRUE(committed_on_deadline);
+    EXPECT_TRUE(fail_on_deadline.empty());
+
+    const auto [ok_past_deadline, committed_past_deadline, fail_past_deadline] =
+      run_order(guard_first, 100.635);
+    EXPECT_FALSE(ok_past_deadline);
+    EXPECT_FALSE(committed_past_deadline);
+    EXPECT_EQ(fail_past_deadline, "route_source_timeout");
+  }
+}
+
+TEST(ControllerContinuation, CandidateTimeoutStagesAndRestoreVsOldObstacle) {
+  auto make_ready_runtime = [](ControllerExecution & runtime) -> Json {
+    runtime.guard(guard(), 100.);
+    EXPECT_TRUE(runtime.arm(100., true));
+    runtime.begin("authority-a", "attempt-a", 100.);
+    runtime.plan(1, 0, 100.);
+    runtime.health(health(), 100.);
+    EXPECT_TRUE(runtime.tick(100.));
+    auto src = source();
+    src["trajectory"] = {{"step_sec", .25}, {"controls", {{.1, 0.}, {.15, -.1}, {.2, 0.}, {.25, 0.}}}};
+    EXPECT_TRUE(runtime.source(src, 100.));
+    runtime.guard(guard(100.01, 2, "PREPARED", runtime.grantId()), 100.01);
+    EXPECT_TRUE(runtime.tick(100.01));
+    runtime.guard(guard(100.02, 3, "ARMED", runtime.grantId()), 100.02);
+    runtime.health(health(100.3, 2), 100.3);
+    runtime.guard(guard(100.3, 4, "ARMED", runtime.grantId()), 100.3);
+    runtime.check("authority-a", "attempt-a", 100.3);
+    EXPECT_TRUE(runtime.tick(100.3));
+    runtime.health(health(100.55, 3), 100.55);
+    runtime.guard(guard(100.55, 5, "ARMED", runtime.grantId()), 100.55);
+    runtime.check("authority-a", "attempt-a", 100.55);
+    EXPECT_TRUE(runtime.tick(100.55));
+    auto proof = src;
+    proof.erase("trajectory");
+    proof["schema"] = kTrajectoryProofSchema;
+    proof["parent_request_id"] = 1;
+    proof["parent_cycle_id"] = 1;
+    proof["parent_scan_counter"] = 1;
+    proof["sequence"] = 1;
+    proof["scan_counter"] = 2;
+    proof["plan_started_monotonic"] = 100.;
+    proof["scan_receive_monotonic"] = 100.52;
+    proof["pose_receive_monotonic"] = 100.52;
+    proof["validation_started_monotonic"] = 100.53;
+    proof["validated_monotonic"] = 100.54;
+    proof["published_monotonic"] = 100.55;
+    proof["valid"] = true;
+    proof["command"] = {{"linear_x", .2}, {"angular_z", 0.}};
+    runtime.continuation(proof, 100.56);
+    return proof;
+  };
+
+  // Stage 1: stuck in solving -> restore keeps old verified route.
+  {
+    AuthorizationConfig c;
+    c.continuation_enabled = true;
+    c.recovery_timeout = 0.15;
+    ControllerExecution runtime("controller-a", c);
+    make_ready_runtime(runtime);
+    runtime.plan(2, 1, 100.56);
+    ASSERT_TRUE(runtime.tick(100.56));
+    EXPECT_EQ(runtime.routeWaitStage(100.72), "solving");
+    ASSERT_TRUE(runtime.expiredRouteCanRestore(100.72));
+    runtime.restoreRoute(3, 2, 100.72);
+    EXPECT_EQ(runtime.lastRouteTimeoutStage(), "solving");
+    ASSERT_TRUE(runtime.handoverSource());
+    EXPECT_EQ(runtime.handoverSource()->context.path, 1);
+  }
+
+  // Stage 2: stuck in revalidation (candidate hit obstacle / awaiting proof), old route still valid.
+  {
+    AuthorizationConfig c;
+    c.continuation_enabled = true;
+    c.recovery_timeout = 0.15;
+    ControllerExecution runtime("controller-a", c);
+    auto old_proof = make_ready_runtime(runtime);
+    runtime.plan(2, 1, 100.56);
+    ASSERT_TRUE(runtime.tick(100.56));
+    auto next = source(100.56, 2, "attempt-a", 2, 1);
+    next["trajectory"] = {{"step_sec", .25}, {"controls", {{.1, 0.}, {.15, -.1}, {.2, 0.}}}};
+    EXPECT_FALSE(runtime.source(next, 100.56));
+    auto deny_new = old_proof;
+    deny_new["path_version"] = 2;
+    deny_new["goal_version"] = 1;
+    deny_new["parent_request_id"] = 2;
+    deny_new["parent_cycle_id"] = 2;
+    deny_new["parent_scan_counter"] = 2;
+    deny_new["scan_counter"] = 3;
+    deny_new["plan_started_monotonic"] = 100.56;
+    deny_new["scan_receive_monotonic"] = 100.59;
+    deny_new["pose_receive_monotonic"] = 100.59;
+    deny_new["validation_started_monotonic"] = 100.60;
+    deny_new["validated_monotonic"] = 100.61;
+    deny_new["published_monotonic"] = 100.62;
+    deny_new["valid"] = false;
+    runtime.continuation(deny_new, 100.63);
+    // Old route remains clear on scan 3.
+    auto clear_old = old_proof;
+    clear_old["sequence"] = 2;
+    clear_old["scan_counter"] = 4;
+    clear_old["scan_receive_monotonic"] = 100.65;
+    clear_old["pose_receive_monotonic"] = 100.65;
+    clear_old["validation_started_monotonic"] = 100.66;
+    clear_old["validated_monotonic"] = 100.67;
+    clear_old["published_monotonic"] = 100.68;
+    runtime.continuation(clear_old, 100.69);
+    EXPECT_EQ(runtime.routeWaitStage(100.72), "revalidation");
+    ASSERT_TRUE(runtime.expiredRouteCanRestore(100.72));
+    runtime.restoreRoute(3, 2, 100.72);
+    EXPECT_EQ(runtime.lastRouteTimeoutStage(), "revalidation");
+    ASSERT_TRUE(runtime.handoverSource());
+    EXPECT_EQ(runtime.handoverSource()->context.path, 1);
+
+    // Stage 2b: new obstacle on old route too -> expiredRouteCanRestore false, aborts on timeout.
+    auto deny_old = clear_old;
+    deny_old["sequence"] = 3;
+    deny_old["scan_counter"] = 5;
+    deny_old["scan_receive_monotonic"] = 100.75;
+    deny_old["pose_receive_monotonic"] = 100.75;
+    deny_old["validation_started_monotonic"] = 100.76;
+    deny_old["validated_monotonic"] = 100.77;
+    deny_old["published_monotonic"] = 100.78;
+    deny_old["valid"] = false;
+    runtime.continuation(deny_old, 100.79);
+    runtime.health(health(100.80, 4, "attempt-a", 3, 2), 100.80);
+    runtime.guard(guard(100.80, 6, "ROUTE_HANDOVER", runtime.grantId()), 100.80);
+    EXPECT_FALSE(runtime.expiredRouteCanRestore(100.88));
+    EXPECT_THROW(runtime.check("authority-a", "attempt-a", 100.88), std::exception);
+    EXPECT_EQ(runtime.taskFailure(), "route_source_timeout");
+  }
+
+  // Stage 3: stuck in handover_confirmation (COMMIT sent, awaiting Guard ARMED) preserves path 1.
+  {
+    AuthorizationConfig c;
+    c.continuation_enabled = true;
+    c.recovery_timeout = 0.15;
+    ControllerExecution runtime("controller-a", c);
+    auto old_proof = make_ready_runtime(runtime);
+    runtime.plan(2, 1, 100.56);
+    ASSERT_TRUE(runtime.tick(100.56));
+    auto next = source(100.56, 2, "attempt-a", 2, 1);
+    next["trajectory"] = {{"step_sec", .25}, {"controls", {{.1, 0.}, {.15, -.1}, {.2, 0.}}}};
+    EXPECT_FALSE(runtime.source(next, 100.56));
+    auto checked = old_proof;
+    checked["path_version"] = 2;
+    checked["goal_version"] = 1;
+    checked["parent_request_id"] = 2;
+    checked["parent_cycle_id"] = 2;
+    checked["parent_scan_counter"] = 2;
+    checked["scan_counter"] = 3;
+    checked["plan_started_monotonic"] = 100.56;
+    checked["scan_receive_monotonic"] = 100.59;
+    checked["pose_receive_monotonic"] = 100.59;
+    checked["validation_started_monotonic"] = 100.60;
+    checked["validated_monotonic"] = 100.61;
+    checked["published_monotonic"] = 100.62;
+    checked["command"] = {{"linear_x", .1}, {"angular_z", 0.}};
+    runtime.continuation(checked, 100.63);
+    auto ack = guard(100.70, 6, "ROUTE_HANDOVER", runtime.grantId());
+    ack["path_version"] = 2;
+    ack["goal_version"] = 1;
+    ack["handover_new_parent_request_id"] = 2;
+    ack["handover_new_scan_counter"] = 3;
+    runtime.guard(ack, 100.70);
+    auto grant = runtime.tick(100.70);
+    ASSERT_TRUE(grant);
+    EXPECT_EQ((*grant)["state"], "COMMIT");
+    // Late ARMED arriving past deadline (100.72 > 100.56 + 0.15) is rejected while old route still valid.
+    auto late_armed = ack;
+    late_armed["sequence"] = 7;
+    late_armed["monotonic"] = 100.72;
+    late_armed["authorization_state"] = "ARMED";
+    runtime.guard(late_armed, 100.72);
+    EXPECT_FALSE(runtime.routeArmed());
+    EXPECT_FALSE(runtime.routeCommitted(100.72));
+    EXPECT_EQ(runtime.routeWaitStage(100.72), "handover_confirmation");
+    ASSERT_TRUE(runtime.expiredRouteCanRestore(100.72));
+    runtime.restoreRoute(3, 2, 100.72);
+    EXPECT_EQ(runtime.lastRouteTimeoutStage(), "handover_confirmation");
+    ASSERT_TRUE(runtime.handoverSource());
+    EXPECT_EQ(runtime.handoverSource()->context.path, 1);
+  }
+}

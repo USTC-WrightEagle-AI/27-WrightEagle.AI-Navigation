@@ -50,6 +50,16 @@ public:
       guard_time_ = stamp;
       guard_payload_ = j;
       guard_zero_ = linear == 0.0 && angular == 0.0;
+      if (active_ && !faulted() && task_failure_.empty()) {
+        if (routeWaitBlockCommitOrArm(now)) {
+          if (!monitor_.handoverFresh(now)) {latchRouteTimeout(now);}
+        } else if (!route_armed_ && confirmationMatchesCurrentRoute(now)) {
+          route_armed_ = true;
+          first_source_ = true;
+          route_wait_since_.reset();
+          syncMonitorCommit(now);
+        }
+      }
     } catch (const std::exception &) {
       guard_time_ = 0;
       if (active_) {fail("invalid_guard_status");}
@@ -116,8 +126,11 @@ public:
       fail("authority_instance_changed"); checkFault();
     }
     authority_ = authority; attempt_ = attempt; active_ = true; task_failure_.clear();
+    last_route_timeout_stage_.clear(); last_route_timeout_detail_.clear();
     started_ = now; last_check_ = now; path_ = -1; goal_ = -1; route_wait_since_.reset();
     has_plan_ = false; prepared_ = false; committed_ = false; first_source_ = false;
+    route_armed_ = false; route_restored_ = false;
+    route_source_received_ = false; route_validation_passed_ = false;
   }
 
   void plan(std::int64_t path, std::int64_t goal, double now)
@@ -130,7 +143,8 @@ public:
       if (!route_wait_since_) {route_wait_since_ = now;}
     } else {started_ = now;}
     path_ = path; goal_ = goal; has_plan_ = true;
-    prepared_ = false; committed_ = false;
+    prepared_ = false; committed_ = false; route_armed_ = false; route_restored_ = false;
+    route_source_received_ = false; route_validation_passed_ = false;
     grant_id_ = newBootId();
   }
 
@@ -149,11 +163,20 @@ public:
       }
       monitor_.source(j, now); syncFault();
       const auto & accepted = monitor_.latestSource();
+      const auto & pending = monitor_.pendingSource();
+      if (!faulted() && ((accepted && accepted->sameContents(s)) ||
+        (pending && pending->sameContents(s))))
+      {
+        route_source_received_ = true;
+      }
       if (faulted() || !accepted || !accepted->sameContents(s)) {return false;}
       // A duplicate is accepted for observation, never given a new timestamp.
       const bool fresh = freshSource(*accepted, now);
       first_source_ = first_source_ || fresh;
-      if (fresh) {route_wait_since_.reset();}
+      if (!monitor_.continuationRejected() && (fresh || handoverNewAction(now).has_value())) {
+        route_validation_passed_ = true;
+      }
+      if (route_armed_ && !monitor_.committed()) {syncMonitorCommit(now);}
       return true;
     } catch (const std::exception &) {fail("invalid_planner_source"); return false;}
   }
@@ -161,7 +184,20 @@ public:
   void continuation(const Json & j, double now)
   {
     if (!active_ || !has_plan_ || faulted()) {return;}
-    monitor_.continuation(j,now);syncFault();
+    monitor_.continuation(j, now); syncFault();
+    if (faulted()) {return;}
+    if (!monitor_.continuationRejected()) {
+      const auto & accepted = monitor_.latestSource();
+      if (accepted && accepted->context.path == path_ && accepted->context.goal == goal_) {
+        route_source_received_ = true;
+        if (freshSource(*accepted, now) || handoverNewAction(now).has_value() ||
+          monitor_.continuationAction(now).has_value())
+        {
+          route_validation_passed_ = true;
+        }
+      }
+    }
+    if (route_armed_ && !monitor_.committed()) {syncMonitorCommit(now);}
   }
   const std::optional<Source> & latestSource() const {return monitor_.latestSource();}
   std::optional<std::array<double,2>> continuationAction(double now) const
@@ -196,17 +232,23 @@ public:
     // Waiting for new route health here leaves the previous external grant live.
     if (!prepared_ && (health_payload_.value("state", "") != "RUNNING" ||
       health_payload_.value("navigation_attempt_id", Json()) != attempt_)) {return std::nullopt;}
+    const bool expired = routeWaitBlockCommitOrArm(now);
     const bool matched = matchingGuardContext();
     const auto & current_source = monitor_.latestSource();
-    if (prepared_ && matched && current_source &&
+    if (!expired && prepared_ && matched && current_source && !monitor_.continuationRejected() &&
       (freshSource(*current_source, now) || handoverNewAction(now).has_value()) &&
       guard_payload_.value("command_barrier_ready", false) &&
       (guard_payload_.value("authorization_state", "") == "PREPARED" ||
        guard_payload_.value("authorization_state", "") == "ROUTE_HANDOVER") &&
       (guard_payload_.value("physical_safety_state", "") == "PASS" ||
       guard_payload_.value("physical_safety_state", "") == "SLOW")) {committed_ = true;}
-    auto grant = grantMessage(committed_ ? "COMMIT" : "PREPARE", now);
-    auto local = grant; local["guard_boot_id"] = boot_;
+    const bool send_commit = committed_ && !expired;
+    auto grant = grantMessage(send_commit ? "COMMIT" : "PREPARE", now);
+    auto local = grant;
+    // Keep the controller monitor in PREPARE until the real Guard confirms ARMED
+    // so route-handover proofs and old-route state are preserved while waiting.
+    if (!route_armed_) {local["state"] = "PREPARE";}
+    local["guard_boot_id"] = boot_;
     monitor_.authorization(local, now);
     prepared_ = monitor_.grantId() == grant_id_;
     syncFault();
@@ -216,15 +258,15 @@ public:
 
   bool routeCommitted(double now) const
   {
-    return active_ && !faulted() && committed_ && freshGuard(now) && matchingGuardContext() &&
+    return active_ && !faulted() && task_failure_.empty() && committed_ && route_armed_ &&
+           freshGuard(now) && matchingGuardContext() &&
            guard_payload_.value("authorization_state", "") == "ARMED";
   }
 
   bool expiredRouteCanRestore(double now) const
   {
-    return active_ && !faulted() && task_failure_.empty() && route_wait_since_ &&
-           now - *route_wait_since_ > config_.recovery_timeout &&
-           monitor_.handoverFresh(now);
+    return active_ && !faulted() && task_failure_.empty() && !route_armed_ &&
+           !route_restored_ && routeWaitExpired(now) && monitor_.handoverFresh(now);
   }
 
   void restoreRoute(std::int64_t path, std::int64_t goal, double now)
@@ -232,8 +274,13 @@ public:
     if (!expiredRouteCanRestore(now)) {
       throw std::runtime_error("route_restore_without_fresh_handover");
     }
+    const auto stage = routeWaitStage(now);
+    const auto detail = monitor_.sourceEvidenceState(now);
     route_wait_since_.reset();
     plan(path, goal, now);
+    route_restored_ = true;
+    last_route_timeout_stage_ = stage;
+    last_route_timeout_detail_ = detail;
   }
 
   bool canSupersedeRoute(double now) const
@@ -317,7 +364,8 @@ public:
       monitor_.authorization(local, now);
     }
     retired_.insert(attempt_); active_ = false; has_plan_ = false;
-    prepared_ = false; committed_ = false;
+    prepared_ = false; committed_ = false; route_armed_ = false; route_restored_ = false;
+    route_source_received_ = false; route_validation_passed_ = false;
     return revoke;
   }
   void fail(const std::string & reason)
@@ -348,6 +396,34 @@ public:
   bool armed() const {return armed_ && !faulted();}
   const std::string & fault() const {return fault_;}
   const std::string & taskFailure() const {return task_failure_;}
+  const std::string & lastRouteTimeoutStage() const {return last_route_timeout_stage_;}
+  const std::string & lastRouteTimeoutDetail() const {return last_route_timeout_detail_;}
+  bool routeArmed() const {return route_armed_;}
+  bool routeWaiting() const {return route_wait_since_.has_value();}
+  std::string sourceEvidenceState(double now) const {return monitor_.sourceEvidenceState(now);}
+  std::string routeWaitStage(double now) const
+  {
+    const auto planner_state = plannerState();
+    const auto & pending = monitor_.pendingSource();
+    const auto & current = monitor_.latestSource();
+    const bool has_current = current && current->context.path == path_ &&
+      current->context.goal == goal_;
+    const bool has_pending = pending && pending->context.path == path_ &&
+      pending->context.goal == goal_;
+    if (monitor_.continuationRejected()) {return "revalidation";}
+    if (has_pending && !has_current) {return "revalidation";}
+    if (!route_source_received_ && !has_current && !has_pending) {return "solving";}
+    if (has_pending && !committed_ && !route_validation_passed_) {return "revalidation";}
+    if (committed_ || route_validation_passed_) {return "handover_confirmation";}
+    if (planner_state == "retry" || planner_state == "exhausted") {return "solving";}
+    if (has_current) {
+      if (freshSource(*current, now) || handoverNewAction(now).has_value()) {
+        return "handover_confirmation";
+      }
+      return "revalidation";
+    }
+    return "solving";
+  }
   const std::string & boot() const {return boot_;}
   const std::string & authority() const {return authority_;}
   const std::string & attempt() const {return attempt_;}
@@ -383,10 +459,8 @@ private:
       fail("action_loop_stale");
     } else if (!freshGuard(now)) {
       fail("guard_status_stale");
-    } else if (route_wait_since_ && now - *route_wait_since_ > config_.recovery_timeout &&
-      !monitor_.handoverFresh(now))
-    {
-      task_failure_ = "route_source_timeout";
+    } else if (!route_armed_ && routeWaitExpired(now) && !monitor_.handoverFresh(now)) {
+      latchRouteTimeout(now);
     } else if (!first_source_ && now - started_ > startup_timeout_) {
       task_failure_ = "initial_source_timeout";
     }
@@ -400,7 +474,38 @@ private:
       {"navigation_attempt_id", attempt_}, {"worker_boot_id", worker_boot_},
       {"worker_generation", worker_generation_}, {"path_version", path_}, {"goal_version", goal_}};
   }
-  std::string task_failure_;
+  bool routeWaitExpired(double now) const
+  {
+    return route_wait_since_ && now - *route_wait_since_ > config_.recovery_timeout;
+  }
+  bool routeWaitBlockCommitOrArm(double now) const
+  {
+    return routeWaitExpired(now) && (!route_restored_ || !monitor_.handoverFresh(now));
+  }
+  bool confirmationMatchesCurrentRoute(double now) const
+  {
+    return active_ && !faulted() && task_failure_.empty() && has_plan_ && committed_ &&
+           !worker_boot_.empty() && freshGuard(now) && matchingGuardContext() &&
+           guard_payload_.value("authorization_state", "") == "ARMED";
+  }
+  void syncMonitorCommit(double now)
+  {
+    if (!active_ || faulted() || !has_plan_ || worker_boot_.empty() || !route_armed_) {return;}
+    auto local = grantMessage("COMMIT", now);
+    local["guard_boot_id"] = boot_;
+    monitor_.authorization(local, now);
+    prepared_ = monitor_.grantId() == grant_id_;
+    syncFault();
+  }
+  void latchRouteTimeout(double now)
+  {
+    if (task_failure_.empty()) {
+      last_route_timeout_stage_ = routeWaitStage(now);
+      last_route_timeout_detail_ = monitor_.sourceEvidenceState(now);
+      task_failure_ = "route_source_timeout";
+    }
+  }
+  std::string task_failure_, last_route_timeout_stage_, last_route_timeout_detail_;
   std::string boot_, authority_, attempt_, fault_, guard_boot_, health_boot_, worker_boot_,
     grant_id_;
   AuthorizationConfig config_;
@@ -411,7 +516,8 @@ private:
   std::int64_t guard_sequence_{0}, health_sequence_{0}, grant_sequence_{0};
   std::int64_t worker_generation_{-1}, path_{-1}, goal_{-1};
   bool armed_{false}, active_{false}, has_plan_{false}, prepared_{false}, committed_{false},
-  first_source_{false};
+  first_source_{false}, route_armed_{false}, route_restored_{false}, route_source_received_{false},
+  route_validation_passed_{false};
   std::set<std::string> retired_;
   bool guard_zero_{false};
 };

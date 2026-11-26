@@ -636,3 +636,137 @@ TEST_F(Gate, RecoverableFailureCannotRenewAnExpiredSourceOrBypassExhaustion) {
   auto h=health(100.01,2);h["planner_state"]="exhausted";h["planner_failed_request_id"]=2;
   exhausted.health(h,100.01);EXPECT_FALSE(exhausted.evaluate(100.01).allowed);
 }
+
+TEST(ContinuationAuthorization, CandidateObstacleConflictPreservesClearOldRouteForRestore) {
+  AuthorizationConfig c;
+  c.continuation_enabled = true;
+  MotionAuthorization gate("guard-a", c);
+  gate.health(health(), 100.);
+  gate.source(trajectorySource(), 100.);
+  gate.authorization(grant(), 100.);
+  gate.authorization(grant("COMMIT", 100., 2), 100.);
+  gate.health(health(100.3, 2), 100.3);
+  gate.authorization(grant("COMMIT", 100.3, 3), 100.3);
+  gate.health(health(100.55, 3), 100.55);
+  gate.authorization(grant("COMMIT", 100.55, 4), 100.55);
+  gate.continuation(continuationProof(), 100.56);
+
+  auto next = grant("PREPARE", 100.56, 5);
+  next["path_version"] = 2;
+  next["goal_version"] = 1;
+  next["grant_id"] = "grant-b";
+  gate.authorization(next, 100.56);
+  auto candidate = source(100.56, 2);
+  candidate["path_version"] = 2;
+  candidate["goal_version"] = 1;
+  candidate["trajectory"] = {{"step_sec", .25}, {"controls", {{.1, .2}, {.15, -.1}, {.2, 0.}}}};
+  gate.source(candidate, 100.56);
+
+  // Old route is still clear on scan 3 while candidate route 2 fails revalidation.
+  auto clear_old = continuationProof();
+  clear_old["sequence"] = 2;
+  clear_old["scan_counter"] = 3;
+  clear_old["scan_receive_monotonic"] = 100.57;
+  clear_old["pose_receive_monotonic"] = 100.57;
+  clear_old["validation_started_monotonic"] = 100.58;
+  clear_old["validated_monotonic"] = 100.59;
+  clear_old["published_monotonic"] = 100.60;
+  gate.continuation(clear_old, 100.61);
+
+  auto deny_cand = continuationProof(false);
+  deny_cand["path_version"] = 2;
+  deny_cand["goal_version"] = 1;
+  deny_cand["parent_request_id"] = 2;
+  deny_cand["parent_cycle_id"] = 2;
+  deny_cand["parent_scan_counter"] = 2;
+  deny_cand["scan_counter"] = 3;
+  deny_cand["plan_started_monotonic"] = 100.56;
+  deny_cand["scan_receive_monotonic"] = 100.59;
+  deny_cand["pose_receive_monotonic"] = 100.59;
+  deny_cand["validation_started_monotonic"] = 100.60;
+  deny_cand["validated_monotonic"] = 100.61;
+  deny_cand["published_monotonic"] = 100.62;
+  gate.continuation(deny_cand, 100.63);
+  EXPECT_TRUE(gate.continuationRejected());
+  EXPECT_FALSE(gate.handoverRejected());
+  EXPECT_TRUE(gate.handoverFresh(100.63));
+  EXPECT_EQ(gate.evaluate(100.63).state, "ROUTE_HANDOVER");
+  ASSERT_TRUE(gate.handoverAction(100.63));
+
+  // Subsequent restore PREPARE withdraws the conflicting candidate cleanly.
+  auto restore = grant("PREPARE", 100.65, 6);
+  restore["path_version"] = 3;
+  restore["goal_version"] = 2;
+  restore["grant_id"] = "grant-c";
+  gate.authorization(restore, 100.65);
+  EXPECT_FALSE(gate.continuationRejected());
+  EXPECT_TRUE(gate.handoverFresh(100.65));
+}
+
+TEST(ContinuationAuthorization, RoutineOldRouteTickDoesNotDemoteCertifiedHandoverNewSource) {
+  AuthorizationConfig c;
+  c.continuation_enabled = true;
+  MotionAuthorization gate("guard-a", c);
+  gate.health(health(), 100.);
+  gate.source(trajectorySource(), 100.);
+  gate.authorization(grant(), 100.);
+  gate.authorization(grant("COMMIT", 100., 2), 100.);
+  gate.health(health(100.3, 2), 100.3);
+  gate.authorization(grant("COMMIT", 100.3, 3), 100.3);
+  gate.health(health(100.55, 3), 100.55);
+  gate.authorization(grant("COMMIT", 100.55, 4), 100.55);
+  gate.continuation(continuationProof(), 100.56);
+
+  auto next = grant("PREPARE", 100.56, 5);
+  next["path_version"] = 2;
+  next["goal_version"] = 1;
+  next["grant_id"] = "grant-b";
+  gate.authorization(next, 100.56);
+
+  auto cand = source(100.56, 2);
+  cand["path_version"] = 2;
+  cand["goal_version"] = 1;
+  cand["trajectory"] = {{"step_sec", .25}, {"controls", {{.1, .2}, {.15, -.1}, {.2, 0.}}}};
+  gate.source(cand, 100.56);
+
+  auto proof_new = continuationProof();
+  proof_new["path_version"] = 2;
+  proof_new["goal_version"] = 1;
+  proof_new["parent_request_id"] = 2;
+  proof_new["parent_cycle_id"] = 2;
+  proof_new["parent_scan_counter"] = 2;
+  proof_new["scan_counter"] = 3;
+  proof_new["plan_started_monotonic"] = 100.56;
+  proof_new["scan_receive_monotonic"] = 100.59;
+  proof_new["pose_receive_monotonic"] = 100.59;
+  proof_new["validation_started_monotonic"] = 100.60;
+  proof_new["validated_monotonic"] = 100.61;
+  proof_new["published_monotonic"] = 100.62;
+  proof_new["command"] = {{"linear_x", .1}, {"angular_z", .2}};
+  gate.continuation(proof_new, 100.63);
+  ASSERT_EQ(gate.handoverNewParent(100.63), 2);
+
+  // Newer solve 3 queued for path 2 while clear old-route proof ticks on scan 4.
+  auto newer = cand;
+  newer["request_id"] = 3;
+  newer["cycle_id"] = 3;
+  newer["scan_counter"] = 2;
+  newer["worker_solve_end_monotonic"] = 100.62;
+  newer["planner_result_monotonic"] = 100.64;
+  gate.source(newer, 100.64);
+  EXPECT_EQ(gate.pendingTrajectoryRequest(), 3);
+
+  auto clear_old = continuationProof();
+  clear_old["sequence"] = 2;
+  clear_old["scan_counter"] = 4;
+  clear_old["scan_receive_monotonic"] = 100.65;
+  clear_old["pose_receive_monotonic"] = 100.65;
+  clear_old["validation_started_monotonic"] = 100.66;
+  clear_old["validated_monotonic"] = 100.67;
+  clear_old["published_monotonic"] = 100.68;
+  gate.continuation(clear_old, 100.69);
+
+  // Certified new-route source 2 and newer queued solve 3 must both survive intact.
+  EXPECT_EQ(gate.handoverNewParent(100.69), 2);
+  EXPECT_EQ(gate.pendingTrajectoryRequest(), 3);
+}
