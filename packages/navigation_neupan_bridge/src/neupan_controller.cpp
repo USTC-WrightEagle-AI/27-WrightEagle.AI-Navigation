@@ -353,6 +353,7 @@ void NeuPANController::beginExecution(const std::string & authority, const std::
   owner_lease_.begin(authority, execution_->boot(), attempt, monotonicNow());
   path_published_ = false; goal_published_ = false; plan_valid_ = false;
   terminal_approach_active_ = false;
+  route_timeout_diagnostic_sent_ = false;
   pending_route_.reset(); committed_route_version_ = -1;
   envelope_ = Envelope{}; handover_envelope_ = Envelope{};
   envelope_recovery_active_ = false; guard_stop_active_ = false;
@@ -362,8 +363,18 @@ void NeuPANController::checkExecution(const std::string & authority, const std::
 {
   if (shadow_mode_) {return;}
   std::lock_guard<std::mutex> lock(mutex_);
-  ownerReadyLocked(monotonicNow());
-  execution_->check(authority, attempt, monotonicNow());
+  const double now = monotonicNow();
+  ownerReadyLocked(now);
+  try {
+    execution_->check(authority, attempt, now);
+  } catch (const std::exception & error) {
+    if (std::string(error.what()) == "route_source_timeout" && !route_timeout_diagnostic_sent_) {
+      route_timeout_diagnostic_sent_ = true;
+      publishDiagnostic("error", "route_source_timeout:stage=" +
+        execution_->lastRouteTimeoutStage() + ":detail=" + execution_->lastRouteTimeoutDetail());
+    }
+    throw;
+  }
 }
 
 bool NeuPANController::ownerReadyLocked(double now)
@@ -471,14 +482,25 @@ void NeuPANController::runtimeTick()
   // Periodic, read-only state remains visible after an Action has ended. It
   // never grants motion; consumers must still pass the normal grant protocol.
   if (diagnostics_pub_) {
+    const double status_now = monotonicNow();
+    if (execution_->taskFailure() == "route_source_timeout" && !route_timeout_diagnostic_sent_) {
+      route_timeout_diagnostic_sent_ = true;
+      publishDiagnostic("error", "route_source_timeout:stage=" +
+        execution_->lastRouteTimeoutStage() + ":detail=" + execution_->lastRouteTimeoutDetail());
+    }
     std_msgs::msg::String status;
     status.data = nlohmann::json{{"schema", "r1_neupan_execution_status_v1"},
       {"controller_boot_id", execution_->boot()}, {"sequence", ++runtime_status_sequence_},
       {"authority_boot_id", execution_->authority()},
-      {"monotonic", monotonicNow()}, {"plugin_active", active_},
+      {"monotonic", status_now}, {"plugin_active", active_},
       {"run_armed", execution_->armed()},
       {"execution_active", execution_->active()}, {"fault_latched", execution_->faulted()},
-      {"fault_reason", execution_->fault()}, {"navigation_attempt_id", execution_->attempt()}}.dump();
+      {"fault_reason", execution_->fault()}, {"task_failure", execution_->taskFailure()},
+      {"route_waiting", execution_->routeWaiting()},
+      {"route_wait_stage", execution_->routeWaiting() ? execution_->routeWaitStage(status_now) : ""},
+      {"route_timeout_stage", execution_->lastRouteTimeoutStage()},
+      {"route_timeout_detail", execution_->lastRouteTimeoutDetail()},
+      {"navigation_attempt_id", execution_->attempt()}}.dump();
     try {diagnostics_pub_->publish(status);}
     catch (const std::exception &) {execution_->fail("execution_status_publish_failed");}
   }
@@ -552,12 +574,17 @@ void NeuPANController::updateRoute(const geometry_msgs::msg::PoseStamped & pose)
 {
   {
     std::lock_guard<std::mutex> lock(mutex_);
+    const double now = monotonicNow();
     if (!shadow_mode_ && active_ && plan_valid_ &&
       committed_route_version_ >= 0 && !committed_path_.poses.empty() &&
       !r1_neupan_runtime::sameRouteGeometry(published_path_, committed_path_) &&
-      execution_->expiredRouteCanRestore(monotonicNow()))
+      execution_->expiredRouteCanRestore(now))
     {
-      publishDiagnostic("info", "route_candidate_expired_restoring_committed");
+      const auto stage = execution_->routeWaitStage(now);
+      const auto detail = execution_->sourceEvidenceState(now);
+      pending_route_.reset();
+      publishDiagnostic("info", "route_candidate_expired_restoring_committed:stage=" +
+        stage + ":detail=" + detail);
       publishPlanLocked(committed_path_, true);
       return;
     }

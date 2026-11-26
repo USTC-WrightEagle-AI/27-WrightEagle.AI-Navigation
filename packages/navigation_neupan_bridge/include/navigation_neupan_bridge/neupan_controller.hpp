@@ -183,6 +183,7 @@ private:
   bool plan_valid_{false};
   bool terminal_approach_active_{false};
   bool localization_ready_observed_{false};
+  bool route_timeout_diagnostic_sent_{false};
   int path_version_{0};
   // The worker starts without a goal at version -1.  Retaining that origin
   // keeps independently delivered path and goal updates on the same contract.

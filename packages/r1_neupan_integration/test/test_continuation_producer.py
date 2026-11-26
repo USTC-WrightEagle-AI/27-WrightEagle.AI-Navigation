@@ -87,6 +87,54 @@ class Producer(unittest.TestCase):
         self.assertEqual(self.published({1: self.event(4, 3), 2: self.event(4, 4, parent=candidate)}),
                          proofs)
 
+    def test_finishing_old_trajectory_prioritizes_replacement_and_ignores_stale_pending(self):
+        node = self.node
+        stopped_parent = dict(
+            self.parent, planner_result_monotonic=self.now - .6,
+            trajectory=dict(step_sec=.2, controls=[[0., 0.]] * 5))
+        node._continuation_plans = {1: ContinuationPlan(stopped_parent, 1)}
+        self.fields.update(path_version=2, goal_version=1)
+        candidate2 = dict(self.parent, request_id=2, cycle_id=2, path_version=2, goal_version=1,
+                          scan_counter=2, planner_result_monotonic=self.now - .2)
+        node._remember_continuation(candidate2, node._execution_store.active)
+        # Even before Guard echoes continuation_parent_request_id or pending_id,
+        # an expiring/stationary old trajectory prioritizes validating replacement 2.
+        node._continuation_status_callback(SimpleNamespace(data=json.dumps(dict(
+            self.fields, schema="r1_collision_guard_status_v1", monotonic=self.now,
+            trajectory_active_request_id=1, trajectory_pending_request_id=0,
+            continuation_parent_request_id=0, output_linear_x=0., output_angular_z=0.,
+            actual_linear_x=0., actual_angular_z=0.))))
+        self.assertEqual(node._replacement_to_validate_first(node._execution_store.active, self.now), 2)
+
+        # Moving old trajectory still retains priority until its tail is stationary/finishing.
+        moving_parent = dict(
+            self.parent, planner_result_monotonic=self.now - .1,
+            trajectory=dict(step_sec=.2, controls=[[.2, 0.]] * 5))
+        node._continuation_plans[1] = ContinuationPlan(moving_parent, 1)
+        node._continuation_status_callback(SimpleNamespace(data=json.dumps(dict(
+            self.fields, schema="r1_collision_guard_status_v1", monotonic=self.now + .01,
+            trajectory_active_request_id=1, trajectory_pending_request_id=2,
+            continuation_parent_request_id=1, output_linear_x=.2, output_angular_z=0.,
+            actual_linear_x=.18, actual_angular_z=0.))))
+        self.assertEqual(node._replacement_to_validate_first(node._execution_store.active, self.now + .01), 0)
+
+        # When route restores/updates to path_version=3 while Guard status still carries stale
+        # trajectory_pending_request_id=2 (from path 2), latest request 3 must replace stale pending 2.
+        node._continuation_plans[1] = ContinuationPlan(stopped_parent, 1)
+        self.fields.update(path_version=3, goal_version=2)
+        candidate3 = dict(self.parent, request_id=3, cycle_id=3, path_version=3, goal_version=2,
+                          scan_counter=3, planner_result_monotonic=self.now - .1)
+        node._remember_continuation(candidate3, node._execution_store.active)
+        node._continuation_status_callback(SimpleNamespace(data=json.dumps(dict(
+            self.fields, schema="r1_collision_guard_status_v1", monotonic=self.now + .02,
+            path_version=2, goal_version=1,
+            trajectory_active_request_id=1, trajectory_pending_request_id=2,
+            continuation_parent_request_id=1, output_linear_x=0., output_angular_z=0.,
+            actual_linear_x=0., actual_angular_z=0.))))
+        scheduled = [p.source["request_id"] for p in node._continuation_sources(node._execution_store.active, self.now + .02)]
+        self.assertEqual(scheduled, [1, 3])
+        self.assertEqual(node._replacement_to_validate_first(node._execution_store.active, self.now + .02), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

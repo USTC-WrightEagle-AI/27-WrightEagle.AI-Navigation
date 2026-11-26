@@ -115,4 +115,34 @@ class ContinuationWorkerTest(unittest.TestCase):
         self.assertFalse(worker.submit(context=context,scan_counter=4,scan_received_monotonic=now,
             pose_received_monotonic=now,input_timeout=.75,state=np.zeros((3,1)),points=np.empty((2,0))))
 
+    def test_route_switch_seeds_velocity_from_measured_speed(self):
+        import tempfile
+        from r1_neupan_integration.n1_16_bridge import ProductionWholeCoreClient
+        with tempfile.TemporaryDirectory() as temp:
+            client = ProductionWholeCoreClient(
+                temp,
+                str(ROOT / 'packages/navigation_neupan_bridge/config/planner_r1_hw1.yaml'),
+                str(ROOT / 'packages/r1_neupan_integration/config/models/dune_model_5000.pth'),
+                {}, None, torch_intraop=1, torch_interop=1, warmup_count=0, timeout_sec=10.)
+            self.addCleanup(client.close)
+            x = np.linspace(0., 4., 41)
+            path1 = np.vstack((x, np.zeros_like(x), np.zeros_like(x), np.ones_like(x)))
+            state = np.zeros((3, 1))
+            points = np.array([[10.0], [10.0]])
+            client.startup(path1, state, points, 1)
+            out1, rec1 = client.solve(
+                state, points, path1, 1, 1, time.monotonic(),
+                cycle_id=1, goal_version=0,
+                measured_velocity=np.array([[0.0], [0.0]]))
+            self.assertTrue(rec1["finite"])
+            path2 = np.vstack((x, 0.25 * np.sin(x * 0.5), np.zeros_like(x), np.ones_like(x)))
+            out2, rec2 = client.solve(
+                np.array([[0.2], [0.0], [0.0]]), points, path2, 2, 2, time.monotonic(),
+                cycle_id=2, goal_version=1,
+                measured_velocity=np.array([[0.25], [0.0]]))
+            self.assertTrue(rec2["finite"])
+            v0 = float(np.asarray(out2["action"]).reshape(-1)[0])
+            self.assertGreater(v0, 0.15)
+            self.assertLessEqual(abs(v0 - 0.25), 0.16)
+
 if __name__=='__main__':unittest.main()

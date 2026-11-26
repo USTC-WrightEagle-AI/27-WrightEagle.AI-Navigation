@@ -570,12 +570,33 @@ class N116Node(N115Node):
             return ()
         return (status["trajectory_active_request_id"], status["trajectory_pending_request_id"])
 
+    def _continuation_candidate_ids(self, active, now):
+        plans = self._continuation_plans
+        latest = next(reversed(plans), 0)
+        guard_ids = self._continuation_guard_ids(active, now)
+        if not guard_ids:
+            return [latest] if latest in plans else []
+        current, pending = guard_ids
+        ordered = [current]
+        # Only retain Guard's staged pending candidate when it belongs to the
+        # active route context; a restored or superseded route moves latest first.
+        fields = active.fields() if active is not None else {}
+        pending_plan = plans.get(pending)
+        if (pending_plan is not None and active is not None and
+                pending_plan.source.get("path_version") == fields.get("path_version") and
+                pending_plan.source.get("goal_version") == fields.get("goal_version")):
+            ordered.append(pending)
+            ordered.append(latest)
+        else:
+            ordered.append(latest)
+            ordered.append(pending)
+        return list(dict.fromkeys(ordered))
+
     def _continuation_sources(self, active, now):
         # Schedule the acknowledged parent and a single replacement. Status
         # guides work only; each proof is still checked by the controller and guard.
         plans = self._continuation_plans
-        latest = next(reversed(plans), 0)
-        ids = dict.fromkeys((*self._continuation_guard_ids(active, now), latest))
+        ids = self._continuation_candidate_ids(active, now)
         return [plans[key] for key in ids if key in plans and
                 now < plans[key].end_monotonic and
                 self._continuation_context_is_live(plans[key].source, active)][:2]
@@ -586,22 +607,42 @@ class N116Node(N115Node):
             return 0
         current, pending = ids
         plans = self._continuation_plans
-        lane = plans.get(current)
-        if lane is None or pending == current or pending not in plans:
+        latest = next(reversed(plans), 0)
+        candidate_order = []
+        fields = active.fields() if active is not None else {}
+        pending_plan = plans.get(pending)
+        if (pending_plan is not None and active is not None and
+                pending_plan.source.get("path_version") == fields.get("path_version") and
+                pending_plan.source.get("goal_version") == fields.get("goal_version")):
+            candidate_order = [pending, latest]
+        else:
+            candidate_order = [latest, pending]
+        target = next((key for key in candidate_order if key and key != current and
+                       key in plans and now < plans[key].end_monotonic and
+                       self._continuation_context_is_live(plans[key].source, active)), 0)
+        if not target:
             return 0
+        lane = plans.get(current)
+        if lane is None or now >= lane.end_monotonic:
+            return target
         status = self._continuation_guard_status
-        if (status.get("continuation_parent_request_id") != current or
+        parent_id = status.get("continuation_parent_request_id")
+        if (parent_id not in (0, None, current) or
                 abs(status.get("output_linear_x", 1.)) > .005 or
-                abs(status.get("output_angular_z", 1.)) > .005 or
-                abs(status.get("actual_linear_x", 1.)) > .02 or
-                abs(status.get("actual_angular_z", 1.)) > .04):
+                abs(status.get("output_angular_z", 1.)) > .005):
             return 0
         trajectory = lane.source["trajectory"]
+        step_sec = trajectory["step_sec"]
         elapsed = now - lane.source["planner_result_monotonic"]
-        knot = max(0, int(elapsed / trajectory["step_sec"]))
+        knot = max(0, int(elapsed / step_sec))
+        controls = trajectory["controls"]
         stationary_tail = all(abs(v) <= .005 and abs(w) <= .005
-                              for v, w in trajectory["controls"][knot:])
-        return pending if stationary_tail else 0
+                              for v, w in controls[knot:])
+        horizon_finishing = (now >= lane.end_monotonic - step_sec or
+                             knot + 1 >= len(controls))
+        stationary_actual = (abs(status.get("actual_linear_x", 1.)) <= .02 and
+                             abs(status.get("actual_angular_z", 1.)) <= .04)
+        return target if stationary_tail and (stationary_actual or horizon_finishing) else 0
 
     def _remember_continuation(self, planner_result, active):
         worker = self._continuation_worker

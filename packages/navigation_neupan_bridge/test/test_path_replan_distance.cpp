@@ -113,3 +113,80 @@ TEST(RouteUpdate, DetectsInPlaceRotationBeforeTranslation)
   const auto candidate = makePath({{0, 0, 1.0}, {0, 0, 0}, {3, 0, 0}});
   EXPECT_TRUE(shouldUpdate(old, candidate, 0, 0));
 }
+
+namespace
+{
+nav_msgs::msg::Path makePathWithStartYaw(
+  std::initializer_list<std::array<double, 3>> knots)
+{
+  return makePath(knots);
+}
+
+bool shouldUpdateWithPose(
+  const nav_msgs::msg::Path & old, const nav_msgs::msg::Path & candidate,
+  double x, double y, double yaw_rad, double grid = 0.10, double lookahead = 1.0)
+{
+  geometry_msgs::msg::Pose robot;
+  robot.position.x = x;
+  robot.position.y = y;
+  robot.orientation.z = std::sin(yaw_rad * 0.5);
+  robot.orientation.w = std::cos(yaw_rad * 0.5);
+  return routeChangesAhead(candidate, old, robot, grid, lookahead);
+}
+}  // namespace
+
+TEST(RouteUpdate, IgnoresMovedStartResamplingAndShortReconnectionPrefix)
+{
+  // HW1-like local costmap parameters (grid = 0.10 m, lookahead = 1.0 m).
+  const auto published = makePath({
+    {0.0, 0.0, 0.0}, {1.0, 0.0, 0.0}, {2.0, 0.0, 0.0}, {3.0, 0.0, 0.0}});
+  // Densely resampled candidate starting at moved, laterally offset pose (0.4, 0.22)
+  // that smoothly reconnects back onto the published centerline within ~0.45 m.
+  const auto reconnecting = makePath({
+    {0.4, 0.22, -0.3}, {0.6, 0.14, -0.3}, {0.8, 0.03, -0.1},
+    {1.0, 0.0, 0.0}, {1.25, 0.0, 0.0}, {1.5, 0.0, 0.0},
+    {2.0, 0.0, 0.0}, {3.0, 0.0, 0.0}});
+  EXPECT_FALSE(shouldUpdateWithPose(published, reconnecting, 0.4, 0.22, -0.2, 0.10, 1.0));
+
+  // Opposite-side obstacle bypass from an offset pose must STILL be detected as material.
+  const auto pub_left = makePath({
+    {0.0, 0.0, 0.0}, {0.8, 0.35, 0.0}, {1.6, 0.0, 0.0}, {3.0, 0.0, 0.0}});
+  const auto cand_right = makePath({
+    {0.2, -0.05, -0.3}, {0.8, -0.35, 0.0}, {1.6, 0.0, 0.0}, {3.0, 0.0, 0.0}});
+  EXPECT_TRUE(shouldUpdateWithPose(pub_left, cand_right, 0.2, -0.05, -0.1, 0.10, 1.0));
+}
+
+TEST(RouteUpdate, TracksInPlaceRotationProgressAndDetectsMidLookaheadTurns)
+{
+  const auto pub = makePath({
+    {0.0, 0.0, 0.0}, {0.0, 0.0, 0.75}, {0.0, 0.0, 1.5}, {3.0, 0.0, 1.5}});
+  // Robot halfway through the initial rotation (yaw = 0.8 -> remaining 0.8 -> 1.5).
+  const auto remaining = makePath({
+    {0.0, 0.0, 0.8}, {0.0, 0.0, 1.5}, {3.0, 0.0, 1.5}});
+  EXPECT_FALSE(shouldUpdateWithPose(pub, remaining, 0.0, 0.0, 0.8, 0.10, 1.0));
+
+  // Initial turn finished at target yaw 1.5.
+  const auto finished = makePath({{0.0, 0.0, 1.5}, {3.0, 0.0, 1.5}});
+  EXPECT_FALSE(shouldUpdateWithPose(pub, finished, 0.0, 0.0, 1.5, 0.10, 1.0));
+
+  // Opposite rotation direction must switch immediately.
+  const auto reversed_turn = makePath({
+    {0.0, 0.0, 0.0}, {0.0, 0.0, -1.5}, {3.0, 0.0, -1.5}});
+  EXPECT_TRUE(shouldUpdateWithPose(pub, reversed_turn, 0.0, 0.0, 0.0, 0.10, 1.0));
+
+  // Newly inserted mid-lookahead in-place turn at x=0.5 must be detected.
+  const auto straight = makePath({{0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 1.0, 1.57}});
+  const auto mid_turn = makePath({
+    {0.0, 0.0, 0.0}, {0.5, 0.0, 0.0}, {0.5, 0.0, 1.57}, {0.5, 1.0, 1.57}});
+  EXPECT_TRUE(shouldUpdateWithPose(straight, mid_turn, 0.0, 0.0, 0.0, 0.10, 1.0));
+}
+
+TEST(RouteUpdate, DetectsMidLookaheadReverseGearSegment)
+{
+  const double pi = std::acos(-1.0);
+  const auto forward = makePath({
+    {0.0, 0.0, 0.0}, {0.4, 0.0, 0.0}, {1.2, 0.0, 0.0}});
+  const auto reverse_mid = makePath({
+    {0.0, 0.0, 0.0}, {0.4, 0.0, pi}, {1.2, 0.0, pi}});
+  EXPECT_TRUE(shouldUpdateWithPose(forward, reverse_mid, 0.0, 0.0, 0.0, 0.10, 1.0));
+}

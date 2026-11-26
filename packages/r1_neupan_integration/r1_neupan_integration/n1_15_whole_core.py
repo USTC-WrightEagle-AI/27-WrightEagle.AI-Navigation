@@ -1183,6 +1183,21 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                         previous_velocity.shape == planner.cur_vel_array.shape and
                         np.isfinite(previous_velocity).all()):
                     planner.cur_vel_array = previous_velocity
+                measured_record = request.get("measured_velocity")
+                if measured_record is not None:
+                    measured_vec = np.asarray(_unpack_array(measured_record), dtype=np.float64).reshape(-1)
+                    if measured_vec.size >= 2 and np.isfinite(measured_vec[:2]).all():
+                        upper = np.asarray(planner.robot.max_speed, dtype=np.float64).reshape(2)
+                        lower = np.asarray(getattr(planner.robot, "speed_lower_bound", -upper), dtype=np.float64).reshape(2)
+                        clipped = np.clip(measured_vec[:2], lower, upper)
+                        seed_mismatch = (
+                            not retain_intent
+                            or previous_velocity is None
+                            or abs(float(previous_velocity[0, 0]) - float(clipped[0])) > 0.05
+                            or abs(float(previous_velocity[1, 0]) - float(clipped[1])) > 0.1
+                        )
+                        if seed_mismatch and hasattr(planner, "cur_vel_array"):
+                            planner.cur_vel_array = np.repeat(clipped.reshape(2, 1), planner.T, axis=1)
                 if hasattr(planner, "preferred_avoidance_side"):
                     planner.preferred_avoidance_side = previous_side
                     planner.preferred_avoidance_mode = previous_mode
