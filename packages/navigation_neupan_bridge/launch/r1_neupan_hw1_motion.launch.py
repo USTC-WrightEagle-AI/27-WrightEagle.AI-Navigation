@@ -239,6 +239,7 @@ def _build(context):
             # Calibrated return samples follow their own link TF, never base_link.
             # Only the front Livox cloud uses these samples; the rear scan uses geometry.
             "confirmed_livox_echo_file": os.path.join(config_dir, "confirmed_livox_link_echo.json"),
+            "joint_echo_padding_m": 0.10,
             **extra_meshes,
         }],
     ) if use_3d else None

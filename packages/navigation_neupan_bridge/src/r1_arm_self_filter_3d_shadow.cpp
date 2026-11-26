@@ -33,6 +33,7 @@
 #include <nlohmann/json.hpp>
 #include "navigation_neupan_bridge/arm_mesh_resources.hpp"
 #include "navigation_neupan_bridge/mesh_surface_query.hpp"
+#include "navigation_neupan_bridge/joint_echo_region.hpp"
 #include "navigation_neupan_bridge/sensor_time_bins.hpp"
 
 namespace navigation_neupan_bridge
@@ -44,6 +45,7 @@ struct MeshEntry
 {
   std::string frame;
   std::unique_ptr<MeshSurfaceQuery> mesh;
+  Eigen::AlignedBox3d bounds;
 };
 struct EchoTemplate
 {
@@ -67,6 +69,10 @@ public:
   : Node("r1_arm_self_filter_3d_shadow"), tf_(get_clock()), listener_(tf_)
   {
     const double tolerance=declare_parameter<double>("surface_tolerance_m", .02);
+    joint_echo_padding_m_ = declare_parameter<double>("joint_echo_padding_m", 0.);
+    if (!std::isfinite(joint_echo_padding_m_) || joint_echo_padding_m_ < 0.) {
+      throw std::invalid_argument("invalid_joint_echo_padding");
+    }
     bin_ns_=static_cast<std::int64_t>(declare_parameter<double>("time_bin_sec", .005)*1e9);
     span_ns_=static_cast<std::int64_t>(declare_parameter<double>("max_scan_span_sec", .20)*1e9);
     tf_wait_=declare_parameter<double>("tf_wait_sec", .12);
@@ -121,7 +127,22 @@ public:
       auto geometry=std::make_unique<MeshSurfaceQuery>(vertices,triangles,tolerance,cell_size);
       if (geometry->hasClosedSurface()) {++closed_meshes_;}
       else {open_mesh_frames_.push_back(resource.frame);}
-      meshes_.push_back({resource.frame,std::move(geometry)});
+      Eigen::AlignedBox3d bounds;
+      for (const auto & vertex : vertices) {bounds.extend(vertex);}
+      meshes_.push_back({resource.frame, std::move(geometry), bounds});
+    }
+    if (joint_echo_padding_m_ > 0.) {
+      const auto mesh_index = [this](const std::string & frame) {
+        const auto found = std::find_if(meshes_.begin(), meshes_.end(),
+          [&frame](const auto & mesh) {return mesh.frame == frame;});
+        if (found == meshes_.end()) {
+          throw std::invalid_argument("missing_joint_echo_mesh:" + frame);
+        }
+        return static_cast<std::size_t>(found - meshes_.begin());
+      };
+      for (const auto & [parent, child] : articulatedMeshPairs()) {
+        joint_mesh_pairs_.emplace_back(mesh_index(parent), mesh_index(child));
+      }
     }
     const auto echo_file=declare_parameter<std::string>("confirmed_livox_echo_file", "");
     if (!echo_file.empty()) {
@@ -298,6 +319,23 @@ private:
     }
     return valid>0;
   }
+  std::vector<JointEchoRegion> jointRegions(const Poses & poses) const
+  {
+    std::vector<JointEchoRegion> regions;
+    regions.reserve(joint_mesh_pairs_.size() * 2);
+    for (const auto & [parent, child] : joint_mesh_pairs_) {
+      if (!poses[child]) {continue;}
+      const fcl::Vector3d pivot = poses[child]->inverse().translation();
+      for (const auto link : {child, parent}) {
+        if (!poses[link]) {continue;}
+        auto region = JointEchoRegion::make(
+          meshes_[link].bounds, *poses[link], pivot, joint_echo_padding_m_, link, child);
+        if (region) {regions.push_back(std::move(*region));}
+      }
+    }
+    return regions;
+  }
+
   bool nearAnySurface(const fcl::Vector3d & point,const Poses & poses, std::string & matched_frame)
   {
     for (std::size_t i=0;i<meshes_.size();++i) {
@@ -398,6 +436,10 @@ private:
       Poses values;if (!posesFor(input.header.frame_id,time,values)) {return Outcome::WAIT_TF;}
       poses.emplace(index,std::move(values));
     }
+    std::map<std::uint32_t, std::vector<JointEchoRegion>> joint_regions;
+    for (const auto & [index, values] : poses) {
+      joint_regions.emplace(index, jointRegions(values));
+    }
     auto output=input;
     for (std::uint32_t row=0;row<output.height;++row) for (std::uint32_t col=0;col<output.width;++col) {
       auto * p=output.data.data()+static_cast<std::size_t>(row)*output.row_step+
@@ -408,15 +450,29 @@ private:
       if (stamp<start && start-stamp<=1024) {stamp=start;}
       const auto bin=*sensorTimeBin(start,stamp,bin_ns_,span_ns_);
       std::string matched_frame;
-      const bool mesh_echo=nearAnySurface({x,y,z},poses.at(bin.index),matched_frame);
-      const bool calibrated_echo=!mesh_echo && nearConfirmedEcho({x,y,z},poses.at(bin.index),input.header.frame_id,matched_frame);
-      if (mesh_echo || calibrated_echo) {
+      const auto & regions = joint_regions.at(bin.index);
+      const fcl::Vector3d point(x, y, z);
+      const auto region = std::find_if(regions.begin(), regions.end(),
+        [&point](const JointEchoRegion & candidate) {return candidate.contains(point);});
+      const bool joint_echo = region != regions.end();
+      if (joint_echo) {
+        matched_frame = meshes_[region->link].frame;
+        ++removed_by_mesh_[matched_frame];
+      }
+      const bool mesh_echo = !joint_echo && nearAnySurface(point, poses.at(bin.index), matched_frame);
+      const bool calibrated_echo = !joint_echo && !mesh_echo &&
+        nearConfirmedEcho(point, poses.at(bin.index), input.header.frame_id, matched_frame);
+      if (joint_echo || mesh_echo || calibrated_echo) {
         if (removed_sample_.size()<64) {
           removed_sample_.push_back({{"index",static_cast<std::size_t>(row)*output.width+col},
             {"xyz_sensor",{x,y,z}},{"point_stamp_ns",stamp},
             {"pose_stamp_ns",bin.representative_ns},
-            {"reason",calibrated_echo?"confirmed_link_echo":"robot_mesh"},
+            {"reason", joint_echo ? "joint_echo_region" :
+              (calibrated_echo ? "confirmed_link_echo" : "robot_mesh")},
             {"mesh_frame",matched_frame}});
+          if (joint_echo) {
+            removed_sample_.back()["joint_frame"] = meshes_[region->joint].frame;
+          }
         }
         invalidate(p,offsets.x);invalidate(p,offsets.y);invalidate(p,offsets.z);++removed;
       }
@@ -554,6 +610,8 @@ private:
   tf2_ros::Buffer tf_;tf2_ros::TransformListener listener_;
   std::vector<MeshEntry> meshes_;
   std::vector<EchoTemplate> echo_templates_;
+  std::vector<std::pair<std::size_t, std::size_t>> joint_mesh_pairs_;
+  double joint_echo_padding_m_{0.};
   std::map<std::string,std::size_t> removed_by_mesh_;
   std::vector<nlohmann::json> removed_sample_;
   std::size_t closed_meshes_{0},additional_meshes_{0};std::vector<std::string> open_mesh_frames_;
