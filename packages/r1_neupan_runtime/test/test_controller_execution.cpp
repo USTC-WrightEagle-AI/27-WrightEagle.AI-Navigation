@@ -198,6 +198,28 @@ TEST_F(Execution, SupersedingUncommittedRoutePreservesOnlyCurrentAuthority)
   runtime.guard(ack, 100.12);
   EXPECT_TRUE(runtime.routeCommitted(100.12));
 }
+TEST_F(Execution, RouteProposalWaitsForMotionCommitOrFreshStationaryResult)
+{
+  armed();
+  ASSERT_TRUE(runtime.canSupersedeRoute(100.02));
+  runtime.plan(2, 1, 100.03);
+  ASSERT_TRUE(runtime.tick(100.03));
+  EXPECT_FALSE(runtime.canSupersedeRoute(100.03));
+
+  auto rejected = source(100.04, 2);
+  rejected["command"]["linear_x"] = 0.;
+  EXPECT_FALSE(runtime.source(rejected, 100.04));
+  EXPECT_FALSE(runtime.canSupersedeRoute(100.04));
+
+  ASSERT_TRUE(runtime.source(source(100.05, 3, "attempt-a", 2, 1), 100.05));
+  EXPECT_FALSE(runtime.canSupersedeRoute(100.05));
+  auto stopped = source(100.06, 4, "attempt-a", 2, 1);
+  stopped["command"]["linear_x"] = 0.;
+  ASSERT_TRUE(runtime.source(stopped, 100.06));
+  EXPECT_TRUE(runtime.canSupersedeRoute(100.06));
+  EXPECT_FALSE(runtime.canSupersedeRoute(101.));
+}
+
 TEST_F(Execution, NoImplicitArmOrFirstResultAuthorization) {
   runtime.guard(guard(), 100.);
   EXPECT_THROW(runtime.begin("authority-a", "attempt-a", 100.), std::exception);

@@ -35,6 +35,7 @@ def test_blocked_turn_retreats_then_pivots_without_overlap():
     pivot = modes.index("explicit_rotation")
     assert all(m == "explicit_escape" for m in modes[:pivot])
     assert all(a[0, 0] < 0 for a in actions[:pivot])
+    assert max(-a[0, 0] for a in actions[:pivot]) >= .10
     assert all(m == "explicit_rotation" for m in modes[pivot:])
     assert np.linalg.norm(state[:2]) < .2
     action, info = core(state, obstacle, measured_velocity=measured)

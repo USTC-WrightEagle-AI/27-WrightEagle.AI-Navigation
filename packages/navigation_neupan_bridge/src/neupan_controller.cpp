@@ -557,6 +557,14 @@ void NeuPANController::updateRoute(const geometry_msgs::msg::PoseStamped & pose)
   std::lock_guard<std::mutex> lock(mutex_);
   if (!pending_route_ || !active_ || !plan_valid_ || terminal_approach_active_ ||
     (!shadow_mode_ && (!execution_->active() || execution_->faulted()))) {return;}
+  // A goal-only terminal preview may defer without returning a source.
+  const bool terminal_preview = published_path_.poses.size() == 2 &&
+    published_path_.poses.front().pose == published_path_.poses.back().pose;
+  if (!shadow_mode_ && !terminal_preview && !execution_->canSupersedeRoute(monotonicNow())) {
+    return;
+  }
+  // Keep just the newest candidate while a published route is solving or
+  // entering the command chain. Publishing again would invalidate that solve.
   if (routeChangesAhead(*pending_route_, published_path_, route_pose.pose, grid, lookahead)) {
     auto candidate = std::move(*pending_route_);
     pending_route_.reset();

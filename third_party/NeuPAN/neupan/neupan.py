@@ -596,6 +596,28 @@ class neupan(torch.nn.Module):
         self.pan.current_nom_values = [None, None, None, None]
         return np_to_tensor(rollout), np_to_tensor(controls), np_to_tensor(knot_min.reshape(1, -1))
 
+    def _retime_reverse_escape(self, previous, distance, step, reverse_limit):
+        """Use the retreat distance to accelerate and leave room to stop."""
+        if distance <= 0.0 or step[0] <= 0.0:
+            return None
+        controls = np.zeros((2, self.T))
+        control = previous.copy()
+        for i in range(self.T):
+            remaining_steps = self.T - 1 - i
+            # For speed v and n braking knots, stopping travel is
+            # dt * (n*v - step[0]*n*(n-1)/2), including this knot.
+            remaining_speed_sum = max(0.0, distance) / self.dt
+            knots = max(1, int(np.ceil(
+                (np.sqrt(1.0 + 8.0 * remaining_speed_sum / step[0]) - 1.0) / 2.0)))
+            distance_bound = remaining_speed_sum / knots + step[0] * (knots - 1) / 2.0
+            speed = min(reverse_limit, distance_bound, step[0] * remaining_steps)
+            control = np.clip([-speed, 0.0], control - step, control + step)
+            controls[:, i] = control
+            distance += control[0] * self.dt
+        if distance < -1e-7:
+            return None
+        return controls
+
     def _explicit_rotation_escape(self, state, remaining, points, velocities,
                                   measured_velocity, point_heights, point_scope):
         """Check the reposition and the possible remaining turn from its stopped end."""
@@ -634,19 +656,30 @@ class neupan(torch.nn.Module):
             modes.insert(0, preferred_mode)
         diagnostics = [direct]
         candidates = []
-        for direction, curve in modes:
+        profiles = [(mode, retimed) for mode in modes
+                    for retimed in ((True, False) if mode == (-1, 0) else (False,))]
+        for mode, retimed in profiles:
+            direction, curve = mode
             if curve and candidates:
                 break
-            mode = (direction, curve)
+            if not retimed and mode == (-1, 0) and any(
+                    c[0] and c[3] == mode for c in candidates):
+                continue
             linear_limit = limits[0] if direction > 0 else reverse_limit
-            desired = np.array([direction * min(speed, linear_limit), curve * curve_speed])
-            controls = np.zeros((2, self.T))
-            control = previous.copy()
-            for i in range(self.T):
-                braking_bound = step * (self.T - 1 - i)
-                target_control = np.clip(desired, -braking_bound, braking_bound)
-                control = np.clip(target_control, control - step, control + step)
-                controls[:, i] = control
+            if retimed:
+                distance = min(speed, reverse_limit) * (self.T - 1) * self.dt
+                controls = self._retime_reverse_escape(previous, distance, step, reverse_limit)
+                if controls is None:
+                    continue
+            else:
+                desired = np.array([direction * min(speed, linear_limit), curve * curve_speed])
+                controls = np.zeros((2, self.T))
+                control = previous.copy()
+                for i in range(self.T):
+                    braking_bound = step * (self.T - 1 - i)
+                    target_control = np.clip(desired, -braking_bound, braking_bound)
+                    control = np.clip(target_control, control - step, control + step)
+                    controls[:, i] = control
             if np.max(np.abs(controls[:, -1])) > 1e-7:
                 continue
             dense = self._rollout_controls(state, controls, subdivisions=3)
@@ -667,7 +700,8 @@ class neupan(torch.nn.Module):
                               initial_penetration=initial_pen, final_penetration=final_pen,
                               progress=displacement, heading_progress_rad=0.,
                               first_effort=float(np.max(np.abs(controls[:, 0]) / np.maximum(step, 1e-9))),
-                              linearization_error=0., selected=False, escape_mode=list(mode))
+                              linearization_error=0., selected=False, escape_mode=list(mode),
+                              escape_retimed=retimed)
             diagnostics.append(diagnostic)
             if not feasible or displacement <= 1e-4:
                 continue
@@ -683,7 +717,7 @@ class neupan(torch.nn.Module):
             improved = clearance > baseline + 1e-4
             if pivot or improved:
                 candidates.append((pivot, clearance, displacement, mode, controls, rollout, distances, diagnostic))
-                if mode == preferred_mode and improved:
+                if mode == preferred_mode and improved and (pivot or not retimed):
                     candidates = candidates[-1:]
                     break
 

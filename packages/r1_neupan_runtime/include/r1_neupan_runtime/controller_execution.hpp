@@ -220,6 +220,17 @@ public:
            guard_payload_.value("authorization_state", "") == "ARMED";
   }
 
+  bool canSupersedeRoute(double now) const
+  {
+    if (routeCommitted(now)) {return true;}
+    const auto & source = monitor_.latestSource();
+    // A stopped route can need a new path to make progress even if it
+    // never reaches ARMED. A result from the previous route cannot unlock it.
+    return active_ && !faulted() && task_failure_.empty() && source &&
+           source->context.path == path_ && source->context.goal == goal_ &&
+           freshSource(*source, now) && source->linear == 0. && source->angular == 0.;
+  }
+
   bool permitted(double now)
   {
     watchdog(now);
