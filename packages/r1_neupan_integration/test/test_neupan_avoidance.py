@@ -668,3 +668,42 @@ def test_route_clearance_below_comfort_distance_does_not_force_a_detour():
     assert action[0, 0] > .15 and abs(action[1, 0]) < .005
     assert len(info["avoidance_candidates"]) == 1
     assert info["avoidance_candidates"][0]["verified_route_tracking"]
+
+
+def test_along_route_prefix_stays_straight_until_the_turn_anchor(monkeypatch):
+    core = planner()
+    core.set_dynamic_geometry([])
+    core.set_initial_path([
+        *[np.array([[x], [0.], [0.], [1.]]) for x in np.linspace(0., 1.1, 23)],
+        np.array([[1.1], [0.], [np.pi / 2], [1.]]),
+        *[np.array([[1.1], [y], [np.pi / 2], [1.]]) for y in np.linspace(.1, 2., 20)],
+    ])
+    state = np.array([[.58], [0.], [0.]])
+    measured = np.array([[.22], [0.]])
+    x = np.linspace(0., 1.15, 24)
+    scene = np.vstack((np.tile(x, 2), np.repeat([.32, -.32], x.size)))
+
+    def unexpected_search(*args, **kwargs):
+        raise AssertionError("a verified straight exit should not open the bypass search")
+
+    monkeypatch.setattr(core, "_solve_candidates", unexpected_search)
+    action, info = core(state, scene, measured_velocity=measured, observed_state=state)
+    assert info["route_tracking"]["tracking_prefix"]
+    assert action[0, 0] > 0. and abs(action[1, 0]) < 1.e-6
+    trajectory = info["state_tensor"].detach().cpu().numpy()
+    controls = info["vel_tensor"].detach().cpu().numpy()
+    assert np.max(trajectory[0]) <= 1.1 + 1.e-5
+    assert np.max(np.abs(trajectory[1])) < 1.e-5
+    assert min(controls[0]) >= -1.e-5
+
+
+def test_route_prefix_checks_live_wall_before_allowing_motion():
+    core = planner()
+    core.set_dynamic_geometry([])
+    state = np.zeros((3, 1))
+    wall = np.vstack((np.full(17, .8), np.linspace(-.65, .65, 17)))
+    _, info = core(state, wall, measured_velocity=np.array([[.15], [0.]]))
+    diagnostic = info["route_tracking"]
+    assert not diagnostic.get("tracking_prefix")
+    assert diagnostic["prefix_rejection"]["rejection"] == "swept_overlap"
+    assert diagnostic["prefix_rejection"]["conflict_witness"]["signed_clearance"] < 0.
