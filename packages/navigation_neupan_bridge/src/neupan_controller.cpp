@@ -1,6 +1,6 @@
 #include "rcl_interfaces/msg/set_parameters_result.hpp"
 #include "navigation_neupan_bridge/neupan_controller.hpp"
-#include "navigation_neupan_bridge/path_replan_distance.hpp"
+#include "r1_neupan_runtime/route_revision.hpp"
 #include "navigation_neupan_bridge/guard_recovery.hpp"
 
 #include <algorithm>
@@ -65,7 +65,7 @@ void NeuPANController::configure(
     throw nav2_core::PlannerException("NeuPANController parent expired during configure");
   }
   plugin_name_ = std::move(name);
-  (void)tf;
+  route_tf_ = std::move(tf);
   costmap_ros_ = std::move(costmap_ros);
 
   declareIfMissing(node_, plugin_name_ + ".navigation_frame", navigation_frame_);
@@ -264,6 +264,8 @@ void NeuPANController::configure(
     std::bind(&NeuPANController::runtimeTick, this));
 
   path_pub_ = node_->create_publisher<nav_msgs::msg::Path>(path_topic_, rclcpp::QoS(1));
+  active_path_pub_ = node_->create_publisher<nav_msgs::msg::Path>(
+    "/neupan_active_path", rclcpp::QoS(1).transient_local());
   goal_pub_ = node_->create_publisher<geometry_msgs::msg::PoseStamped>(goal_topic_, rclcpp::QoS(1));
   diagnostics_pub_ = node_->create_publisher<std_msgs::msg::String>(diagnostics_topic_, rclcpp::QoS(20));
   envelope_sub_ = node_->create_subscription<std_msgs::msg::String>(
@@ -301,7 +303,7 @@ void NeuPANController::cleanup()
   active_ = false;
   plan_valid_ = false;
   path_published_ = false;
-  route_update_gate_.reset();
+  pending_route_.reset();
   localization_ready_observed_ = false;
   envelope_recovery_active_ = false;
   envelope_ = Envelope{};
@@ -315,6 +317,7 @@ void NeuPANController::cleanup()
   execution_context_pub_.reset();
   motion_grant_pub_.reset();
   path_pub_.reset();
+  active_path_pub_.reset();
   goal_pub_.reset();
   diagnostics_pub_.reset();
   envelope_sub_.reset();
@@ -350,7 +353,8 @@ void NeuPANController::beginExecution(const std::string & authority, const std::
   owner_lease_.begin(authority, execution_->boot(), attempt, monotonicNow());
   path_published_ = false; goal_published_ = false; plan_valid_ = false;
   terminal_approach_active_ = false;
-  route_update_gate_.reset(); envelope_ = Envelope{}; handover_envelope_ = Envelope{};
+  pending_route_.reset(); committed_route_version_ = -1;
+  envelope_ = Envelope{}; handover_envelope_ = Envelope{};
   envelope_recovery_active_ = false; guard_stop_active_ = false;
 }
 
@@ -397,12 +401,20 @@ void NeuPANController::endExecutionLocked(const std::string & reason)
   if (shadow_mode_ || !execution_ || !execution_->active()) {return;}
   auto end = executionContextLocked("END");
   const auto revoke = execution_->end(monotonicNow());
-  envelope_ = Envelope{}; plan_valid_ = false;  // invalidate locally before any IO
+  envelope_ = Envelope{}; plan_valid_ = false;
+  pending_route_.reset();
+  committed_route_version_ = -1;  // invalidate locally before any IO
   if (execution_context_pub_) {
     std_msgs::msg::String msg; msg.data = end.dump(); execution_context_pub_->publish(msg);
   }
   if (revoke && motion_grant_pub_) {
     std_msgs::msg::String msg; msg.data = revoke->dump(); motion_grant_pub_->publish(msg);
+  }
+  if (active_path_pub_) {
+    nav_msgs::msg::Path empty;
+    empty.header.frame_id = navigation_frame_;
+    empty.header.stamp = node_->now();
+    active_path_pub_->publish(empty);
   }
   publishDiagnostic("info", "execution_ended:" + reason);
 }
@@ -461,6 +473,7 @@ void NeuPANController::runtimeTick()
   }
   if (!active_ || !execution_->active()) {return;}
   try {
+    markRouteCommittedLocked(monotonicNow());
     // Ownership needs the exact execution identity before it can be confirmed.
     // Repeat this non-authorizing context even while waiting for the owner;
     // a missed first publication must not deadlock the ownership handshake.
@@ -504,74 +517,118 @@ void NeuPANController::setPlan(const nav_msgs::msg::Path & path)
     pose.header.frame_id = navigation_frame_;
   }
 
-  geometry_msgs::msg::PoseStamped goal = navigation_path.poses.back();
-  bool publish_path = false;
-  bool publish_goal = false;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!shadow_mode_ && (!execution_->active() || execution_->faulted())) {
+    throw nav2_core::PlannerException("setPlan_without_current_execution");
+  }
+  if (path_published_ && sameGoal(navigation_path.poses.back(), published_goal_)) {
+    if (terminal_approach_active_ ||
+      r1_neupan_runtime::sameRouteGeometry(navigation_path, published_path_))
+    {
+      pending_route_.reset();
+    } else {
+      const bool replaced = pending_route_.has_value();
+      pending_route_ = std::move(navigation_path);
+      publishDiagnostic("info", replaced ? "route_candidate_replaced" : "route_candidate_received");
+    }
+  } else {
+    pending_route_.reset();
+    publishPlanLocked(navigation_path);
+  }
+  plan_valid_ = true;
+}
+
+void NeuPANController::updateRoute(const geometry_msgs::msg::PoseStamped & pose)
+{
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!shadow_mode_ && (!execution_->active() || execution_->faulted())) {
-      throw nav2_core::PlannerException("setPlan_without_current_execution");
-    }
-    if (terminal_approach_active_ && sameGoal(goal, published_goal_)) {
-      return;
-    }
-    const auto now = std::chrono::steady_clock::now();
-    // Moderate route shifts need repeated evidence before resetting the
-    // asynchronous solver; a material new bend needs only one sample.
-    const bool route_departed = path_published_ && sameGoal(goal, published_goal_) &&
-      route_update_gate_.consider(navigation_path, published_path_, now);
-    publish_path = !path_published_ || !sameGoal(goal, published_goal_) || route_departed;
-    if (publish_path) {
-      handover_envelope_ = path_published_ && sameGoal(goal, published_goal_) && !shadow_mode_ ?
-        envelope_ : Envelope{};
-      // A proof can promote a newer source between control cycles. Snapshot
-      // the actual authorized old-route source, not a possibly older envelope.
-      if (path_published_ && sameGoal(goal, published_goal_) && !shadow_mode_) {
-        const auto & accepted = execution_->latestSource();
-        if (accepted && accepted->context.path == path_version_ && accepted->context.goal == goal_version_) {
-          handover_envelope_.linear_x=accepted->linear;handover_envelope_.angular_z=accepted->angular;
-          handover_envelope_.planner_result_monotonic=accepted->published;
-          handover_envelope_.planner_input_monotonic=accepted->input;
-          handover_envelope_.worker_generation=accepted->context.generation;
-          handover_envelope_.path_version=accepted->context.path;handover_envelope_.goal_version=accepted->context.goal;
-          handover_envelope_.valid=true;handover_envelope_.received_at=std::chrono::steady_clock::now();
-        }
-      }
-      ++path_version_;
-      published_path_ = navigation_path;
-      path_published_ = true;
-      route_update_gate_.published(now);
-      // The Python bridge advances both context versions on every path.
-      ++goal_version_;
-      published_goal_ = goal;
-      goal_published_ = true;
-      publish_goal = true;
-      envelope_ = Envelope{};
-      if (shadow_mode_) {worker_generation_ = -1;}
-      localization_ready_observed_ = false;
-      plan_published_at_ = std::chrono::steady_clock::now();
-      envelope_recovery_active_ = false;
-      if (!shadow_mode_) {
-        execution_->plan(path_version_, goal_version_, monotonicNow());
-        // Send route PREPARE synchronously, before publishing new Worker context.
-        // The Guard ACK, not local publication order, establishes invalidation.
-        const auto grant = ownerReadyLocked(monotonicNow()) ?
-          execution_->tick(monotonicNow()) : std::nullopt;
-        if (grant) {std_msgs::msg::String msg; msg.data = grant->dump(); motion_grant_pub_->publish(msg);}
+    if (!pending_route_) {return;}
+  }
+  auto route_pose = pose;
+  if (pose.header.frame_id != navigation_frame_) {
+    if (!route_tf_) {return;}
+    try {route_pose = route_tf_->transform(pose, navigation_frame_);}
+    catch (const tf2::TransformException &) {return;}
+  }
+  const auto * costmap = costmap_ros_ ? costmap_ros_->getCostmap() : nullptr;
+  if (!costmap) {return;}
+  const double grid = costmap->getResolution();
+  const double lookahead = 0.5 * std::min(costmap->getSizeInMetersX(), costmap->getSizeInMetersY());
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!pending_route_ || !active_ || !plan_valid_ || terminal_approach_active_ ||
+    (!shadow_mode_ && (!execution_->active() || execution_->faulted()))) {return;}
+  if (routeChangesAhead(*pending_route_, published_path_, route_pose.pose, grid, lookahead)) {
+    auto candidate = std::move(*pending_route_);
+    pending_route_.reset();
+    publishPlanLocked(candidate);
+  }
+}
+
+void NeuPANController::publishPlanLocked(const nav_msgs::msg::Path & path)
+{
+  const auto & goal = path.poses.back();
+  const double now = monotonicNow();
+  if (!shadow_mode_) {markRouteCommittedLocked(now);}
+  const bool same_task_revision = path_published_ && sameGoal(goal, published_goal_) && !shadow_mode_;
+  if (same_task_revision) {
+    // A superseded PREPARE may coexist with the last committed route. Preserve
+    // that route's snapshot until the real command chain confirms its successor.
+    if (committed_route_version_ == path_version_) {
+      handover_envelope_ = envelope_;
+      const auto & accepted = execution_->latestSource();
+      if (accepted && accepted->context.path == path_version_ &&
+        accepted->context.goal == goal_version_)
+      {
+        handover_envelope_.linear_x = accepted->linear;
+        handover_envelope_.angular_z = accepted->angular;
+        handover_envelope_.planner_result_monotonic = accepted->published;
+        handover_envelope_.planner_input_monotonic = accepted->input;
+        handover_envelope_.worker_generation = accepted->context.generation;
+        handover_envelope_.path_version = accepted->context.path;
+        handover_envelope_.goal_version = accepted->context.goal;
+        handover_envelope_.received_at = std::chrono::steady_clock::now();
+        handover_envelope_.valid = true;
       }
     }
-    plan_valid_ = true;
-    if (publish_path && !shadow_mode_) {publishExecutionContextLocked("ACTIVE");}
+  } else {
+    handover_envelope_ = Envelope{};
   }
-  if (publish_path) {
-    path_pub_->publish(navigation_path);
+  ++path_version_;
+  published_path_ = path;
+  path_published_ = true;
+  // The Python bridge advances both context versions on every path.
+  ++goal_version_;
+  published_goal_ = goal;
+  goal_published_ = true;
+  envelope_ = Envelope{};
+  if (shadow_mode_) {worker_generation_ = -1;}
+  localization_ready_observed_ = false;
+  plan_published_at_ = std::chrono::steady_clock::now();
+  envelope_recovery_active_ = false;
+  if (!shadow_mode_) {
+    execution_->plan(path_version_, goal_version_, now);
+    const auto grant = ownerReadyLocked(now) ? execution_->tick(now) : std::nullopt;
+    if (grant) {
+      std_msgs::msg::String msg;
+      msg.data = grant->dump();
+      motion_grant_pub_->publish(msg);
+    }
+    publishExecutionContextLocked("ACTIVE");
   }
-  if (publish_goal) {
-    goal_pub_->publish(goal);
-  }
-  if (publish_path) {
-    publishDiagnostic("info", "path_published");
-  }
+  path_pub_->publish(path);
+  goal_pub_->publish(goal);
+  publishDiagnostic("info", "path_published:" + std::to_string(path_version_));
+}
+
+void NeuPANController::markRouteCommittedLocked(double now)
+{
+  if (!path_published_ || committed_route_version_ == path_version_ ||
+    !execution_->routeCommitted(now)) {return;}
+  committed_route_version_ = path_version_;
+  auto path = published_path_;
+  path.header.stamp = node_->now();
+  active_path_pub_->publish(path);
+  publishDiagnostic("info", "path_committed:" + std::to_string(path_version_));
 }
 
 geometry_msgs::msg::TwistStamped NeuPANController::computeVelocityCommands(
@@ -579,6 +636,7 @@ geometry_msgs::msg::TwistStamped NeuPANController::computeVelocityCommands(
   const geometry_msgs::msg::Twist &,
   nav2_core::GoalChecker *)
 {
+  updateRoute(pose);
   Envelope envelope;
   std::optional<std::array<double,2>> continuation_action;
   geometry_msgs::msg::Twist gate_command;
@@ -786,7 +844,7 @@ geometry_msgs::msg::TwistStamped NeuPANController::computeVelocityCommands(
       std::lock_guard<std::mutex> lock(mutex_);
       plan_valid_ = false;
       path_published_ = false;
-      route_update_gate_.reset();
+      pending_route_.reset();
       goal_published_ = false;
       envelope_ = Envelope{};
       worker_generation_ = -1;
@@ -1006,6 +1064,7 @@ void NeuPANController::envelopeCallback(const std_msgs::msg::String::SharedPtr m
       if (execution_->source(payload, now)) {
         const auto source = r1_neupan_runtime::parseSource(payload, now);
         terminal_approach_active_ |= payload.value("terminal_approach", false);
+        if (terminal_approach_active_) {pending_route_.reset();}
         if (!envelope_.valid || source.published != envelope_.planner_result_monotonic) {
           envelope_.linear_x = source.linear; envelope_.angular_z = source.angular;
           envelope_.planner_result_monotonic = source.published;

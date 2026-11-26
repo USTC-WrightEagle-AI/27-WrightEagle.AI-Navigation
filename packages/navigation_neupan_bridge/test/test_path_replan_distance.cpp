@@ -1,3 +1,6 @@
+#include <array>
+#include <initializer_list>
+
 #include <gtest/gtest.h>
 #include "navigation_neupan_bridge/path_replan_distance.hpp"
 #include "navigation_neupan_bridge/route_update_gate.hpp"
@@ -40,47 +43,73 @@ TEST(PathReplanDistance, PrefixTrimmingAndTinyReplanStayStable) {
  EXPECT_LT(forwardRouteDeviation(candidate,current),0.15);
 }
 
-TEST(PathReplanDistance, StableModerateClearanceShiftIsPublished) {
- nav_msgs::msg::Path current, candidate;
- geometry_msgs::msg::PoseStamped pose;
- current.poses.push_back(pose); pose.pose.position.x=2; current.poses.push_back(pose);
- pose.pose.position.x=0; pose.pose.position.y=0.10; candidate.poses.push_back(pose);
- pose.pose.position.x=2; candidate.poses.push_back(pose);
- RouteUpdateGate gate;
- const auto start=RouteUpdateGate::TimePoint{};
- gate.published(start);
- EXPECT_FALSE(gate.consider(candidate,current,start+std::chrono::seconds(1)));
- EXPECT_TRUE(gate.consider(candidate,current,start+std::chrono::seconds(2)));
- gate.published(start+std::chrono::seconds(2));
- EXPECT_FALSE(gate.consider(candidate,candidate,start+std::chrono::seconds(3)));
+namespace
+{
+nav_msgs::msg::Path makePath(std::initializer_list<std::array<double, 3>> knots)
+{
+  nav_msgs::msg::Path path;
+  for (const auto & knot : knots) {
+    geometry_msgs::msg::PoseStamped pose;
+    pose.pose.position.x = knot[0];
+    pose.pose.position.y = knot[1];
+    pose.pose.orientation.z = std::sin(knot[2] * 0.5);
+    pose.pose.orientation.w = std::cos(knot[2] * 0.5);
+    path.poses.push_back(pose);
+  }
+  return path;
 }
 
-TEST(PathReplanDistance, AlternatingModerateRoutesDoNotResetWorker) {
- nav_msgs::msg::Path current, upper, lower;
- geometry_msgs::msg::PoseStamped pose;
- current.poses.push_back(pose); pose.pose.position.x=2; current.poses.push_back(pose);
- pose.pose.position.x=0; pose.pose.position.y=0.10; upper.poses.push_back(pose);
- pose.pose.position.x=2; upper.poses.push_back(pose);
- pose.pose.position.x=0; pose.pose.position.y=-0.10; lower.poses.push_back(pose);
- pose.pose.position.x=2; lower.poses.push_back(pose);
- RouteUpdateGate gate;
- const auto start=RouteUpdateGate::TimePoint{};
- gate.published(start);
- EXPECT_FALSE(gate.consider(upper,current,start+std::chrono::seconds(2)));
- EXPECT_FALSE(gate.consider(lower,current,start+std::chrono::seconds(3)));
- EXPECT_FALSE(gate.consider(upper,current,start+std::chrono::seconds(4)));
+bool shouldUpdate(
+  const nav_msgs::msg::Path & old, const nav_msgs::msg::Path & candidate,
+  double x, double y)
+{
+  geometry_msgs::msg::Pose robot;
+  robot.position.x = x;
+  robot.position.y = y;
+  return routeChangesAhead(candidate, old, robot, 0.05, 2.5);
+}
+}  // namespace
+
+TEST(RouteUpdate, UsesFirstMaterialCandidateAfterDeviation)
+{
+  const auto old = makePath({{0, 0, 0}, {3, 0, 0}});
+  const auto candidate = makePath({{0.5, 0.5, 0}, {1.5, 0.5, 0}, {3, 0, 0}});
+  EXPECT_TRUE(shouldUpdate(old, candidate, 0.5, 0.5));
 }
 
-TEST(PathReplanDistance, MaterialBendAlsoNeedsRepeatedEvidence) {
- nav_msgs::msg::Path current, candidate;
- geometry_msgs::msg::PoseStamped pose;
- current.poses.push_back(pose); pose.pose.position.x=2; current.poses.push_back(pose);
- pose.pose.position.x=0; candidate.poses.push_back(pose);
- pose.pose.position.x=0.4; candidate.poses.push_back(pose);
- pose.pose.position.x=0.6; pose.pose.position.y=0.3; candidate.poses.push_back(pose);
- RouteUpdateGate gate;
- const auto start=RouteUpdateGate::TimePoint{};
- gate.published(start);
- EXPECT_FALSE(gate.consider(candidate,current,start+std::chrono::seconds(2)));
- EXPECT_TRUE(gate.consider(candidate,current,start+std::chrono::seconds(3)));
+TEST(RouteUpdate, TrimmingAndOneCellDoNotReplaceTheRoute)
+{
+  const auto old = makePath({{0, 0, 0}, {3, 0, 0}});
+  const auto candidate = makePath({{1, 0.05, 0}, {2, 0.05, 0}, {3, 0, 0}});
+  EXPECT_FALSE(shouldUpdate(old, candidate, 1, 0));
+}
+
+TEST(RouteUpdate, DetectsChangeAheadDespiteSharedStart)
+{
+  const auto old = makePath({{0, 0, 0}, {3, 0, 0}});
+  const auto candidate = makePath({{0, 0, 0}, {0.5, 0, 0}, {1, 0.3, 0}, {3, 0, 0}});
+  EXPECT_TRUE(shouldUpdate(old, candidate, 0, 0));
+}
+
+TEST(RouteUpdate, DefersAChangeBeyondTheCurrentPreview)
+{
+  const auto old = makePath({{0, 0, 0}, {5, 0, 0}});
+  const auto candidate = makePath({{0, 0, 0}, {3, 0, 0}, {4, 0.3, 0}, {5, 0, 0}});
+  EXPECT_FALSE(shouldUpdate(old, candidate, 0, 0));
+  EXPECT_TRUE(shouldUpdate(old, candidate, 1.5, 0));
+}
+
+TEST(RouteUpdate, DetectsReverseOnTheSameCenterline)
+{
+  const double pi = std::acos(-1.0);
+  const auto old = makePath({{0, 0, 0}, {3, 0, 0}});
+  const auto candidate = makePath({{0, 0, pi}, {3, 0, 0}});
+  EXPECT_TRUE(shouldUpdate(old, candidate, 0, 0));
+}
+
+TEST(RouteUpdate, DetectsInPlaceRotationBeforeTranslation)
+{
+  const auto old = makePath({{0, 0, 0}, {3, 0, 0}});
+  const auto candidate = makePath({{0, 0, 1.0}, {0, 0, 0}, {3, 0, 0}});
+  EXPECT_TRUE(shouldUpdate(old, candidate, 0, 0));
 }

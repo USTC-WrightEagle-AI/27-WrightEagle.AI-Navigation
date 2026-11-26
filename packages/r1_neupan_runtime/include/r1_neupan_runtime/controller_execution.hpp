@@ -214,6 +214,12 @@ public:
     return grant;
   }
 
+  bool routeCommitted(double now) const
+  {
+    return active_ && !faulted() && committed_ && freshGuard(now) && matchingGuardContext() &&
+           guard_payload_.value("authorization_state", "") == "ARMED";
+  }
+
   bool permitted(double now)
   {
     watchdog(now);

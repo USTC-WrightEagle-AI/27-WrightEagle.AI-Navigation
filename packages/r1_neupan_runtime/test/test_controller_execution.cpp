@@ -165,6 +165,39 @@ TEST(ControllerContinuation, CertifiedNewRouteNeedsGuardAckBeforeCommit) {
  ASSERT_FALSE(runtime.handoverNewSourceFresh(100.70));
  const auto grant=runtime.tick(100.70);ASSERT_TRUE(grant);EXPECT_EQ((*grant)["state"],"COMMIT");
 }
+TEST_F(Execution, SupersedingUncommittedRoutePreservesOnlyCurrentAuthority)
+{
+  armed();
+  ASSERT_TRUE(runtime.routeCommitted(100.02));
+  runtime.plan(2, 1, 100.03);
+  ASSERT_TRUE(runtime.tick(100.03));
+  ASSERT_TRUE(runtime.handoverSource());
+  EXPECT_EQ(runtime.handoverSource()->context.path, 1);
+  EXPECT_FALSE(runtime.routeCommitted(100.03));
+
+  runtime.plan(3, 2, 100.04);
+  ASSERT_TRUE(runtime.tick(100.04));
+  ASSERT_TRUE(runtime.handoverSource());
+  EXPECT_EQ(runtime.handoverSource()->context.path, 1);
+  EXPECT_FALSE(runtime.source(source(100.05, 2, "attempt-a", 2, 1), 100.05));
+  EXPECT_FALSE(runtime.routeCommitted(100.05));
+
+  auto ack = guard(100.11, 4, "PREPARED", runtime.grantId());
+  ack["path_version"] = 3;
+  ack["goal_version"] = 2;
+  runtime.guard(ack, 100.11);
+  ASSERT_TRUE(runtime.source(source(100.11, 3, "attempt-a", 3, 2), 100.11));
+  const auto grant = runtime.tick(100.11);
+  ASSERT_TRUE(grant);
+  EXPECT_EQ((*grant)["state"], "COMMIT");
+  EXPECT_FALSE(runtime.routeCommitted(100.11));
+
+  ack["authorization_state"] = "ARMED";
+  ack["sequence"] = 5;
+  ack["monotonic"] = 100.12;
+  runtime.guard(ack, 100.12);
+  EXPECT_TRUE(runtime.routeCommitted(100.12));
+}
 TEST_F(Execution, NoImplicitArmOrFirstResultAuthorization) {
   runtime.guard(guard(), 100.);
   EXPECT_THROW(runtime.begin("authority-a", "attempt-a", 100.), std::exception);

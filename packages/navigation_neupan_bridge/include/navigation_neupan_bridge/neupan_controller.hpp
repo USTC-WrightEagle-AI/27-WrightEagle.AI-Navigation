@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include "r1_neupan_runtime/stall_monitor.hpp"
 #include <string>
 
@@ -57,6 +58,9 @@ public:
 
 private:
   void runtimeTick();
+  void publishPlanLocked(const nav_msgs::msg::Path & path);
+  void updateRoute(const geometry_msgs::msg::PoseStamped & pose);
+  void markRouteCommittedLocked(double now);
   bool ownerReadyLocked(double now);
   ExecutionOwnerLease owner_lease_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr owner_sub_;
@@ -145,6 +149,7 @@ private:
 
   rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros_;
+  std::shared_ptr<tf2_ros::Buffer> route_tf_;
   std::string plugin_name_;
   std::string navigation_frame_{"map"};
   std::string path_topic_{"/neupan_path"};
@@ -184,7 +189,8 @@ private:
   bool goal_published_{false};
   nav_msgs::msg::Path published_path_;
   bool path_published_{false};
-  RouteUpdateGate route_update_gate_;
+  std::optional<nav_msgs::msg::Path> pending_route_;
+  int committed_route_version_{-1};
   std::chrono::steady_clock::time_point plan_published_at_{};
   std::int64_t worker_generation_{-1};
   Envelope envelope_;
@@ -201,7 +207,7 @@ private:
   geometry_msgs::msg::Twist gate_command_;
   bool gate_command_received_{false};
   std::mutex mutex_;
-  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_;
+  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_, active_path_pub_;
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr goal_pub_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr diagnostics_pub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr envelope_sub_;

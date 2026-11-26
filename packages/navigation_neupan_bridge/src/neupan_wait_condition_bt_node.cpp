@@ -27,7 +27,6 @@
 #include "r1_neupan_runtime/srv/update_path.hpp"
 #include "r1_neupan_runtime/route_revision.hpp"
 #include "navigation_neupan_bridge/execution_owner_lease.hpp"
-#include "navigation_neupan_bridge/path_replan_distance.hpp"
 
 namespace navigation_neupan_bridge
 {
@@ -103,16 +102,11 @@ public:
       return;
     }
     const auto now = std::chrono::steady_clock::now();
-    if (waiting_route_version_ && context_.value("path_version", -1) > sent_path_version_) {
-      waiting_route_version_ = false;
-    }
     if (pending_update_) {
       if (pending_update_->wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         try {
           const auto response = pending_update_->get();
           if (response->accepted) {
-            waiting_route_version_ =
-              forwardRouteDeviation(sent_path_, goal_.path) >= .08 || waiting_route_version_;
             goal_.path = sent_path_;
           }
           else {RCLCPP_WARN(node_->get_logger(), "Route update rejected: %s", response->reason.c_str());}
@@ -125,10 +119,9 @@ public:
       }
       return;
     }
-    if (r1_neupan_runtime::sameRouteGeometry(path, goal_.path) && !waiting_route_version_) {return;}
-    // A queued revision may still be awaiting the Controller's route debounce.
-    // Repeat at most once per second until its context version advances.
-    if (now - update_started_ < std::chrono::seconds(1)) {return;}
+    // The controller retains the latest acknowledged candidate, including
+    // changes beyond its current local view.
+    if (r1_neupan_runtime::sameRouteGeometry(path, goal_.path)) {return;}
     if (!goal_handle_ || context_.value("state", "") != "ACTIVE" ||
       context_.value("navigation_attempt_id", "") != executionAttemptId(goal_handle_->get_goal_id()))
     {return;}
@@ -138,7 +131,6 @@ public:
     request->navigation_attempt_id = executionAttemptId(goal_handle_->get_goal_id());
     request->revision_sequence = ++route_revision_sequence_;
     request->path = path; sent_path_ = path; update_started_ = now;
-    sent_path_version_ = context_.value("path_version", -1);
     pending_update_.emplace(update_path_->async_send_request(request));
   }
 
@@ -227,7 +219,6 @@ private:
   }
   void clearUpdate()
   {
-    waiting_route_version_ = false;
     if (pending_update_) {
       update_path_->remove_pending_request(pending_update_->request_id);
       pending_update_.reset();
@@ -242,8 +233,6 @@ private:
   Goals parents_;
   bool has_parent_{false}, has_parents_{false};
   uint64_t route_revision_sequence_{0};
-  bool waiting_route_version_{false};
-  int sent_path_version_{-1};
   void revokeUncertain()
   {
     auto request = revoke_->async_send_request(std::make_shared<std_srvs::srv::Trigger::Request>());
