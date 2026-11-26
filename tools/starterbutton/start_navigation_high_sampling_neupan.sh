@@ -1,4 +1,6 @@
 #!/bin/bash
+# Python imports must leave the release inventory intact.
+export PYTHONDONTWRITEBYTECODE=1
 
 script_file="$(readlink -f "${BASH_SOURCE[0]}")"
 script_dir="$(dirname "${script_file}")"
