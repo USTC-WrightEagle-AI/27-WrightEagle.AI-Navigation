@@ -395,6 +395,8 @@ class N116Node(N115Node):
                 lambda m: self._arm_obstacle_scenes.submit("rear",m),
                 qos_profile_sensor_data, callback_group=self.callback_group)
         self._continuation_worker = None
+        self._continuation_latency_trace = os.environ.get("R1_CONTINUATION_LATENCY_TRACE") == "1"
+        self._continuation_latency_last_log = -1e9
         self._scene_cache_lock = threading.Lock()
         self._scene_cache = None
         self._continuation_plans = {}
@@ -747,6 +749,22 @@ class N116Node(N115Node):
         message.data = json.dumps(proof, allow_nan=False, sort_keys=True)
         self._continuation_pub.publish(message)
         lane.proof_sequence = sequence
+        # Opt-in, sampled diagnostic; never alters proof timestamps or schema.
+        trace = event.get("latency_trace")
+        if getattr(self, "_continuation_latency_trace", False) and trace:
+            published = time.monotonic()
+            if published - self._continuation_latency_last_log >= 2.0:
+                self._continuation_latency_last_log = published
+                try:
+                    details = dict(trace, proof_publish_returned=published,
+                                   request_id=parent["request_id"], scan_counter=event["scan_counter"],
+                                   scan_received=event["scan_receive_monotonic"],
+                                   pose_received=event["pose_receive_monotonic"],
+                                   validation_started=event["validation_started_monotonic"],
+                                   outcome=outcome)
+                    self.get_logger().info("continuation_latency " + json.dumps(details, allow_nan=False))
+                except Exception:
+                    pass  # diagnostics cannot invalidate an already published proof
         witness = event.get("conflict_witness")
         if witness:
             self.get_logger().info(
@@ -1658,8 +1676,6 @@ class N116Node(N115Node):
             timing.update(scan_metrics)
             publish_started = time.perf_counter()
             stamp = self.get_clock().now().to_msg()
-            self.plan_pub.publish(self._path_message(outputs["opt_state"], self.map_frame, stamp))
-            self.ref_pub.publish(self._path_message(outputs["ref_state"], self.map_frame, stamp))
             action = outputs["action"]
             command = Twist()
             max_path_deviation_m = calculate_max_path_deviation_m(outputs["opt_state"], path)
@@ -1993,6 +2009,14 @@ class N116Node(N115Node):
                 self.semantic_pub.publish(semantic_message)
             publish_diagnostics_safely(
                 publish_cycle_diagnostics,
+                lambda exc: self._report_diagnostic_failure(exc, cycle_id, record))
+            # Path serialization and DDS are diagnostic, so they must not
+            # delay the authority-checked command or planner source publication.
+            def publish_paths():
+                self.plan_pub.publish(self._path_message(outputs["opt_state"], self.map_frame, stamp))
+                self.ref_pub.publish(self._path_message(outputs["ref_state"], self.map_frame, stamp))
+            publish_diagnostics_safely(
+                publish_paths,
                 lambda exc: self._report_diagnostic_failure(exc, cycle_id, record))
         finally:
             with self._active_lock:

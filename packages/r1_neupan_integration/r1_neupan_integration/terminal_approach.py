@@ -37,6 +37,9 @@ class TerminalProgress:
         self.angle_step = ipath.yaw_arrive_threshold * .5
         self.range = ipath.terminal_handover_distance
         self.timeout = ipath.terminal_progress_timeout
+        self.phase = "approach"
+        self.speed = float("inf")
+        self.exit_reason = "none"
 
     @staticmethod
     def errors(state, goal):
@@ -44,17 +47,33 @@ class TerminalProgress:
         angle = abs(WrapToPi(float(goal[2, 0] - state[2, 0])))
         return distance, angle
 
-    def exhausted(self, state, goal, now):
+    def exhausted(self, state, goal, now, *, turn=None, measured=None):
         distance, angle = self.errors(state, goal)
+        speed = abs(float(measured[0, 0])) if measured is not None else None
+        phase = ("turn" if turn is not None and (speed is None or speed <= self.distance_step)
+                 else "braking" if turn is not None else "approach")
+        if phase != self.phase:
+            self.phase = phase
+            self.last_progress = now
+            self.angle = abs(turn.remaining) if turn is not None else angle
+            self.speed = speed if speed is not None else float("inf")
+        if phase == "braking" and speed is not None and speed < self.speed - 1.e-4:
+            self.speed = speed
+            self.last_progress = now
+        if phase == "turn" and turn is not None:
+            angle = abs(turn.remaining)
         self.outside = self.outside + 1 if distance > self.range else 0
         if (distance < self.distance - self.distance_step or
                 distance <= self.position_tolerance < self.distance):
             self.distance = distance
             self.last_progress = now
-        if distance <= self.position_tolerance and angle < self.angle - self.angle_step:
+        if (self.phase == "turn" or (turn is None and distance <= self.position_tolerance)) and angle < self.angle - self.angle_step:
             self.angle = angle
             self.last_progress = now
-        return self.outside >= 2 or now - self.last_progress >= self.timeout
+        self.exit_reason = ("outside_handover" if self.outside >= 2 else
+                            "progress_timeout_" + self.phase if now - self.last_progress >= self.timeout
+                            else "none")
+        return self.exit_reason != "none"
 
 
 def terminal_reference(planner, state, goal, measured, *, measured_state=None):
@@ -103,7 +122,7 @@ def terminal_references(planner, state, goal, measured, measured_state):
     target = goal[:2, 0]
     delta = target - measured_xy
     distance = np.linalg.norm(delta)
-    if distance > ipath.terminal_handover_distance:
+    if not admissible_pose(ipath, measured_state, goal):
         return
     # Keep this slot stable while the admissibility angles change.
     yield terminal_reference(planner, state, goal, measured, measured_state=measured_state)
@@ -238,6 +257,16 @@ def terminal_controls(planner, state, reference, measured, original_goal, turn,
         controls[:, index] = speed
         pose = ipath.motion_predict_model(pose, speed[:, None], planner.robot.L, dt)
     return controls, turn
+
+
+def selected_turn_is_clear(planner, state, turn, points, heights, scopes):
+    """Sweep the committed turn direction, including the part beyond the horizon."""
+    angular = float(planner.robot.max_speed[1, 0])
+    count = max(1, math.ceil(abs(turn.remaining) / (angular * planner.dt)))
+    controls = np.zeros((2, count))
+    controls[1, :] = turn.remaining / (count * planner.dt)
+    return planner.validate_remaining_trajectory(
+        state, controls, 0., points, point_heights=heights, point_scope=scopes) is not None
 
 
 def reference_is_clear(planner, state, reference, points, heights, scopes):

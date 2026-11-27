@@ -1,11 +1,22 @@
-"""One latest-only background transformer for auxiliary arm obstacle sensors."""
+"""Background projection of timestamp-aligned arm obstacle observations."""
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass, replace
 import threading
 import time
 import numpy as np
 from .obstacle_cloud import decode_xyz_timestamps, project_cloud_to_world, project_scan_to_world
+
+
+@dataclass(frozen=True)
+class _Frame:
+    sequence: int
+    message: object
+    stamp_ns: int
+    received: float
+    queued: float
+    ready_at: float
 
 
 class LatestArmObstacleScenes:
@@ -15,7 +26,7 @@ class LatestArmObstacleScenes:
         self.bin_ns=int(bin_ns)
         self.max_span_ns=int(max_span_ns)
         self._lock=threading.Lock()
-        self._wake=threading.Event()
+        self._work = threading.Condition(self._lock)
         self._stopped=False
         self._pending = {kind: deque(maxlen=3) for kind in ("front", "rear")}
         self._on_ready = on_ready
@@ -24,31 +35,44 @@ class LatestArmObstacleScenes:
         self._history = {kind: deque(maxlen=8) for kind in ("front", "rear")}
         self._errors={}
         self._sequence=0
-        self._thread=threading.Thread(target=self._run,name="arm-obstacle-scenes",daemon=True)
-        self._thread.start()
+        # Transform lookup and projection for front clouds must not hold up
+        # the matching rear scan. Only publish completed immutable snapshots.
+        self._threads = [threading.Thread(target=self._run, args=(kind,),
+                                          name=f"arm-obstacle-{kind}", daemon=True)
+                         for kind in self._pending]
+        for thread in self._threads:
+            thread.start()
 
     def submit(self, kind, message, received_monotonic=None):
         if kind not in ("front","rear"):
             raise ValueError("unknown obstacle sensor")
-        received=time.monotonic() if received_monotonic is None else float(received_monotonic)
-        with self._lock:
+        now = time.monotonic()
+        received = now if received_monotonic is None else float(received_monotonic)
+        try:
+            stamp = message.header.stamp
+            stamp_ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return False
+        with self._work:
             if self._stopped:
                 return False
-            self._sequence+=1
-            self._pending[kind].append((self._sequence,message,received,time.monotonic()))
-        self._wake.set()
+            self._sequence += 1
+            self._pending[kind].append(_Frame(self._sequence, message, stamp_ns, received, now, now))
+            self._work.notify_all()
         return True
 
     def prioritize(self, source_stamps):
         stamps = tuple(int(stamp) for stamp in source_stamps)
-        with self._lock:
+        if len(stamps) != len(self._pending):
+            return
+        with self._work:
             if self._stopped or (self._preferred_stamps is not None and
                     min(stamps) < min(self._preferred_stamps)):
                 return
             if stamps == self._preferred_stamps:
                 return
             self._preferred_stamps = stamps
-        self._wake.set()
+            self._work.notify_all()
 
     def snapshot(self, source_stamps=None, *, exact=False, share_points=False):
         with self._lock:
@@ -63,11 +87,13 @@ class LatestArmObstacleScenes:
                     for kind, item in selected.items()}
 
     def close(self):
-        with self._lock:
+        with self._work:
             self._stopped = True
-        self._wake.set()
-        self._thread.join(timeout=1.)
-        return not self._thread.is_alive()
+            self._work.notify_all()
+        deadline = time.monotonic() + 1.
+        for thread in self._threads:
+            thread.join(timeout=max(0., deadline - time.monotonic()))
+        return not any(thread.is_alive() for thread in self._threads)
 
     def _project(self, kind, sequence, message, received):
         frame = str(message.header.frame_id)
@@ -86,45 +112,46 @@ class LatestArmObstacleScenes:
         return dict(sequence=sequence, stamp_ns=header, received_monotonic=received,
                     processed_monotonic=time.monotonic(), points=world, source_indices=source_indices)
 
-    def _run(self):
-        retries = {kind: [] for kind in self._pending}
+    def _run(self, kind):
+        queue = self._pending[kind]
+        sensor_index = ("front", "rear").index(kind)
         while True:
-            self._wake.wait(timeout=.015 if any(retries.values()) else None)
-            self._wake.clear()
-            with self._lock:
+            with self._work:
+                while not self._stopped:
+                    now = time.monotonic()
+                    ready = [sample for sample in queue if sample.ready_at <= now]
+                    if ready:
+                        preferred = (None if self._preferred_stamps is None
+                                     else self._preferred_stamps[sensor_index])
+                        sample = max(ready, key=lambda item: (item.stamp_ns == preferred, item.sequence))
+                        queue.remove(sample)
+                        break
+                    next_retry = min((sample.ready_at for sample in queue), default=None)
+                    self._work.wait(None if next_retry is None else next_retry - now)
+                else:
+                    return
+                if any(item["stamp_ns"] == sample.stamp_ns for item in self._history[kind]):
+                    continue
+            try:
+                item = self._project(kind, sample.sequence, sample.message, sample.received)
+            except Exception as exc:
+                with self._work:
+                    self._errors[kind] = type(exc).__name__ + ":" + str(exc)
+                    # Retry a TF miss without changing the observation time.
+                    now = time.monotonic()
+                    if (not isinstance(exc, (ValueError, TypeError, OverflowError)) and
+                            now - sample.queued < .10):
+                        pending = sorted((*queue, replace(sample, ready_at=now + .015)),
+                                         key=lambda frame: frame.sequence)
+                        queue.clear()
+                        queue.extend(pending[-queue.maxlen:])
+                continue
+            with self._work:
                 if self._stopped:
                     return
-                pending = {}
-                for kind, queue in self._pending.items():
-                    pending[kind] = (retries[kind] + list(queue))[-queue.maxlen:]
-                    queue.clear()
-                    retries[kind].clear()
-                preferred = dict(zip(self._pending, self._preferred_stamps or ()))
-            work = [(kind, sample) for kind, queue in pending.items() for sample in queue]
-            def priority(item):
-                kind, sample = item
-                stamp = sample[1].header.stamp
-                ns = int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
-                return ns != preferred.get(kind), -sample[0]
-
-            for kind, sample in sorted(work, key=priority):
-                sequence, message, received, queued = sample
-                try:
-                    item = self._project(kind, sequence, message, received)
-                except Exception as exc:
-                    with self._lock:
-                        self._errors[kind] = type(exc).__name__ + ":" + str(exc)
-                    # A lookup can miss the last point's TF temporarily.
-                    # Keep the original reception time and bound the work.
-                    if not isinstance(exc, (ValueError, TypeError, OverflowError)) and time.monotonic() - queued < .10:
-                        retries[kind].append(sample)
-                    continue
-                with self._lock:
-                    old = self._results.get(kind)
-                    if any(record["stamp_ns"] == item["stamp_ns"] for record in self._history[kind]):
-                        continue
-                    self._history[kind].append(item)
-                    if old is None or item["stamp_ns"] > old["stamp_ns"]:
-                        self._results[kind] = item
-                if self._on_ready is not None:
-                    self._on_ready()
+                old = self._results.get(kind)
+                self._history[kind].append(item)
+                if old is None or item["stamp_ns"] > old["stamp_ns"]:
+                    self._results[kind] = item
+            if self._on_ready is not None:
+                self._on_ready()

@@ -8,6 +8,56 @@ from r1_neupan_integration.continuation_worker import ContinuationWorker, _resul
 ROOT=Path(__file__).resolve().parents[3]
 
 class ContinuationWorkerTest(unittest.TestCase):
+    def test_submit_wakes_idle_dispatch_and_preserves_evidence_order(self):
+        import multiprocessing as mp
+        import socket
+        import threading
+        from types import SimpleNamespace
+        worker = ContinuationWorker.__new__(ContinuationWorker)
+        worker._parent, child = mp.Pipe()
+        sentinel, sentinel_peer = mp.Pipe()
+        worker._process = SimpleNamespace(sentinel=sentinel, is_alive=lambda: True)
+        worker._lock = threading.Lock()
+        worker._epoch = worker._sequence = 0
+        worker._plans = {}; worker._pending = {}; worker._events = {}; worker._completed = {}
+        worker._closed = worker._ready = False; worker._failure = None
+        worker._wake_read, worker._wake_write = socket.socketpair()
+        worker._wake_read.setblocking(False); worker._wake_write.setblocking(False)
+        entered = threading.Event(); release = threading.Event(); outcomes = []
+        def callback(event):
+            outcomes.append(event["outcome"])
+            if len(outcomes) == 1:
+                entered.set(); release.wait(2)
+        worker._on_result = callback
+        thread = threading.Thread(target=worker._io, daemon=True); thread.start()
+        try:
+            child.send({"type": "ready"})
+            deadline = time.monotonic() + 2
+            while not worker.snapshot()["ready"] and time.monotonic() < deadline: time.sleep(.001)
+            self.assertTrue(worker.snapshot()["ready"])
+            worker.install(context=("a",), request_id=1, scan_counter=1,
+                           started_monotonic=time.monotonic(), controls=np.zeros((2, 2)))
+            def submit(scan):
+                return worker.submit(context=("a",), request_id=1, scan_counter=scan,
+                    scan_received_monotonic=time.monotonic(), pose_received_monotonic=time.monotonic(),
+                    input_timeout=.75, state=np.zeros((3, 1)), points=np.zeros((2, 1)))
+            self.assertTrue(submit(2)); self.assertTrue(child.poll(1)); first = child.recv()
+            child.send(dict(type="result", epoch=first["epoch"], sequence=first["sequence"],
+                            request_id=1, result=None, outcome="obstacle_conflict"))
+            self.assertTrue(entered.wait(1)); self.assertTrue(submit(3))
+            self.assertFalse(child.poll(.03))  # callback completes before next dispatch
+            release.set(); self.assertTrue(child.poll(1)); second = child.recv()
+            child.send(dict(type="result", epoch=second["epoch"], sequence=second["sequence"],
+                            request_id=1, result={}, outcome="validated"))
+            deadline = time.monotonic() + 1
+            while len(outcomes) < 2 and time.monotonic() < deadline: time.sleep(.001)
+            self.assertEqual(outcomes, ["obstacle_conflict", "validated"])
+        finally:
+            release.set(); worker._closed = True; worker._wake(); thread.join(1)
+            self.assertFalse(thread.is_alive())
+            worker._parent.close(); child.close(); sentinel.close(); sentinel_peer.close()
+            worker._wake_read.close(); worker._wake_write.close()
+
     def test_older_confirmed_obstacle_is_not_hidden_by_a_queued_scan(self):
         event={'type':'result','epoch':3,'sequence':8,'result':None,'outcome':'obstacle_conflict'}
         self.assertTrue(_result_is_relevant(event,3,9,7))
@@ -20,6 +70,7 @@ class ContinuationWorkerTest(unittest.TestCase):
         worker=ContinuationWorker(ROOT/'packages/navigation_neupan_bridge/config/planner_r1_hw1.yaml',
             ROOT/'packages/r1_neupan_integration/config/models/dune_model_5000.pth')
         self.addCleanup(worker.close)
+        worker._trace_enabled = True
         deadline=time.monotonic()+25
         while time.monotonic()<deadline and not worker.snapshot()['ready'] and not worker.snapshot()['failure']:
             time.sleep(.02)
@@ -48,6 +99,11 @@ class ContinuationWorkerTest(unittest.TestCase):
         self.assertEqual(result['completed_sequence'],sequence,result)
         self.assertIsNone(result['result'])
         self.assertEqual(result['event']['outcome'],'obstacle_conflict')
+        trace = result["event"]["latency_trace"]
+        self.assertLessEqual(trace["scene_enqueued"], trace["parent_send_started"])
+        self.assertLessEqual(trace["parent_send_started"], trace["worker_received"])
+        self.assertLessEqual(trace["worker_received"], trace["validation_finished"])
+        self.assertLessEqual(trace["validation_finished"], trace["parent_received"])
         self.assertEqual(result['event']['scan_counter'],2)
         witness = result['event']['conflict_witness']
         self.assertEqual(witness['point_index'], 2)

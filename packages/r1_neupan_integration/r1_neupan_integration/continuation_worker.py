@@ -5,6 +5,9 @@ The caller must separately check execution authority at publication time.
 from dataclasses import asdict
 import copy
 import multiprocessing as mp
+import os
+from multiprocessing.connection import wait
+import socket
 import threading
 import time
 import numpy as np
@@ -33,6 +36,7 @@ def _run(conn, config_path, checkpoint_path):
         conn.send({"type": "ready"})
         while True:
             job = conn.recv()
+            worker_received = time.monotonic()
             if job is None:
                 return
             try:
@@ -69,7 +73,10 @@ def _run(conn, config_path, checkpoint_path):
                            "scan_receive_monotonic": scene["scan_received_monotonic"],
                            "pose_receive_monotonic": scene["pose_received_monotonic"],
                            "validation_started_monotonic": scene["now"],
-                           "validated_monotonic": finished})
+                           "validated_monotonic": finished,
+                           "latency_trace": (dict(job["latency_trace"], worker_received=worker_received,
+                                                  validation_finished=finished)
+                                             if "latency_trace" in job else None)})
             except Exception as exc:
                 conn.send({"type": "error", "epoch": job["epoch"], "sequence": job["sequence"],
                            "request_id": job["plan"]["request_id"],
@@ -102,6 +109,10 @@ class ContinuationWorker:
         self._ready = False
         self._failure = None
         self._on_result = on_result
+        self._trace_enabled = os.environ.get("R1_CONTINUATION_LATENCY_TRACE") == "1"
+        self._wake_read, self._wake_write = socket.socketpair()
+        self._wake_read.setblocking(False)
+        self._wake_write.setblocking(False)
         self._thread = threading.Thread(target=self._io, daemon=True)
         self._thread.start()
 
@@ -153,7 +164,16 @@ class ContinuationWorker:
                 point_scope=None if point_scope is None else np.asarray(point_scope, dtype=np.uint8).copy())
             self._pending[request_id] = dict(epoch=epoch, sequence=self._sequence,
                                              plan=plan, scene=scene, priority=priority)
+            if getattr(self, "_trace_enabled", False):
+                self._pending[request_id]["latency_trace"] = {"scene_enqueued": time.monotonic()}
+            self._wake()
             return True
+
+    def _wake(self):
+        try:
+            self._wake_write.send(b"x")
+        except BlockingIOError:
+            pass  # Already readable; one wake covers all pending jobs.
 
     def snapshot(self):
         with self._lock:
@@ -168,8 +188,17 @@ class ContinuationWorker:
         previous_request = None
         try:
             while not self._closed:
-                if self._parent.poll(.01):
+                ready = wait([self._parent, self._wake_read, self._process.sentinel])
+                if self._wake_read in ready:
+                    try:
+                        while self._wake_read.recv(4096):
+                            pass
+                    except BlockingIOError:
+                        pass
+                if self._parent in ready:
                     message = self._parent.recv()
+                    if message.get("latency_trace") is not None:
+                        message["latency_trace"]["parent_received"] = time.monotonic()
                     notify = False
                     with self._lock:
                         kind = message.get("type")
@@ -212,6 +241,8 @@ class ContinuationWorker:
                         previous_request = key
                         busy = True
                 if job is not None:
+                    if "latency_trace" in job:
+                        job["latency_trace"]["parent_send_started"] = time.monotonic()
                     self._parent.send(job)
         except (EOFError, OSError, BrokenPipeError) as exc:
             with self._lock:
@@ -220,6 +251,7 @@ class ContinuationWorker:
     def close(self):
         with self._lock:
             self._closed = True
+            self._wake()
         self.clear()
         self._thread.join(timeout=.5)
         if self._thread.is_alive():
@@ -230,3 +262,5 @@ class ContinuationWorker:
         self._process.join(timeout=1.)
         if self._process.is_alive():self._process.terminate();self._process.join(timeout=1.)
         self._parent.close()
+        self._wake_read.close()
+        self._wake_write.close()

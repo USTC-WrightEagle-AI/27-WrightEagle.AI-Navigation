@@ -55,6 +55,43 @@ class Producer(unittest.TestCase):
         return [json.loads(call.args[0].data)
                 for call in self.node._continuation_pub.publish.call_args_list]
 
+    def test_visualization_is_scheduled_after_authorized_source(self):
+        # Prevent a slow path serializer or DDS publisher from delaying the
+        # command/source stream. Inspect nesting as well as execution order.
+        import ast
+        import inspect
+        import textwrap
+        tree = ast.parse(textwrap.dedent(inspect.getsource(N116Node.run)))
+        run = tree.body[0]
+        paths = [n for n in ast.walk(run) if isinstance(n, ast.FunctionDef) and n.name == "publish_paths"]
+        self.assertEqual(len(paths), 1)
+        path = paths[0]
+        publishers = {n.value.attr for n in ast.walk(path) if isinstance(n, ast.Attribute)
+                      and n.attr == "publish" and isinstance(n.value, ast.Attribute)}
+        self.assertEqual(publishers, {"plan_pub", "ref_pub"})
+        calls = [n for n in ast.walk(run) if isinstance(n, ast.Call)]
+        source = [n for n in calls if isinstance(n.func, ast.Attribute) and n.func.attr == "publish"
+                  and isinstance(n.func.value, ast.Attribute) and n.func.value.attr == "planner_result_pub"]
+        dispatch = [n for n in calls if isinstance(n.func, ast.Name) and n.func.id == "publish_diagnostics_safely"
+                    and n.args and isinstance(n.args[0], ast.Name) and n.args[0].id == "publish_paths"]
+        self.assertEqual(len(source), 1)
+        self.assertEqual(len(dispatch), 1)
+        self.assertLess(source[0].lineno, dispatch[0].lineno)
+
+    def test_opt_in_latency_trace_is_not_part_of_proof(self):
+        node = self.node
+        node._continuation_latency_trace = True
+        node._continuation_latency_last_log = -1e9
+        node.get_logger = Mock()
+        event = dict(self.event(2, 1), request_id=1,
+                     latency_trace={"scene_enqueued": self.now - .02})
+        node._continuation_result_ready(event)
+        message = json.loads(node._continuation_pub.publish.call_args.args[0].data)
+        self.assertNotIn("latency_trace", message)
+        log = node.get_logger().info.call_args.args[0]
+        self.assertIn("continuation_latency", log)
+        self.assertIn("proof_publish_returned", log)
+
     def test_worker_completion_publishes_without_waiting_for_scene_timer(self):
         self.node._continuation_result_ready(dict(self.event(2, 1), request_id=1))
         self.node._continuation_result_ready(dict(self.event(2, 1), request_id=1))

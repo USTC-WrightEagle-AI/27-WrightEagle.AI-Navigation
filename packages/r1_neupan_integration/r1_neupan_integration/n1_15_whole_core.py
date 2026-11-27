@@ -795,7 +795,7 @@ def _planner_path_matrix(planner: Any) -> np.ndarray:
     return np.hstack([np.asarray(point, dtype=np.float64) for point in initial_path])
 
 
-def _probe_route(planner, matrix, state, points, measured, heights, scope):
+def _probe_route(planner, matrix, state, points, measured, heights, scope, *, progress=None):
     from .terminal_approach import admissible_result
 
     previous = _planner_exact_state(planner)
@@ -809,7 +809,8 @@ def _probe_route(planner, matrix, state, points, measured, heights, scope):
         action, info = planner(state, points, measured_velocity=measured,
                                point_heights=heights, point_scope=scope)
         return (not info.get("arrive") and
-                admissible_result(planner, state, points, heights, scope, measured, action, info))
+                admissible_result(planner, state, points, heights, scope, measured, action, info) and
+                (progress is None or progress(planner, matrix, state, info)))
     finally:
         _restore_planner_state(planner, previous)
 
@@ -1304,18 +1305,24 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                 if terminal_observed is not None:
                     from .terminal_approach import (
                         TerminalProgress, admissible_result, goal_only, observed_approach,
-                        reference_is_clear, terminal_controls, terminal_references,
+                        reference_is_clear, selected_turn_is_clear, terminal_controls, terminal_references,
                     )
 
                     global_path = _unpack_array(request["path"])
                     direct_goal_only = goal_only(global_path)
                     terminal_distance = np.linalg.norm(observed_state[:2] - active_goal_pose[:2])
-                    left_turn_region = (terminal_turn is not None and measured_velocity is not None and
-                        terminal_distance > planner.ipath.goal_xy_tolerance and
-                        abs(float(measured_velocity[0, 0])) * planner.dt <=
-                        planner.ipath.close_threshold * .1)
-                    if terminal_committed and (left_turn_region or terminal_progress.exhausted(
-                            observed_state, active_goal_pose, core_started_monotonic)):
+                    terminal_expired = terminal_committed and terminal_progress.exhausted(
+                        observed_state, active_goal_pose, core_started_monotonic,
+                        turn=terminal_turn, measured=measured_velocity)
+                    if (terminal_expired and terminal_turn is not None and
+                            terminal_distance <= planner.ipath.goal_xy_tolerance and
+                            terminal_progress.exit_reason.startswith("progress_timeout")):
+                        # Preserve the selected direction unless its complete sweep is blocked.
+                        if not terminal_observed or selected_turn_is_clear(
+                                planner, observed_state, terminal_turn.at(float(observed_state[2, 0])),
+                                points, point_heights, point_scope):
+                            terminal_expired = False
+                    if terminal_expired:
                         terminal_committed = False
                         terminal_turn = None
                         planner.ipath.arrive_threshold = regular_arrival_threshold
@@ -1460,6 +1467,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     "arrive": bool(info.get("arrive", False)),
                     "stop_reason": str(info.get("stop_reason", "none")),
                     "terminal_approach": terminal_committed,
+                    "terminal_phase": terminal_progress.phase if terminal_progress else "none",
+                    "terminal_exit_reason": terminal_progress.exit_reason if terminal_progress else "none",
                     "terminal_preview_deferred": terminal_deferred,
                     "candidate_search_deferred": bool(info.get("candidate_search_deferred", False)),
                     "terminal_fallback": terminal_abandoned,

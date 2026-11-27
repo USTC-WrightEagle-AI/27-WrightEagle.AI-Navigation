@@ -718,3 +718,136 @@ def test_route_prefix_checks_live_wall_before_allowing_motion():
     assert not diagnostic.get("tracking_prefix")
     assert diagnostic["prefix_rejection"]["rejection"] == "swept_overlap"
     assert diagnostic["prefix_rejection"]["conflict_witness"]["signed_clearance"] < 0.
+
+@pytest.mark.parametrize('gear,speed', [(1., .52), (-1., -.28)])
+def test_approach_braking_uses_measured_velocity_and_sweeps_full_scene(gear, speed):
+    core = planner()
+    core.set_dynamic_geometry([])
+    core.set_initial_path([np.array([[gear*x], [0.], [0.], [gear]])
+                           for x in np.linspace(0., 1., 11)])
+    measured = np.array([[speed], [0.]])
+    speeds = np.zeros(core.T)
+    speeds[:2] = gear * .1
+    nominal = (None, None, None, speeds)
+    state = np.zeros((3, 1))
+    clear = (np.array([[3.], [3.]]), None, None, None)
+    result = core._approach_braking_candidate(state, nominal, measured, clear)
+    assert result is not None
+    controls = result[1].detach().cpu().numpy()
+    assert controls[0, 0] == pytest.approx(speed - gear * core.robot.acce_bound[0, 0])
+    assert np.all(np.abs(np.diff(np.r_[speed, controls[0]])) <= core.robot.acce_bound[0, 0] + 1.e-6)
+    blocked = (np.array([[gear*.40], [0.]]), None, None, None)
+    assert core._approach_braking_candidate(state, nominal, measured, blocked) is None
+
+
+def test_high_speed_before_turn_selects_swept_braking():
+    core = planner()
+    core.set_dynamic_geometry([])
+    core.set_initial_path([
+        *[np.array([[x], [0.], [0.], [1.]]) for x in np.linspace(0., 1., 21)],
+        np.array([[1.], [0.], [.47], [1.]]),
+        *[np.array([[1. + x*np.cos(.47)], [x*np.sin(.47)], [.47], [1.]])
+          for x in np.linspace(.05, 1., 20)],
+    ])
+    state = np.array([[.78], [.18], [0.]])
+    measured = np.array([[.52], [0.]])
+    action, info = core(state, np.array([[3.], [3.]]), measured_velocity=measured,
+                        observed_state=state)
+    assert info['route_tracking']['decision'] == 'approach_braking'
+    assert action[0, 0] == pytest.approx(.52 - core.robot.acce_bound[0, 0])
+
+
+def test_fallback_cannot_accelerate_when_approaching_a_stop(monkeypatch):
+    core = planner()
+    core.set_dynamic_geometry([])
+    core.set_initial_path([
+        *[np.array([[x], [0.], [0.], [1.]]) for x in np.linspace(0., 1., 21)],
+        np.array([[1.], [0.], [.47], [1.]]),
+        np.array([[1.5], [.254], [.47], [1.]]),
+    ])
+    # Exercise the ordinary tracking / optimizer fallback after the dedicated
+    # braking rollout could not be used.
+    monkeypatch.setattr(core, '_approach_braking_candidate', lambda *args: None)
+    state = np.array([[.78], [.18], [0.]])
+    measured = np.array([[.52], [0.]])
+    action, info = core(state, np.array([[3.], [3.]]), measured_velocity=measured,
+                        observed_state=state)
+    assert info['stop'] or action[0, 0] <= .52 - core.robot.acce_bound[0, 0] + 1.e-5
+
+
+def test_detour_preference_survives_until_observed_rejoin():
+    core = planner()
+    core.preferred_avoidance_side, core.preferred_avoidance_mode = 1, 'forward'
+    reference = np.array([[0., 1., 2.], [0., 0., 0.], [0., 0., 0.]])
+    core._clear_avoidance_if_rejoined(np.array([[.8], [.2], [0.]]), reference)
+    assert (core.preferred_avoidance_side, core.preferred_avoidance_mode) == (1, 'forward')
+    core._clear_avoidance_if_rejoined(np.array([[1.], [.02], [0.]]), reference)
+    assert (core.preferred_avoidance_side, core.preferred_avoidance_mode) == (0, None)
+
+
+
+def test_passed_turn_requires_complete_turn_and_checked_forward_rejoin():
+    core = planner()
+    core.set_dynamic_geometry([])
+    core.set_initial_path([
+        *[np.array([[x], [0.], [0.], [1.]]) for x in np.linspace(0., 1., 21)],
+        np.array([[1.], [0.], [.47], [1.]]),
+        *[np.array([[1. + x*np.cos(.47)], [x*np.sin(.47)], [.47], [1.]])
+          for x in np.linspace(.05, 3., 60)],
+    ])
+    core.ipath.point_index = 19
+    state = np.array([[1.55], [0.], [0.]])
+    still = np.zeros((2, 1))
+    before = core.ipath.point_index
+    blocked = (np.array([[1.55], [0.]]), None, None, None)
+    assert core._recover_passed_turn(state, still, blocked) is None
+    assert core.ipath.point_index == before
+    clear = (np.array([[10.], [10.]]), None, None, None)
+    assert core._recover_passed_turn(state, still, clear) is not None
+    assert core.ipath._is_rotation(core.ipath.point_index)
+    core.ipath.point_index = before
+    downstream_wall = (np.vstack((np.full(15, 2.25), np.linspace(-.2, .8, 15))), None, None, None)
+    assert core._recover_passed_turn(state, still, downstream_wall) is None
+    assert core.ipath.point_index == before
+
+
+def test_passed_turn_recovery_never_skips_opposite_turn_or_distant_knot():
+    core = planner()
+    core.set_dynamic_geometry([])
+    path = [*[np.array([[x], [0.], [0.], [1.]]) for x in np.linspace(0., 1., 21)],
+            np.array([[1.], [0.], [.47], [1.]]),
+            np.array([[1.], [0.], [0.], [1.]]),
+            np.array([[2.], [0.], [0.], [1.]])]
+    core.set_initial_path(path)
+    core.ipath.point_index = 19
+    scene = (np.array([[10.], [10.]]), None, None, None)
+    assert core._recover_passed_turn(np.array([[1.55], [0.], [0.]]), np.zeros((2, 1)), scene) is None
+    assert core.ipath.point_index == 19
+    core.ipath.point_index = 0
+    assert core._recover_passed_turn(np.array([[1.55], [0.], [0.]]), np.zeros((2, 1)), scene) is None
+    assert core.ipath.point_index == 0
+
+
+def test_passed_turn_blocked_rejoin_stops_instead_of_returning_to_anchor():
+    core = planner()
+    core.set_dynamic_geometry([])
+    core.set_initial_path([
+        *[np.array([[x], [0.], [0.], [1.]]) for x in np.linspace(0., 1., 21)],
+        np.array([[1.], [0.], [.47], [1.]]),
+        *[np.array([[1. + x*np.cos(.47)], [x*np.sin(.47)], [.47], [1.]])
+          for x in np.linspace(.05, 3., 60)],
+    ])
+    core.ipath.point_index = 19
+    state = np.array([[1.55], [0.], [0.]])
+    wall = np.vstack((np.full(15, 2.25), np.linspace(-.2, .8, 15)))
+    action, info = core(state, wall, measured_velocity=np.zeros((2, 1)), observed_state=state)
+    assert info['stop'] and info['stop_reason'] == 'passed_turn_rejoin_unverified'
+    assert np.linalg.norm(action) == 0.
+
+    core.ipath.point_index = 19
+    measured = np.array([[-.17], [-.24]])
+    action, info = core(state, wall, measured_velocity=measured, observed_state=state)
+    assert info['route_tracking']['decision'] == 'passed_turn_braking'
+    assert not info['stop']
+    expected = np.minimum(0., measured + core.robot.acce_bound)
+    np.testing.assert_allclose(action, expected, atol=1.e-6)

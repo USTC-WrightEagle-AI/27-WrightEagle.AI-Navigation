@@ -60,8 +60,44 @@ def test_late_transform_recovers_the_exact_frame_without_refreshing_it():
         assert worker.close()
 
 
+def test_blocked_front_transform_does_not_delay_exact_rear_observation():
+    front_entered = threading.Event()
+    release_front = threading.Event()
+    ready = threading.Event()
+
+    def lookup(frame, stamp):
+        if frame == "lidar":
+            front_entered.set()
+            assert release_front.wait(2.)
+        return np.eye(4)
+
+    rear = SimpleNamespace(
+        ranges=[1.], angle_min=0., angle_increment=.1, time_increment=0., range_min=.1, range_max=9.,
+        header=SimpleNamespace(frame_id="rear", stamp=SimpleNamespace(sec=100, nanosec=0)))
+    worker = LatestArmObstacleScenes(lookup, on_ready=ready.set)
+    try:
+        assert worker.submit("front", cloud(100, 1.), received_monotonic=10.)
+        assert front_entered.wait(1.)
+        assert worker.submit("rear", rear, received_monotonic=10.01)
+        assert ready.wait(1.)
+        pair = worker.snapshot((100_000_000_000, 100_000_000_000), exact=True)
+        assert set(pair) == {"rear"}
+        assert pair["rear"]["received_monotonic"] == 10.01
+        np.testing.assert_array_equal(pair["rear"]["points"], [[1.], [0.], [0.]])
+        ready.clear()
+        release_front.set()
+        assert ready.wait(1.)
+        pair = worker.snapshot((100_000_000_000, 100_000_000_000), exact=True)
+        assert set(pair) == {"front", "rear"}
+        assert pair["front"]["received_monotonic"] == 10.
+    finally:
+        release_front.set()
+        assert worker.close()
+
+
 def test_fused_scan_waits_for_matching_sources_before_binding(monkeypatch):
     from r1_neupan_integration import n1_16_node
+    from r1_neupan_integration.n1_15_node import ProcessedScanIdentity
 
     clock = [10.02]
     sources = {}
@@ -81,14 +117,15 @@ def test_fused_scan_waits_for_matching_sources_before_binding(monkeypatch):
         latest_scan_receive_monotonic=10.,
     )
     bind = n1_16_node.N116Node._origins_for_processed_scan
-    assert bind(bridge, 3) is n1_16_node._FUSED_SCENE_PENDING
+    scan = ProcessedScanIdentity(3, scan_stamp, 10., ranges)
+    assert bind(bridge, scan) is n1_16_node._FUSED_SCENE_PENDING
     assert bridge._bound_fused_origins == (-1, None)
     assert bridge._scene_waiting_scan == 3
     sources.update(front={"stamp_ns": source_stamps[0]}, rear={"stamp_ns": source_stamps[1]})
     clock[0] = 10.04
-    bound = bind(bridge, 3)
+    bound = bind(bridge, scan)
     assert bound[0][0] == source_stamps
     assert bound[1] == sources
     assert bridge._scene_waiting_scan is None
     sources.clear()
-    assert bind(bridge, 3) is bound
+    assert bind(bridge, scan) is bound
