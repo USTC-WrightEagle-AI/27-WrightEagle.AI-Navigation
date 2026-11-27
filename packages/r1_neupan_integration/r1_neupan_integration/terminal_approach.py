@@ -300,8 +300,31 @@ def reference_is_clear(planner, state, reference, points, heights, scopes):
         point_scope=scopes) is not None
 
 
+def follows_current_route(planner, state, reference):
+    """Admit a translation handover only if it represents the live route."""
+    path = planner.ipath
+    if np.max(np.linalg.norm(reference[:2] - reference[:2, :1], axis=0)) <= 1.e-6:
+        return True
+    if path.curve_index + 1 != path.curve_number:
+        return False
+    knots = np.hstack(path.cur_curve[path.point_index:])[:3]
+    lengths = np.linalg.norm(np.diff(knots[:2], axis=1), axis=0)
+    moving = np.flatnonzero(lengths > 1.e-6)
+    if not moving.size or any(path._is_rotation(path.point_index + index) for index in range(moving[-1])):
+        return False
+    _, entry = planner._route_projection(state[:2], knots)
+    if entry[0] > path.route_tracking_tolerance:
+        return False
+    sampled = [reference[:3, :1]]
+    for start, end in zip(reference[:3].T, reference[:3, 1:].T):
+        count = max(1, math.ceil(np.linalg.norm(end[:2] - start[:2]) / (path.close_threshold * .25)))
+        sampled.append(np.linspace(start, end, count + 1)[1:].T)
+    return planner._goal_tracks_route(
+        state, np.hstack(sampled), knots, tolerance=path.close_threshold * .25)
+
+
 def observed_approach(state, goal, scan, measured_rays, lateral_extent, yaw_tolerance,
-                      *, longitudinal_extent=0.):
+                      *, longitudinal_extent=0., translation_only=False):
     """Require measured low-plane rays spanning the approach, not mere sensor presence."""
     if not measured_rays.any():
         return False
@@ -314,7 +337,7 @@ def observed_approach(state, goal, scan, measured_rays, lateral_extent, yaw_tole
     surrounding = all(np.any((angles >= angle) & (angles < angle + math.pi / 2.)
                              & (radii >= pivot_radius))
                       for angle in (-math.pi, -math.pi/2., 0., math.pi/2.))
-    if distance <= lateral_extent:
+    if distance <= lateral_extent and not translation_only:
         return surrounding
     yaw = math.atan2(displacement[1], displacement[0])
     span = math.atan2(lateral_extent, distance)
@@ -325,9 +348,38 @@ def observed_approach(state, goal, scan, measured_rays, lateral_extent, yaw_tole
     observed = all(np.any((theta >= a) & (theta <= b)
                           & (radii >= distance + longitudinal_extent))
                    for a, b in zip(cuts, cuts[1:]))
+    if translation_only:
+        return observed
     turns = (abs(WrapToPi(float(state[2, 0]) - yaw)) > yaw_tolerance or
              abs(WrapToPi(float(goal[2, 0]) - yaw)) > yaw_tolerance)
     return observed and (not turns or surrounding)
+
+
+def observed_translation(planner, state, points, heights, scopes, rays, extents, info):
+    """Keep a checked translation when only the pivot's observation is missing."""
+    if info.get("arrive"):
+        return True
+    if info.get("stop") or points is None or rays.size == 0:
+        return False
+    controls = info["vel_tensor"].detach().cpu().numpy()
+    dense = planner._rollout_controls(state, controls, subdivisions=3)
+    yaw_change = np.arctan2(np.sin(dense[2] - dense[2, 0]), np.cos(dense[2] - dense[2, 0]))
+    if np.max(np.abs(yaw_change)) > planner.ipath.terminal_heading_tolerance:
+        return False
+    endpoint = dense[:, -1:]
+    displacement = endpoint[:2, 0] - state[:2, 0]
+    length = np.linalg.norm(displacement)
+    if length <= 1.e-6:
+        return False
+    progress = displacement @ (dense[:2] - state[:2]) / length
+    if np.min(progress) < -1.e-6:
+        return False
+    if planner.validate_remaining_trajectory(
+            state, controls, 0., points, point_heights=heights, point_scope=scopes) is None:
+        return False
+    return observed_approach(
+        state, endpoint, points[:, rays], np.ones(rays.size, dtype=bool), extents[0],
+        planner.ipath.yaw_arrive_threshold, longitudinal_extent=extents[1], translation_only=True)
 
 
 def admissible_result(planner, state, points, heights, scopes, measured, action, info):

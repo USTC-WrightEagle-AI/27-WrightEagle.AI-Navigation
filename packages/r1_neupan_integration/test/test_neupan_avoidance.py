@@ -491,9 +491,16 @@ def test_reverse_motion_near_rear_wall_recovers_without_body_crossing():
         local_y=-np.sin(yaw)*dx+np.cos(yaw)*dy
         assert not np.any((np.abs(local_x)<.341)&(np.abs(local_y)<.266))
     from r1_neupan_integration.n1_15_whole_core import _planner_semantics
-    trace=_planner_semantics(core)
-    assert any(np.isclose(p[0],-.43) for p in trace['dune_selected_points_map_xy'])
-    assert any(np.isclose(p[0],-.43) for p in trace['nrmp_selected_points_map_xy'])
+    tracking = info.get("route_tracking") or {}
+    if tracking.get("decision") == "brake_and_rejoin":
+        # The swept recovery reads the measured wall directly instead of a
+        # DUNE sample. Its clearance must include the rearward braking arc.
+        upper = .43 - .341
+        assert 0. < tracking["checked_clearance_m"] <= upper
+    else:
+        trace = _planner_semantics(core)
+        assert any(np.isclose(p[0], -.43) for p in trace['dune_selected_points_map_xy'])
+        assert any(np.isclose(p[0], -.43) for p in trace['nrmp_selected_points_map_xy'])
 
 
 def test_escape_feasibility_requires_improvement_without_new_overlap():
@@ -851,3 +858,78 @@ def test_passed_turn_blocked_rejoin_stops_instead_of_returning_to_anchor():
     assert not info['stop']
     expected = np.minimum(0., measured + core.robot.acce_bound)
     np.testing.assert_allclose(action, expected, atol=1.e-6)
+
+
+@pytest.mark.parametrize("amplitude", [.09, .14, .18])
+def test_clear_curved_goal_keeps_moving_along_route_before_pivot(amplitude):
+    core = planner()
+    core.set_dynamic_geometry([])
+    x = np.linspace(0., .45, 46)
+    y = amplitude * np.sin(np.pi * x / .45)
+    heading = np.arctan(amplitude * np.pi / .45 * np.cos(np.pi * x / .45))
+    route = np.vstack((x, y, heading))
+    goal = np.array([[.45], [0.], [-.40]])
+    signed = np.vstack((np.column_stack((route, goal)), np.ones(x.size + 1)))
+    core.set_initial_path([signed[:, i:i + 1] for i in range(signed.shape[1])])
+    state = route[:, :1].copy()
+    velocity = np.zeros((2, 1))
+    far = np.array([[3.], [3.]])
+    if amplitude == .14:
+        action, info = core(state, far, measured_velocity=velocity, observed_state=state,
+                            route_goal=goal, search_deadline=0.)
+        assert info["goal_stop_rejection"] == "budget_exhausted"
+        assert action[0, 0] > .02 and not info["stop"]
+        core.reset()
+    for cycle in range(60):
+        action, info = core(state, far, measured_velocity=velocity, observed_state=state,
+                            route_goal=goal)
+        if cycle == 0:
+            assert action[0, 0] > .02
+        assert not info["stop"]
+        assert np.linalg.norm(action) > 1.e-6
+        state = core.ipath.motion_predict_model(state, action, core.robot.L, core.dt)
+        velocity = action
+        _, error = core._route_projection(state[:2], route)
+        assert error[0] <= core.ipath.route_tracking_tolerance
+        yaw_error = abs(core.ipath._angle_delta(float(state[2, 0]), float(goal[2, 0])))
+        if np.linalg.norm(state[:2] - goal[:2]) <= .15 and yaw_error <= np.pi / 12:
+            break
+    else:
+        pytest.fail(f"failed to complete the final pivot at {state.ravel()}")
+
+
+def test_blocked_confirmation_counts_fresh_observations_of_the_same_conflict():
+    core = planner()
+    state = np.zeros((3, 1))
+    still = np.zeros((2, 1))
+    scene = (np.array([[1.], [0.]]), None, None, None)
+    blocked = np.array([1., 0.])
+    direction = np.array([1., 0.])
+    for observation_id in (1, 1, 1, 2):
+        assert core._blocked_route_candidate(state, still, scene, .001, blocked,
+                                             direction, observation_id) is None
+    moved = blocked + np.array([.10, 0.])
+    for observation_id in (3, 4):
+        assert core._blocked_route_candidate(state, still, scene, .001, moved,
+                                             direction, observation_id) is None
+    assert core._blocked_route_candidate(state, still, scene, .001, moved,
+                                         direction, 5) is not None
+    assert core._blocked_route_candidate(state, still, scene, .10, moved,
+                                         direction, 6) is None
+    assert core._blocked_route is None
+
+
+def test_regular_terminal_handover_cannot_replace_a_clear_bowed_route_with_a_chord():
+    from r1_neupan_integration.terminal_approach import follows_current_route
+
+    core = planner()
+    x = np.linspace(0., .42, 22)
+    phase = 2. * np.pi * x / .42
+    y = .065 * (1. - np.cos(phase))
+    yaw = np.arctan(.065 * 2. * np.pi / .42 * np.sin(phase))
+    route = np.vstack((x, y, yaw, np.ones(x.size)))
+    core.set_initial_path([route[:, i:i + 1] for i in range(x.size)])
+    state = route[:3, :1]
+    chord = np.array([[0., .42], [0., 0.], [0., 0.], [1., 1.]])
+    assert follows_current_route(core, state, route)
+    assert not follows_current_route(core, state, chord)

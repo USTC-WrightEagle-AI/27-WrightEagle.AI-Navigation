@@ -1503,8 +1503,7 @@ class N116Node(N115Node):
             if self.get_parameter("terminal_approach_enabled").value and goal is not None:
                 terminal_observed = False
                 if (self._dynamic_neupan_geometry_enabled and measured_velocity is not None
-                        and bound_scene is not None and bound_scene[0] is not None
-                        and point_sources[1][1] is not None and point_sources[2][1] is not None):
+                        and bound_scene is not None and bound_scene[0] is not None):
                     count = point_sources[0][2]
                     origins = bound_scene[0][1]
                     chassis_top = self._chassis_height[1] if self._chassis_height else np.inf
@@ -1519,7 +1518,8 @@ class N116Node(N115Node):
                         max(self.planner_base_extents["base_left_m"], self.planner_base_extents["base_right_m"]),
                         max(self.planner_base_extents["base_front_m"], self.planner_base_extents["base_rear_m"]),
                     )
-                    terminal_observed = bool(terminal_rays.size)
+                    terminal_observed = (bool(terminal_rays.size) and point_sources[1][1] is not None
+                                         and point_sources[2][1] is not None)
             try:
                 self.client.startup(
                     path, state, points, path_version,

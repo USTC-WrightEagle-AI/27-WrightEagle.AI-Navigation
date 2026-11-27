@@ -1303,10 +1303,12 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             observed_state = state if observed_state is None else _unpack_array(observed_state)
             direct_goal_only = False
             route_goal = None
+            observed_route_only = False
             try:
                 if terminal_observed is not None:
                     from .terminal_approach import (
-                        TerminalProgress, admissible_result, goal_only, observed_approach,
+                        TerminalProgress, admissible_result, follows_current_route, goal_only,
+                        observed_approach, observed_translation,
                         reference_is_clear, selected_turn_is_clear, terminal_controls, terminal_references,
                     )
 
@@ -1314,6 +1316,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     direct_goal_only = goal_only(global_path)
                     route_goal_waiting = (not direct_goal_only and not terminal_observed
                                           and getattr(planner, "_goal_stop", None) is not None)
+                    observed_route_only = (route_goal_waiting and request.get("terminal_rays") is not None
+                                           and request.get("terminal_extents") is not None)
                     if terminal_observed and not direct_goal_only:
                         route_goal = active_goal_pose
                     terminal_distance = np.linalg.norm(observed_state[:2] - active_goal_pose[:2])
@@ -1359,6 +1363,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             reference = references[index]
                             if reference is None:
                                 continue
+                            if not direct_goal_only and not follows_current_route(planner, observed_state, reference):
+                                continue
                             if rays is not None and not observed_approach(
                                     observed_state, reference[:3, -1:], points[:, rays],
                                     np.ones(rays.size, dtype=bool), extents[0],
@@ -1379,7 +1385,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             terminal_turn = None
                             break
                     retry_global_first = False
-                    terminal_deferred = (route_goal_waiting or
+                    terminal_deferred = ((route_goal_waiting and not observed_route_only) or
                                          (direct_goal_only and not terminal_committed and previous is None))
 
                 using_terminal = terminal_committed or previous is not None
@@ -1403,6 +1409,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                         staged, terminal_turn = terminal_controls(
                             planner, solve_state, terminal_path, measured_velocity,
                             active_goal_pose, terminal_turn, anticipated_state=state)
+                    previous_tracking = _planner_exact_state(planner) if observed_route_only else None
                     with torch.set_grad_enabled(True):
                         action, info = planner(
                             solve_state, points,
@@ -1411,7 +1418,17 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             terminal_controls=staged, search_deadline=request.get("search_deadline"),
                             observed_state=observed_state,
                             route_goal=None if using_terminal else route_goal,
+                            observed_route_only=observed_route_only,
+                            observation_id=int(request["scan_counter"]),
                         )
+                    if observed_route_only and not observed_translation(
+                            planner, observed_state, points, point_heights, point_scope,
+                            _unpack_array(request["terminal_rays"]),
+                            request["terminal_extents"], info):
+                        _restore_planner_state(planner, previous_tracking)
+                        terminal_deferred = True
+                        action = np.zeros((2, 1))
+                        info = dict(stop=True, arrive=False, stop_reason="terminal_observation_unavailable")
                     if previous is not None:
                         if admissible_result(planner, solve_state, points, point_heights,
                                              point_scope, measured_velocity, action, info):
@@ -1429,7 +1446,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                                     state, points, measured_velocity=measured_velocity,
                                     point_heights=point_heights, point_scope=point_scope,
                                     search_deadline=request.get("search_deadline"),
-                                    observed_state=observed_state, route_goal=route_goal)
+                                    observed_state=observed_state, route_goal=route_goal,
+                                    observation_id=int(request["scan_counter"]))
                             else:
                                 terminal_deferred = True
                                 action = np.zeros((2, 1))

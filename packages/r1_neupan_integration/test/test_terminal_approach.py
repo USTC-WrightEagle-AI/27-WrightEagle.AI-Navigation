@@ -334,11 +334,12 @@ def test_route_goal_keeps_the_same_pivot_across_a_short_observation_gap(tmp_path
     y = np.linspace(-.7, .7, 29)
     wall = np.vstack((np.full(y.size, .82), y))
 
-    def solve(cycle, observed, points, velocity):
+    def solve(cycle, observed, points, velocity, rays=None):
         return worker.solve(
             state, points, path, 1, cycle, float(cycle), cycle_id=cycle,
             goal=goal, goal_version=1, navigation_loop_mode='terminal',
             execution_key=('one',), terminal_observed=observed, measured_velocity=velocity,
+            terminal_rays=rays, terminal_extents=None if rays is None else (.266, .341),
             dynamic_geometry=dict(snapshot=payload, chassis_height=model['chassis_z_m'],
                                   received_monotonic=time.monotonic()),
             point_heights=np.full(points.shape[1], .20),
@@ -355,14 +356,21 @@ def test_route_goal_keeps_the_same_pivot_across_a_short_observation_gap(tmp_path
         _, missing = solve(2, False, wall, velocity)
         assert missing['info']['terminal_preview_deferred']
         assert missing['info']['stop_reason'] == 'terminal_observation_unavailable'
-        _, resumed = solve(3, True, wall, velocity)
+        out, partial = solve(3, False, wall, velocity, np.arange(y.size))
+        assert not partial['info']['terminal_preview_deferred']
+        assert partial['info']['route_tracking']['decision'] == 'follow_reference'
+        assert out['action'][0, 0] > 0.
+        rear_only = np.column_stack((wall, np.vstack((np.full(y.size, -1.3), y))))
+        _, wrong_side = solve(4, False, rear_only, velocity, np.arange(y.size, 2 * y.size))
+        assert wrong_side['info']['terminal_preview_deferred']
+        _, resumed = solve(5, True, wall, velocity)
         assert resumed['info']['route_tracking']['stop_point'] == pivot
         assert not resumed['info']['stop']
         # A new obstacle outside the current body but inside the planned turn
         # must invalidate the selected pivot even after an earlier good scan.
         state[0, 0] = pivot[0]
         turn_obstacle = np.column_stack((wall, [[pivot[0] + .04], [.279]]))
-        _, blocked = solve(4, True, turn_obstacle, still)
+        _, blocked = solve(6, True, turn_obstacle, still)
         tracking = blocked['info']['route_tracking'] or {}
         if tracking.get('decision') == 'goal_stop':
             assert tracking['stop_point'] != pivot
