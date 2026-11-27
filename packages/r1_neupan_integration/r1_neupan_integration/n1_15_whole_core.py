@@ -1304,6 +1304,9 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             direct_goal_only = False
             route_goal = None
             observed_route_only = False
+            completion_tolerances = request.get("completion_tolerances")
+            completion_goal = active_goal_pose if completion_tolerances is not None else None
+            completion_observed = False
             try:
                 if terminal_observed is not None:
                     from .terminal_approach import (
@@ -1320,6 +1323,15 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                                            and request.get("terminal_extents") is not None)
                     if terminal_observed and not direct_goal_only:
                         route_goal = active_goal_pose
+                    ray_indices = request.get("terminal_rays")
+                    extents = request.get("terminal_extents")
+                    if completion_goal is not None and terminal_observed and points is not None:
+                        if ray_indices is not None and extents is not None:
+                            rays = _unpack_array(ray_indices)
+                            completion_observed = observed_approach(
+                                observed_state, completion_goal, points[:, rays],
+                                np.ones(rays.size, dtype=bool), extents[0],
+                                planner.ipath.yaw_arrive_threshold, longitudinal_extent=extents[1])
                     terminal_distance = np.linalg.norm(observed_state[:2] - active_goal_pose[:2])
                     terminal_expired = terminal_committed and terminal_progress.exhausted(
                         observed_state, active_goal_pose, core_started_monotonic,
@@ -1420,11 +1432,15 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             route_goal=None if using_terminal else route_goal,
                             observed_route_only=observed_route_only,
                             observation_id=int(request["scan_counter"]),
+                            completion_goal=completion_goal, completion_tolerances=completion_tolerances,
+                            completion_observed=completion_observed,
                         )
                     if observed_route_only and not observed_translation(
                             planner, observed_state, points, point_heights, point_scope,
                             _unpack_array(request["terminal_rays"]),
-                            request["terminal_extents"], info):
+                            request["terminal_extents"], info,
+                            component_rays=(None if request.get("component_rays") is None else
+                                            _unpack_array(request["component_rays"]))):
                         _restore_planner_state(planner, previous_tracking)
                         terminal_deferred = True
                         action = np.zeros((2, 1))
@@ -1447,7 +1463,9 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                                     point_heights=point_heights, point_scope=point_scope,
                                     search_deadline=request.get("search_deadline"),
                                     observed_state=observed_state, route_goal=route_goal,
-                                    observation_id=int(request["scan_counter"]))
+                                    observation_id=int(request["scan_counter"]),
+                                    completion_goal=completion_goal, completion_tolerances=completion_tolerances,
+                                    completion_observed=completion_observed)
                             else:
                                 terminal_deferred = True
                                 action = np.zeros((2, 1))
@@ -1458,6 +1476,9 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                         # the next scan retries the selected terminal pose.
                         terminal_deferred = True
                         info["stop_reason"] = "terminal_goal_blocked"
+                    if info.get("stop_reason") in (
+                            "route_end_outside_requested_goal", "requested_goal_turn_unverified"):
+                        terminal_deferred = True
             except Exception as exc:
                 status = "exception"
                 exception = f"{type(exc).__name__}: {exc}"

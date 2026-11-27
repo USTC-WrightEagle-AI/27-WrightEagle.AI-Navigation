@@ -1196,7 +1196,8 @@ class N116Node(N115Node):
                     self.path_matrix = matrix
                     self.nav2_path_version = context.path
                     self.goal_version = context.goal
-                    self.goal = matrix[:3, -1:].copy()
+                    self.goal = (matrix[:3, -1:].copy() if context.requested_goal is None else
+                                 np.asarray(context.requested_goal, dtype=float).reshape(3, 1))
                     self.client.health.bind_execution(context.attempt, self.client.worker_generation,
                                                       context.path, context.goal)
             self._publish_worker_health()
@@ -1500,6 +1501,7 @@ class N116Node(N115Node):
             terminal_observed = None
             terminal_rays = None
             terminal_extents = None
+            component_rays = None
             if self.get_parameter("terminal_approach_enabled").value and goal is not None:
                 terminal_observed = False
                 if (self._dynamic_neupan_geometry_enabled and measured_velocity is not None
@@ -1520,6 +1522,16 @@ class N116Node(N115Node):
                     )
                     terminal_observed = (bool(terminal_rays.size) and point_sources[1][1] is not None
                                          and point_sources[2][1] is not None)
+                    paired = bound_scene[0][0]
+                    parts = []
+                    offset = count
+                    for source, stamp in zip(point_sources[1:], paired):
+                        length = source[2]
+                        if source[1] == stamp:
+                            parts.append(np.arange(offset, offset + length))
+                        offset += length
+                    if parts:
+                        component_rays = np.concatenate(parts)
             try:
                 self.client.startup(
                     path, state, points, path_version,
@@ -1563,6 +1575,9 @@ class N116Node(N115Node):
                     terminal_observed=terminal_observed,
                     terminal_state=measured_state,
                     terminal_rays=terminal_rays, terminal_extents=terminal_extents,
+                    completion_tolerances=(None if execution_context is None else
+                                           execution_context.completion_tolerances),
+                    component_rays=component_rays,
                     search_deadline=(scan_receive + self._continuation_timeout - .05
                                      if self._continuation_worker is not None else None),
                     **geometry_args,
@@ -1624,7 +1639,8 @@ class N116Node(N115Node):
                 self._trace_wait_state("candidate_search_budget", scan_counter=scan_counter)
                 return  # A bounded search is inconclusive. Only a fresh proof can continue the old horizon.
             if record.get("info", {}).get("terminal_preview_deferred"):
-                self._trace_wait_state("terminal_preview", scan_counter=scan_counter)
+                self._trace_wait_state("terminal_preview", scan_counter=scan_counter,
+                                       reason=record["info"].get("stop_reason"))
                 return
             # Classify the trajectory before any geometry runs. On a normal
             # arrive the core packs an empty opt_state; the >=3-state collision

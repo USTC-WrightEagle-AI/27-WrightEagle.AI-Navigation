@@ -2,6 +2,7 @@
 """Real Navigator/BT + failstop chain; planner alone is synthetic, no driver."""
 import hashlib
 import json
+import math
 import os
 import time
 import unittest
@@ -28,7 +29,9 @@ class NavigatorFailstop(chain.FailstopChainROS):
             result = ComputePathToPose.Result() if hasattr(handle.request, 'goal') else ComputePathThroughPoses.Result()
             result.path = NavPath(); result.path.header.frame_id = 'map'
             target = handle.request.goal if hasattr(handle.request, 'goal') else handle.request.goals[-1]
-            for x in [0., 2., target.pose.position.x]:
+            end = target.pose.position.x - getattr(self, 'planner_endpoint_offset', 0.)
+            middle = 2. if end > 2. else end / 2.
+            for x in [0., middle, end]:
                 pose = PoseStamped(); pose.header.frame_id = 'map'
                 pose.pose.position.x = x; pose.pose.orientation.w = 1.
                 result.path.poses.append(pose)
@@ -135,8 +138,43 @@ class NavigatorFailstop(chain.FailstopChainROS):
     def test_navigate_to_pose_fatal(self):self.exercise_navigator(False)
     def test_navigate_through_poses_fatal(self):self.exercise_navigator(True)
 
+class RequestedGoalNavigator(NavigatorFailstop):
+    planner_endpoint_offset = .12
+    goal_checker_override = dict(
+        xy_goal_tolerance=.15, yaw_goal_tolerance=math.pi / 12., stateful=False)
+
+    def test_requested_goal_yaw_prevents_early_success_at_the_route_tail(self):
+        client = ActionClient(self.node, NavigateToPose, '/navigate_to_pose')
+        self.until(client.server_is_ready)
+        goal = NavigateToPose.Goal()
+        goal.pose.header.frame_id = 'map'
+        goal.pose.pose.position.x = .45
+        goal.pose.pose.orientation.z = math.sin(.3)
+        goal.pose.pose.orientation.w = math.cos(.3)
+        handle = self.future(client.send_goal_async(goal))
+        self.assertTrue(handle.accepted)
+        result = handle.get_result_async()
+        self.until(lambda: any(j.get('requested_goal') for _, j in self.contexts), seconds=30)
+        active = next(j for _, j in self.contexts if j.get('requested_goal'))
+        self.assertAlmostEqual(active['goal'][0], .33)
+        self.assertAlmostEqual(active['requested_goal'][0], .45)
+        self.assertAlmostEqual(active['requested_goal'][2], .6)
+        self.assertAlmostEqual(active['completion_tolerances'][0], .15)
+        self.assertAlmostEqual(active['completion_tolerances'][1], math.pi / 12.)
+        self.position = .33
+        unchanged_until = time.monotonic() + .5
+        self.until(lambda: result.done() or time.monotonic() >= unchanged_until)
+        self.assertFalse(result.done(), 'the route tail pose must not complete the request')
+        self.yaw = .6
+        self.assertEqual(self.future(result).status, GoalStatus.STATUS_SUCCEEDED)
+        client.destroy()
+
+
 def load_tests(loader, tests, pattern):
-    return unittest.TestSuite(NavigatorFailstop(name) for name in
-        ['test_navigate_to_pose_fatal','test_navigate_through_poses_fatal','test_ordinary_failure_retries_once'])
+    return unittest.TestSuite([
+        *(NavigatorFailstop(name) for name in
+          ['test_navigate_to_pose_fatal', 'test_navigate_through_poses_fatal', 'test_ordinary_failure_retries_once']),
+        RequestedGoalNavigator('test_requested_goal_yaw_prevents_early_success_at_the_route_tail'),
+    ])
 
 if __name__=='__main__':unittest.main()

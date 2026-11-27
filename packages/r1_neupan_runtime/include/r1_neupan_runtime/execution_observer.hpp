@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include "geometry_msgs/msg/pose_stamped.hpp"
 
 namespace r1_neupan_runtime
 {
@@ -28,6 +29,8 @@ class GoalCompletionObserver
 public:
   virtual ~GoalCompletionObserver() = default;
   virtual bool goalCompletionReady() = 0;
+  virtual bool requestedCompletionPose(geometry_msgs::msg::PoseStamped &) {return false;}
+  virtual void setCompletionTolerances(double, double) {}
 };
 
 // Exact-identity, at-most-once cleanup, including exceptions during begin or

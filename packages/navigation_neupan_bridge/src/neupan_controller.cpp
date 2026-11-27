@@ -263,7 +263,10 @@ void NeuPANController::configure(
     [this](const std_msgs::msg::String::SharedPtr msg) {
       std::lock_guard<std::mutex> lock(mutex_);
       if (!execution_->active() || execution_->faulted()) {return;}
-      try {owner_lease_.observe(nlohmann::json::parse(msg->data), monotonicNow());}
+      try {
+        auto owner = nlohmann::json::parse(msg->data);
+        if (owner_lease_.observe(owner, monotonicNow())) {acceptRequestedGoalLocked(owner);}
+      }
       catch (const std::exception &) {execution_->fail("invalid_execution_owner");}
       ownerReadyLocked(monotonicNow());
     });
@@ -377,6 +380,8 @@ void NeuPANController::beginExecution(const std::string & authority, const std::
   stall_monitor_.reset();
   execution_->begin(authority, attempt, monotonicNow());
   owner_lease_.begin(authority, execution_->boot(), attempt, monotonicNow());
+  requested_goal_.reset();
+  completion_tolerances_.reset();
   path_published_ = false; goal_published_ = false; plan_valid_ = false;
   terminal_approach_active_ = false;
   route_timeout_diagnostic_sent_ = false;
@@ -423,6 +428,11 @@ nlohmann::json NeuPANController::executionContextLocked(const char * state)
   }
   payload["path"] = coordinates;
   if (!coordinates.empty()) {payload["goal"] = coordinates.back();}
+  if (requested_goal_) {
+    const auto & pose = requested_goal_->pose;
+    payload["requested_goal"] = {pose.position.x, pose.position.y, tf2::getYaw(pose.orientation)};
+    if (completion_tolerances_) {payload["completion_tolerances"] = *completion_tolerances_;}
+  }
   if (route_preview_ && payload.at("state") == "ACTIVE") {
     auto poses = nlohmann::json::array();
     for (const auto & pose : route_preview_->path.poses) {
@@ -487,8 +497,52 @@ bool NeuPANController::goalCompletionReady()
   const auto age = std::chrono::duration<double>(
     std::chrono::steady_clock::now() - localization_health_.received_at).count();
   return active_ && plan_valid_ && execution_ && execution_->active() && !execution_->faulted() &&
+         ownerReadyLocked(monotonicNow()) &&
          (!require_localization_ready_ || (localization_health_.valid &&
          localization_health_.state == "READY" && age <= localization_health_timeout_sec_));
+}
+
+bool NeuPANController::requestedCompletionPose(geometry_msgs::msg::PoseStamped & pose)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (!requested_goal_ || !execution_ || !execution_->active() || execution_->faulted()) {return false;}
+  pose = *requested_goal_;
+  return true;
+}
+
+void NeuPANController::setCompletionTolerances(double xy, double yaw)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (std::isfinite(xy) && std::isfinite(yaw) && xy > 0. && yaw > 0.) {
+    completion_tolerances_ = std::array<double, 2>{xy, yaw};
+  }
+}
+
+void NeuPANController::acceptRequestedGoalLocked(const nlohmann::json & payload)
+{
+  if (!payload.contains("requested_goal")) {return;}
+  const auto & target = payload.at("requested_goal");
+  if (!target.is_array() || target.size() != 3 ||
+    payload.at("requested_goal_frame").get<std::string>() != navigation_frame_)
+  {throw std::invalid_argument("invalid_requested_goal");}
+  auto pose = geometry_msgs::msg::PoseStamped{};
+  pose.header.frame_id = navigation_frame_;
+  pose.pose.position.x = target.at(0).get<double>();
+  pose.pose.position.y = target.at(1).get<double>();
+  const auto yaw = target.at(2).get<double>();
+  if (!finite(pose.pose.position.x) || !finite(pose.pose.position.y) || !finite(yaw))
+  {throw std::invalid_argument("nonfinite_requested_goal");}
+  pose.pose.orientation.z = std::sin(yaw * .5);
+  pose.pose.orientation.w = std::cos(yaw * .5);
+  if (requested_goal_) {
+    if (!sameGoal(pose, *requested_goal_)) {throw std::invalid_argument("requested_goal_changed");}
+    return;
+  }
+  requested_goal_ = pose;
+  if (path_published_) {
+    const auto path = published_path_;
+    publishPlanLocked(path);
+  }
 }
 
 void NeuPANController::runtimeTick()
@@ -588,8 +642,8 @@ void NeuPANController::setPlan(const nav_msgs::msg::Path & path)
   if (!shadow_mode_ && (!execution_->active() || execution_->faulted())) {
     throw nav2_core::PlannerException("setPlan_without_current_execution");
   }
-  if (path_published_ && sameGoal(navigation_path.poses.back(), published_goal_)) {
-    navigation_path.poses.back() = published_goal_;
+  if (path_published_ && (requested_goal_ || sameGoal(navigation_path.poses.back(), published_goal_))) {
+    if (!requested_goal_) {navigation_path.poses.back() = published_goal_;}
     if (r1_neupan_runtime::sameRouteGeometry(navigation_path, published_path_))
     {
       pending_route_.reset();
@@ -719,7 +773,8 @@ void NeuPANController::publishPlanLocked(const nav_msgs::msg::Path & path, bool 
   const auto & goal = path.poses.back();
   const double now = monotonicNow();
   if (!shadow_mode_) {markRouteCommittedLocked(now);}
-  const bool same_task_revision = path_published_ && sameGoal(goal, published_goal_) && !shadow_mode_;
+  const bool same_task_revision = path_published_ &&
+    (requested_goal_ || sameGoal(goal, published_goal_)) && !shadow_mode_;
   if (same_task_revision) {
     // A superseded PREPARE may coexist with the last committed route. Preserve
     // that route's snapshot until the real command chain confirms its successor.
@@ -773,7 +828,7 @@ void NeuPANController::publishPlanLocked(const nav_msgs::msg::Path & path, bool 
     publishExecutionContextLocked("ACTIVE");
   }
   path_pub_->publish(path);
-  goal_pub_->publish(goal);
+  goal_pub_->publish(requested_goal_.value_or(goal));
   publishDiagnostic("info", "path_published:" + std::to_string(path_version_));
 }
 

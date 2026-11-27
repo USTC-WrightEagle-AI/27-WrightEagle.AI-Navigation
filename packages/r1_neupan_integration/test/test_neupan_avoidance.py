@@ -933,3 +933,31 @@ def test_regular_terminal_handover_cannot_replace_a_clear_bowed_route_with_a_cho
     chord = np.array([[0., .42], [0., 0.], [0., 0.], [1., 1.]])
     assert follows_current_route(core, state, route)
     assert not follows_current_route(core, state, chord)
+
+
+@pytest.mark.parametrize('offset', [.08, .12, .149, .151])
+def test_requested_goal_must_be_reached_independently_of_the_route_tail(offset):
+    core = planner()
+    core.set_initial_path([np.array([[x], [0.], [0.], [1.]])
+                           for x in np.linspace(0., .33, 12)])
+    state = np.array([[.33], [0.], [0.]])
+    goal = np.array([[.33 + offset], [0.], [.6]])
+    points = np.array([[2., -2., -2., 2.], [2., 2., -2., -2.]])
+    previous = np.zeros((2, 1))
+    options = dict(completion_goal=goal, completion_tolerances=(.15, np.pi / 12.))
+    action, info = core(state, points, measured_velocity=previous, **options)
+    assert not info['arrive'] and not np.any(action)
+    if offset > .15:
+        assert info['stop_reason'] == 'route_end_outside_requested_goal'
+        return
+
+    assert info['stop_reason'] == 'requested_goal_turn_unverified'
+    for _ in range(24):
+        action, info = core(state, points, measured_velocity=previous,
+                            completion_observed=True, **options)
+        previous = action
+        if info['arrive']:
+            break
+        assert not info['stop'] and abs(action[0, 0]) < 1.e-7 and action[1, 0] > 0., info
+        state[2, 0] += core.dt * action[1, 0]
+    assert info['arrive'] and abs(state[2, 0] - goal[2, 0]) <= np.pi / 12.

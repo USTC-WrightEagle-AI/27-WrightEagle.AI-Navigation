@@ -56,6 +56,8 @@ public:
   void beginExecution(const std::string & authority, const std::string & attempt) override;
   void checkExecution(const std::string & authority, const std::string & attempt) override;
   bool goalCompletionReady() override;
+  bool requestedCompletionPose(geometry_msgs::msg::PoseStamped & pose) override;
+  void setCompletionTolerances(double xy, double yaw) override;
   void endExecution(const std::string & authority, const std::string & attempt,
     const std::string & reason) noexcept override;
 
@@ -191,6 +193,9 @@ private:
   // keeps independently delivered path and goal updates on the same contract.
   int goal_version_{-1};
   geometry_msgs::msg::PoseStamped published_goal_;
+  std::optional<geometry_msgs::msg::PoseStamped> requested_goal_;
+  std::optional<std::array<double, 2>> completion_tolerances_;
+  void acceptRequestedGoalLocked(const nlohmann::json & payload);
   bool goal_published_{false};
   nav_msgs::msg::Path published_path_, committed_path_;
   bool path_published_{false};

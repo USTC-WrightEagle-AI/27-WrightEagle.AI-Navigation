@@ -36,28 +36,30 @@ public:
     if (now < stamp_ || now - stamp_ > .5) {fault_ = "owner_lease_expired"; return false;}
     return true;
   }
-  void observe(const nlohmann::json & j, double now)
+  bool observe(const nlohmann::json & j, double now)
   {
     using namespace r1_neupan_runtime;
     ready(now);
-    if (!fault_.empty()) {return;}
+    if (!fault_.empty()) {return false;}
     try {
       requireSchema(j, "r1_neupan_execution_owner_v1");
       if (requiredString(j, "authority_boot_id") != authority_ ||
         requiredString(j, "controller_boot_id") != controller_ ||
-        requiredString(j, "navigation_attempt_id") != attempt_) {return;}
+        requiredString(j, "navigation_attempt_id") != attempt_) {return false;}
       const auto owner = requiredString(j, "owner_id");
       const auto sequence = requiredInt(j, "sequence", 1);
       const auto stamp = requiredNumber(j, "monotonic");
-      if (stamp > now || now - stamp > .5) {return;}
-      if (!owner_.empty() && owner != owner_) {fault_ = "owner_identity_conflict"; return;}
+      if (stamp > now || now - stamp > .5) {return false;}
+      if (!owner_.empty() && owner != owner_) {fault_ = "owner_identity_conflict"; return false;}
       if (sequence <= sequence_) {
         if (sequence == sequence_ && j != payload_) {fault_ = "owner_sequence_conflict";}
-        return;
+        return false;
       }
-      if (stamp_ >= 0. && stamp <= stamp_) {return;}
+      if (stamp_ >= 0. && stamp <= stamp_) {return false;}
       owner_ = owner; sequence_ = sequence; stamp_ = stamp; payload_ = j;
+      return true;
     } catch (const std::exception &) {fault_ = "invalid_execution_owner";}
+    return false;
   }
   const std::string & fault() const {return fault_;}
 private:

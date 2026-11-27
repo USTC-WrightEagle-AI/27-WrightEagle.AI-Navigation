@@ -378,3 +378,64 @@ def test_route_goal_keeps_the_same_pivot_across_a_short_observation_gap(tmp_path
             assert blocked['info']['goal_stop_rejection'] == 'stop_or_turn_overlap'
     finally:
         worker.close()
+
+
+@pytest.mark.parametrize('side', [-1., 1.])
+def test_observation_must_cover_the_actual_projecting_arm_and_its_height(side):
+    from r1_neupan_integration.terminal_approach import observed_component_sweeps
+
+    chassis = dict(polygon_xy=[[-.34, -.26], [.34, -.26], [.34, .26], [-.34, .26]],
+                   z_min=0., z_max=.40, uncertainty_rate_mps=0.)
+    arm = dict(polygon_xy=[[-.05, side * .30], [.05, side * .30],
+                          [.05, side * .55], [-.05, side * .55]],
+               z_min=.45, z_max=.55, uncertainty_rate_mps=0.)
+    geometry = DynamicGeometry([chassis, arm])
+    dense = np.vstack((np.linspace(0., .20, 13), np.zeros(13), np.zeros(13)))
+    angles = side * np.linspace(.5, 2., 100)
+    points = 2. * np.vstack((np.cos(angles), np.sin(angles)))
+    rays = np.arange(angles.size)
+    heights = np.full(angles.size, .50)
+    assert observed_component_sweeps(geometry, dense, points, heights, rays)
+    assert not observed_component_sweeps(geometry, dense, points, heights - .30, rays)
+    assert not observed_component_sweeps(geometry, dense, points * [[1.], [-1.]], heights, rays)
+    assert not observed_component_sweeps(geometry, dense, points * .10, heights, rays)
+    assert not observed_component_sweeps(geometry, dense, points, heights, None)
+    assert observed_component_sweeps(DynamicGeometry([chassis]), dense, points, heights, None)
+
+
+def test_worker_uses_requested_goal_yaw_after_the_smaller_planner_endpoint(tmp_path):
+    checkpoint = ROOT/'packages/r1_neupan_integration/config/models/dune_model_5000.pth'
+    worker = ProductionWholeCoreClient(
+        str(tmp_path), str(CONFIG/'planner_r1_hw1.yaml'), str(checkpoint), {}, None,
+        torch_intraop=1, torch_interop=1, warmup_count=0, timeout_sec=8.)
+    state = np.array([[.33], [0.], [0.]])
+    goal = np.array([[.45], [0.], [.6]])
+    points = np.array([[2., -2., -2., 2.], [2., 2., -2., -2.]])
+    x = np.linspace(0., .33, 12)
+    path = np.vstack((x, np.zeros_like(x), np.zeros_like(x), np.ones_like(x)))
+
+    def solve(sequence, observed):
+        return worker.solve(
+            state, points, path, 1, sequence, float(sequence), cycle_id=sequence,
+            goal=goal, goal_version=1, completion_tolerances=(.15, math.pi / 12.),
+            navigation_loop_mode='terminal', terminal_state=state,
+            execution_key=('authority', 'controller', 'attempt'),
+            terminal_observed=observed, terminal_rays=np.arange(points.shape[1]),
+            terminal_extents=(.266, .341), measured_velocity=np.zeros((2, 1)))
+
+    try:
+        worker.startup(path, state, points, 1, navigation_loop_mode='terminal')
+        result, record = solve(1, False)
+        assert record['info']['stop_reason'] == 'requested_goal_turn_unverified'
+        assert record['info']['terminal_preview_deferred']
+        assert not np.any(result['action'])
+        result, record = solve(2, True)
+        assert not record['info']['arrive']
+        assert record['info']['route_tracking']['decision'] == 'requested_goal_turn'
+        assert result['action'][0, 0] == pytest.approx(0.)
+        assert result['action'][1, 0] > 0.
+        state[2, 0] = goal[2, 0]
+        _, record = solve(3, True)
+        assert record['info']['arrive']
+    finally:
+        worker.close()

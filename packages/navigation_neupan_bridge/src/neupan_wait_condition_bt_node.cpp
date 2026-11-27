@@ -34,6 +34,8 @@ namespace navigation_neupan_bridge
 
 using Pose = geometry_msgs::msg::PoseStamped;
 using Goals = std::vector<Pose>;
+std::optional<Pose> goalInFrame(
+  const BT::NodeConfiguration & config, const Pose & goal, const std::string & frame);
 
 class NeuPANFollowPath : public nav2_behavior_tree::FollowPathAction
 {
@@ -94,7 +96,7 @@ public:
       (has_parent && parent != parent_) || (has_parents && parents != parents_);
     if ((!has_parent && !has_parents) || parent_changed || controller != goal_.controller_id ||
       checker != goal_.goal_checker_id ||
-      !r1_neupan_runtime::validRouteRevision(path, goal_.path))
+      !r1_neupan_runtime::validRouteRevision(path, goal_.path, has_parent || has_parents))
     {
       clearUpdate(); readParent();
       FollowPathAction::on_wait_for_result(feedback);
@@ -177,6 +179,20 @@ public:
         for (const auto key : {"authority_boot_id", "controller_boot_id", "navigation_attempt_id"}) {
           owner[key] = context_.at(key);
         }
+        const Pose * target = has_parent_ ? &parent_ :
+          (has_parents_ && !parents_.empty() ? &parents_.back() : nullptr);
+        if (target) {
+          if (resolved_goal_attempt_ != id) {
+            const auto frame = context_.at("frame_id").get<std::string>();
+            auto resolved = goalInFrame(config(), *target, frame);
+            if (!resolved) {return status;}
+            resolved_goal_ = *resolved;
+            resolved_goal_attempt_ = id;
+          }
+          owner["requested_goal"] = {resolved_goal_.pose.position.x,
+            resolved_goal_.pose.position.y, tf2::getYaw(resolved_goal_.pose.orientation)};
+          owner["requested_goal_frame"] = resolved_goal_.header.frame_id;
+        }
         std_msgs::msg::String msg; msg.data = owner.dump(); owner_pub_->publish(msg);
       }
     }
@@ -231,6 +247,8 @@ private:
   std::chrono::steady_clock::time_point update_started_;
   nav_msgs::msg::Path sent_path_;
   Pose parent_;
+  Pose resolved_goal_;
+  std::string resolved_goal_attempt_;
   Goals parents_;
   bool has_parent_{false}, has_parents_{false};
   uint64_t route_revision_sequence_{0};
@@ -383,13 +401,8 @@ public:
     if (auto goal = getInput<Pose>("goal")) {
       const auto terminal = goalInFrame(config(), goal.value(), candidate.header.frame_id);
       if (!terminal) {return BT::NodeStatus::FAILURE;}
-      // Preserve the turn knots Smac supplied. Task identity and arrival use
-      // the original goal, including any sub-cell offset and terminal yaw.
-      if (!sameGoal(candidate.poses.back(), *terminal)) {
-        candidate.poses.push_back(*terminal);
-      } else {
-        candidate.poses.back() = *terminal;
-      }
+      // FollowPath carries the planner's route. The owner heartbeat carries
+      // the independently stamped navigation target for this action UUID.
       setOutput("accepted_goal", goal.value());
     } else if (auto goals = getInput<Goals>("goals")) {
       if (goals.value().empty()) {

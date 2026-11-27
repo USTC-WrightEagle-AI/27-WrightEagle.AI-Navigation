@@ -355,7 +355,7 @@ def observed_approach(state, goal, scan, measured_rays, lateral_extent, yaw_tole
     return observed and (not turns or surrounding)
 
 
-def observed_translation(planner, state, points, heights, scopes, rays, extents, info):
+def observed_translation(planner, state, points, heights, scopes, rays, extents, info, *, component_rays=None):
     """Keep a checked translation when only the pivot's observation is missing."""
     if info.get("arrive"):
         return True
@@ -379,7 +379,46 @@ def observed_translation(planner, state, points, heights, scopes, rays, extents,
         return False
     return observed_approach(
         state, endpoint, points[:, rays], np.ones(rays.size, dtype=bool), extents[0],
-        planner.ipath.yaw_arrive_threshold, longitudinal_extent=extents[1], translation_only=True)
+        planner.ipath.yaw_arrive_threshold, longitudinal_extent=extents[1], translation_only=True
+    ) and observed_component_sweeps(planner.pan.dynamic_geometry, dense, points, heights, component_rays)
+
+
+def observed_component_sweeps(geometry, dense, points, heights, rays):
+    """Require height-tagged observations beyond each projecting component."""
+    if geometry is None:
+        return False
+    base = geometry.components[0]
+    lower, upper = base.min(axis=0), base.max(axis=0)
+    c, s = np.cos(dense[2]), np.sin(dense[2])
+    for polygon, (z_min, z_max) in zip(geometry.components[1:], geometry.height_ranges[1:]):
+        exposed = np.any((polygon < lower - 1.e-6) | (polygon > upper + 1.e-6), axis=1)
+        if not np.any(exposed):
+            continue
+        if rays is None or heights is None or not np.isfinite([z_min, z_max]).all():
+            return False
+        hit_height = heights[rays]
+        hit_indices = rays[np.isfinite(hit_height) & (hit_height >= z_min) & (hit_height <= z_max)]
+        if not hit_indices.size:
+            return False
+        x, y = polygon[exposed].T
+        xx = dense[0, :, None] - dense[0, 0] + c[:, None] * x - s[:, None] * y
+        yy = dense[1, :, None] - dense[1, 0] + s[:, None] * x + c[:, None] * y
+        target_radius = np.hypot(xx, yy).ravel()
+        target_angles = np.unwrap(np.arctan2(yy, xx), axis=0).ravel()
+        center = math.atan2(float(np.sin(target_angles).mean()), float(np.cos(target_angles).mean()))
+        target_angles = np.arctan2(np.sin(target_angles - center), np.cos(target_angles - center))
+        azimuth = np.arctan2(points[1, hit_indices] - dense[1, 0], points[0, hit_indices] - dense[0, 0])
+        hit_angles = np.arctan2(np.sin(azimuth - center), np.cos(azimuth - center))
+        hit_radius = np.linalg.norm(points[:, hit_indices] - dense[:2, 0:1], axis=0)
+        edges = np.linspace(target_angles.min(), target_angles.max(), 4)
+        if edges[-1] - edges[0] <= 1.e-6:
+            edges = np.array([edges[0] - .01, edges[-1] + .01])
+        for a, b in zip(edges, edges[1:]):
+            sector = (target_angles >= a) & (target_angles <= b)
+            if np.any(sector) and not np.any(
+                    (hit_angles >= a) & (hit_angles <= b) & (hit_radius >= target_radius[sector].max())):
+                return False
+    return True
 
 
 def admissible_result(planner, state, points, heights, scopes, measured, action, info):

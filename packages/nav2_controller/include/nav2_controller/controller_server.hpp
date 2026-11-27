@@ -134,6 +134,7 @@ protected:
   std::string runtime_attempt_id_;
   uint64_t runtime_path_sequence_{0};
   nav_msgs::msg::Path runtime_terminal_path_;
+  bool runtime_has_requested_goal_{false};
   std::shared_ptr<nav_msgs::msg::Path> pending_runtime_path_;
   rclcpp::Service<r1_neupan_runtime::srv::UpdatePath>::SharedPtr runtime_path_service_;
   std::string authority_boot_id_;

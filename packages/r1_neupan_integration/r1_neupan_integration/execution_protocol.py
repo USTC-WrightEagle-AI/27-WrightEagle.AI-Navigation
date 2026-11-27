@@ -44,6 +44,8 @@ class ExecutionContext:
     goal: int
     frame: str
     coordinates: tuple
+    requested_goal: tuple | None = None
+    completion_tolerances: tuple | None = None
 
     @property
     def identity(self):
@@ -113,12 +115,27 @@ class ExecutionContextStore:
             raise ContextError('invalid_execution_goal')
         if tuple(number(v) for v in endpoint) != coordinates[-1]:
             raise ContextError('execution_goal_not_endpoint')
+        requested = payload.get("requested_goal")
+        tolerances = payload.get("completion_tolerances")
+        if requested is not None:
+            if not isinstance(requested, list) or len(requested) != 3:
+                raise ContextError("invalid_requested_goal")
+            requested = tuple(number(value) for value in requested)
+        if tolerances is not None:
+            if (requested is None or not isinstance(tolerances, list) or len(tolerances) != 2
+                    or min(number(value) for value in tolerances) <= 0.):
+                raise ContextError("invalid_completion_tolerances")
+            tolerances = tuple(number(value) for value in tolerances)
         candidate = ExecutionContext(authority, controller, attempt, path, goal, frame,
-                                     tuple(coordinates))
+                                     tuple(coordinates), requested, tolerances)
         if self.active is not None:
             if candidate.identity == self.active.identity:
                 if candidate.path < self.active.path or candidate.goal < self.active.goal:
                     return False
+                if self.active.requested_goal is not None and (
+                        candidate.requested_goal != self.active.requested_goal or
+                        candidate.completion_tolerances != self.active.completion_tolerances):
+                    raise ContextError("requested_goal_changed", fatal=True)
                 if candidate.path == self.active.path and candidate.goal == self.active.goal:
                     if candidate != self.active:
                         raise ContextError('execution_identity_conflict', fatal=True)

@@ -267,3 +267,23 @@ def test_shared_python_cpp_source_protocol_vectors(vector):
     else:
         with pytest.raises(ContextError):
             validate_source(vector['source'], vector['received'])
+
+
+def test_requested_goal_survives_a_valid_route_end_revision():
+    store = ExecutionContextStore()
+    store.accept(context(), 100.)
+    requested = [1.12, 0., .6]
+    tolerances = [.15, math.pi / 12.]
+    bound = dict(context(2, 100.1, path=2, goal=1), requested_goal=requested,
+                 completion_tolerances=tolerances)
+    assert store.accept(bound, 100.1)
+    revised = dict(context(3, 100.2, path=3, goal=2),
+                   path=[[0., 0., 0.], [1.05, 0., 0.]], goal=[1.05, 0., 0.],
+                   requested_goal=requested, completion_tolerances=tolerances)
+    assert store.accept(revised, 100.2)
+    assert store.active.coordinates[-1] == (1.05, 0., 0.)
+    assert store.active.requested_goal == tuple(requested)
+    changed = dict(revised, sequence=4, monotonic=100.3, path_version=4, goal_version=3,
+                   requested_goal=[1.25, 0., .6])
+    with pytest.raises(ContextError):
+        store.accept(changed, 100.3)

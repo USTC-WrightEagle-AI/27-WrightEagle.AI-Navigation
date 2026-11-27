@@ -14,7 +14,8 @@ inline bool sameRouteGeometry(const nav_msgs::msg::Path & a, const nav_msgs::msg
 }
 
 inline bool validRouteRevision(
-  const nav_msgs::msg::Path & path, const nav_msgs::msg::Path & active)
+  const nav_msgs::msg::Path & path, const nav_msgs::msg::Path & active,
+  bool independent_goal = false)
 {
   if (path.poses.empty() || active.poses.empty() || path.header.frame_id.empty() ||
     path.header.frame_id != active.header.frame_id) {return false;}
@@ -26,6 +27,7 @@ inline bool validRouteRevision(
       !std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z) ||
       !std::isfinite(norm) || std::abs(norm - 1.) > 1e-3) {return false;}
   }
+  if (independent_goal) {return true;}
   const auto & a = path.poses.back().pose;
   const auto & b = active.poses.back().pose;
   const auto & q = a.orientation;

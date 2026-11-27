@@ -30,6 +30,7 @@
 #include "nav_2d_utils/tf_help.hpp"
 #include "nav2_util/node_utils.hpp"
 #include "nav2_util/geometry_utils.hpp"
+#include "tf2/utils.h"
 #include "nav2_controller/controller_server.hpp"
 
 using namespace std::chrono_literals;
@@ -217,7 +218,8 @@ ControllerServer::on_configure(const rclcpp_lifecycle::State & /*state*/)
       if (request->revision_sequence == 0 || request->revision_sequence <= runtime_path_sequence_) {
         response->reason = "stale_route_revision"; return;
       }
-      if (!r1_neupan_runtime::validRouteRevision(request->path, runtime_terminal_path_)) {
+      if (!r1_neupan_runtime::validRouteRevision(
+          request->path, runtime_terminal_path_, runtime_has_requested_goal_)) {
         response->reason = "invalid_route_or_changed_terminal"; return;
       }
       // Only the action loop calls setPlan. Coalesce to the newest route;
@@ -408,10 +410,21 @@ void ControllerServer::beginRuntimeExecution()
   if (!nonzero) {throw nav2_core::PlannerException("missing_active_action_uuid");}
   runtime_execution_ = std::make_unique<r1_neupan_runtime::ExecutionSession>(
     observer, authority_boot_id_, id.str());
+  auto * completion = dynamic_cast<r1_neupan_runtime::GoalCompletionObserver *>(
+    controllers_.at(current_controller_).get());
+  geometry_msgs::msg::Pose pose_tolerances;
+  geometry_msgs::msg::Twist velocity_tolerances;
+  if (completion && goal_checkers_.at(current_goal_checker_)->getTolerances(
+      pose_tolerances, velocity_tolerances))
+  {
+    completion->setCompletionTolerances(pose_tolerances.position.x,
+      std::abs(tf2::getYaw(pose_tolerances.orientation)));
+  }
   std::lock_guard<std::mutex> lock(runtime_path_mutex_);
   runtime_attempt_id_ = id.str();
   runtime_path_sequence_ = 0;
   runtime_terminal_path_ = nav_msgs::msg::Path();
+  runtime_has_requested_goal_ = false;
   pending_runtime_path_.reset();
 }
 
@@ -426,6 +439,7 @@ void ControllerServer::endRuntimeExecution(const std::string & reason) noexcept
     std::lock_guard<std::mutex> lock(runtime_path_mutex_);
     runtime_attempt_id_.clear(); pending_runtime_path_.reset();
     runtime_terminal_path_ = nav_msgs::msg::Path();
+    runtime_has_requested_goal_ = false;
   }
   if (runtime_execution_) {runtime_execution_->end(reason); runtime_execution_.reset();}
 }
@@ -800,11 +814,16 @@ bool ControllerServer::isGoalReached()
   nav_2d_msgs::msg::Twist2D twist = getThresholdedTwist(odom_sub_->getTwist());
   geometry_msgs::msg::Twist velocity = nav_2d_utils::twist2Dto3D(twist);
 
+  auto completion_pose = end_pose_;
+  if (completion && completion->requestedCompletionPose(completion_pose)) {
+    std::lock_guard<std::mutex> lock(runtime_path_mutex_);
+    runtime_has_requested_goal_ = true;
+  }
   geometry_msgs::msg::PoseStamped transformed_end_pose;
   rclcpp::Duration tolerance(rclcpp::Duration::from_seconds(costmap_ros_->getTransformTolerance()));
   if (!nav_2d_utils::transformPose(
       costmap_ros_->getTfBuffer(), costmap_ros_->getGlobalFrameID(),
-      end_pose_, transformed_end_pose, tolerance))
+      completion_pose, transformed_end_pose, tolerance))
   {
     return false;
   }

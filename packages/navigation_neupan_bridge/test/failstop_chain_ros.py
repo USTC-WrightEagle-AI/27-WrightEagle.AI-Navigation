@@ -6,6 +6,7 @@ No driver is started and every command topic is test-only. Explicit opt-in.
 """
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -83,6 +84,7 @@ class FailstopChainROS(unittest.TestCase):
         self.fatal = False
         self.source_enabled = True
         self.position = 0.
+        self.yaw = 0.
         self.pubs = {k:self.node.create_publisher(t, PREFIX+k, 20) for k,t in (
             ('health',String),('source',String),('inject',String),('scan',LaserScan),('worker_scan',LaserScan),('odom',Odometry))}
         def context(msg):
@@ -143,6 +145,8 @@ class FailstopChainROS(unittest.TestCase):
             costmap=config['local_costmap']['local_costmap']['ros__parameters']
             costmap['plugins'].append('test_current_layer')
             costmap['test_current_layer']={'plugin':'navigation_neupan_bridge/ControlledCurrentLayer'}
+        config['controller_server']['ros__parameters']['goal_checker'].update(
+            getattr(self, 'goal_checker_override', {}))
         config['velocity_smoother']['ros__parameters'].update(getattr(self, 'smoother_parameters_override', {}))
         config['r1_collision_guard']['ros__parameters'].update(getattr(self, 'guard_parameters_override', {}))
         path=self.report/'params.yaml';path.write_text(yaml.safe_dump(config))
@@ -260,10 +264,17 @@ class FailstopChainROS(unittest.TestCase):
             transforms=[]
             for parent,child,x in [('map','odom',0.),('odom','base_link',self.position)]:
                 t=TransformStamped();t.header.stamp=stamp;t.header.frame_id=parent;t.child_frame_id=child
-                t.transform.translation.x=x;t.transform.rotation.w=1.;transforms.append(t)
+                yaw=self.yaw if child=='base_link' else 0.
+                t.transform.translation.x=x
+                t.transform.rotation.z=math.sin(yaw/2.)
+                t.transform.rotation.w=math.cos(yaw/2.)
+                transforms.append(t)
             self.tf.sendTransform(transforms)
             odom=Odometry();odom.header.stamp=stamp;odom.header.frame_id='odom';odom.child_frame_id='base_link'
-            odom.pose.pose.position.x=self.position;odom.pose.pose.orientation.w=1.;self.pubs['odom'].publish(odom)
+            odom.pose.pose.position.x=self.position
+            odom.pose.pose.orientation.z=math.sin(self.yaw/2.)
+            odom.pose.pose.orientation.w=math.cos(self.yaw/2.)
+            self.pubs['odom'].publish(odom)
             scan=LaserScan();scan.header.stamp=stamp;scan.header.frame_id='base_link'
             scan.angle_min=-3.14;scan.angle_increment=.02;scan.angle_max=3.14
             scan.range_min=.05;scan.range_max=8.;scan.ranges=[7.]*315;self.pubs['scan'].publish(scan)

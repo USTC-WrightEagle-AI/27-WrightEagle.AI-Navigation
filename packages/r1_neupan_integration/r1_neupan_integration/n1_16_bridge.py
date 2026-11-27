@@ -352,6 +352,8 @@ class ProductionWholeCoreClient:
         terminal_state: np.ndarray | None = None,
         terminal_rays: np.ndarray | None = None,
         terminal_extents: tuple[float, float] | None = None,
+        completion_tolerances: tuple[float, float] | None = None,
+        component_rays: np.ndarray | None = None,
         search_deadline: float | None = None,
     ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
         if self.health.fault is not None:
@@ -373,6 +375,8 @@ class ProductionWholeCoreClient:
             "terminal_state": None if terminal_state is None else _pack_array(terminal_state),
             "terminal_rays": None if terminal_rays is None else _pack_array(terminal_rays),
             "terminal_extents": terminal_extents,
+            "completion_tolerances": completion_tolerances,
+            "component_rays": None if component_rays is None else _pack_array(component_rays),
             "search_deadline": search_deadline,
             "request_id": request_id,
             "cycle_id": int(cycle_id),
