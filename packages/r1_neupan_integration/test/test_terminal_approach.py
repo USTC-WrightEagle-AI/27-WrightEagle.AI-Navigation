@@ -313,3 +313,60 @@ def test_all_candidates_respect_measured_admission_and_turn_progress_baseline():
         assert not progress.exhausted(pose, goal, now, turn=turn, measured=np.zeros((2, 1)))
     assert progress.exhausted(pose, goal, 13.1, turn=turn, measured=np.zeros((2, 1)))
     assert progress.exit_reason == 'progress_timeout_turn'
+
+
+def test_route_goal_keeps_the_same_pivot_across_a_short_observation_gap(tmp_path):
+    import yaml
+
+    model, payload = body_model()
+    checkpoint = ROOT / 'packages/r1_neupan_integration/config/models/dune_model_5000.pth'
+    config = CONFIG / 'planner_r1_hw1.yaml'
+    pan = yaml.safe_load(config.read_text())['pan']
+    worker = ProductionWholeCoreClient(
+        str(tmp_path), str(config), str(checkpoint), pan, None,
+        torch_intraop=1, torch_interop=1, warmup_count=0, timeout_sec=8.)
+    goal = np.array([[.44], [0.], [math.radians(25.)]])
+    x = np.linspace(0., .44, 13)
+    path = np.column_stack((np.vstack((x, np.zeros_like(x), np.zeros_like(x), np.ones_like(x))),
+                            np.r_[goal[:, 0], 1.]))
+    state = np.zeros((3, 1))
+    still = np.zeros((2, 1))
+    y = np.linspace(-.7, .7, 29)
+    wall = np.vstack((np.full(y.size, .82), y))
+
+    def solve(cycle, observed, points, velocity):
+        return worker.solve(
+            state, points, path, 1, cycle, float(cycle), cycle_id=cycle,
+            goal=goal, goal_version=1, navigation_loop_mode='terminal',
+            execution_key=('one',), terminal_observed=observed, measured_velocity=velocity,
+            dynamic_geometry=dict(snapshot=payload, chassis_height=model['chassis_z_m'],
+                                  received_monotonic=time.monotonic()),
+            point_heights=np.full(points.shape[1], .20),
+            point_scope=np.zeros(points.shape[1], dtype=np.uint8))
+
+    try:
+        worker.startup(path, state, wall, 1, navigation_loop_mode='terminal')
+        out, first = solve(1, True, wall, still)
+        assert first['info']['route_tracking']['decision'] == 'goal_stop'
+        assert not first['info']['terminal_approach']
+        pivot = first['info']['route_tracking']['stop_point']
+        velocity = out['action']
+        state[0, 0] += .25 * velocity[0, 0]
+        _, missing = solve(2, False, wall, velocity)
+        assert missing['info']['terminal_preview_deferred']
+        assert missing['info']['stop_reason'] == 'terminal_observation_unavailable'
+        _, resumed = solve(3, True, wall, velocity)
+        assert resumed['info']['route_tracking']['stop_point'] == pivot
+        assert not resumed['info']['stop']
+        # A new obstacle outside the current body but inside the planned turn
+        # must invalidate the selected pivot even after an earlier good scan.
+        state[0, 0] = pivot[0]
+        turn_obstacle = np.column_stack((wall, [[pivot[0] + .04], [.279]]))
+        _, blocked = solve(4, True, turn_obstacle, still)
+        tracking = blocked['info']['route_tracking'] or {}
+        if tracking.get('decision') == 'goal_stop':
+            assert tracking['stop_point'] != pivot
+        else:
+            assert blocked['info']['goal_stop_rejection'] == 'stop_or_turn_overlap'
+    finally:
+        worker.close()

@@ -242,7 +242,7 @@ def _planner_exact_state(planner: Any) -> dict[str, Any]:
         "planner": _state_attrs(
             planner,
             ("T", "dt", "ref_speed", "collision_threshold", "cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode", "candidate_search_cursor", "last_valid_avoidance_seed",
-             "motion_intent", "_explicit_escape_preference"),
+             "motion_intent", "_explicit_escape_preference", "_goal_stop", "_blocked_route"),
         ),
         "ipath": _state_attrs(
             ipath,
@@ -262,7 +262,7 @@ def _planner_exact_state(planner: Any) -> dict[str, Any]:
         "state_contract": {
             "planner": ["cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode",
                         "candidate_search_cursor", "last_valid_avoidance_seed", "motion_intent",
-                        "_explicit_escape_preference"],
+                        "_explicit_escape_preference", "_goal_stop", "_blocked_route"],
             "initial_path": [
                 "initial_path", "curve_list", "curve_index", "point_index",
                 "waypoints", "interval", "loop", "arrive_flag",
@@ -317,7 +317,8 @@ def _restore_planner_state(planner: Any, snapshot: dict[str, Any]) -> None:
     if planner_state.get("candidate_search_cursor") is not None:
         planner.candidate_search_cursor = planner_state["candidate_search_cursor"]
 
-    for name in ("last_valid_avoidance_seed", "motion_intent", "_explicit_escape_preference"):
+    for name in ("last_valid_avoidance_seed", "motion_intent", "_explicit_escape_preference",
+                 "_goal_stop", "_blocked_route"):
         if name in planner_state:
             setattr(planner, name, _as_numpy_tree(planner_state[name]))
 
@@ -1301,6 +1302,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             observed_state = request.get("terminal_state")
             observed_state = state if observed_state is None else _unpack_array(observed_state)
             direct_goal_only = False
+            route_goal = None
             try:
                 if terminal_observed is not None:
                     from .terminal_approach import (
@@ -1310,6 +1312,10 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
 
                     global_path = _unpack_array(request["path"])
                     direct_goal_only = goal_only(global_path)
+                    route_goal_waiting = (not direct_goal_only and not terminal_observed
+                                          and getattr(planner, "_goal_stop", None) is not None)
+                    if terminal_observed and not direct_goal_only:
+                        route_goal = active_goal_pose
                     terminal_distance = np.linalg.norm(observed_state[:2] - active_goal_pose[:2])
                     terminal_expired = terminal_committed and terminal_progress.exhausted(
                         observed_state, active_goal_pose, core_started_monotonic,
@@ -1339,6 +1345,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             planner.candidate_search_cursor = 0
                     if (not terminal_committed and not terminal_abandoned and not retry_global_first
                             and terminal_observed and measured_velocity is not None
+                            and getattr(planner, "_goal_stop", None) is None
                             and core_started_monotonic >= terminal_retry_at):
                         ray_indices = request.get("terminal_rays")
                         extents = request.get("terminal_extents")
@@ -1372,7 +1379,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             terminal_turn = None
                             break
                     retry_global_first = False
-                    terminal_deferred = direct_goal_only and not terminal_committed and previous is None
+                    terminal_deferred = (route_goal_waiting or
+                                         (direct_goal_only and not terminal_committed and previous is None))
 
                 using_terminal = terminal_committed or previous is not None
                 needs_terminal_controls = using_terminal and terminal_path is not None and (
@@ -1402,6 +1410,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             point_heights=point_heights, point_scope=point_scope,
                             terminal_controls=staged, search_deadline=request.get("search_deadline"),
                             observed_state=observed_state,
+                            route_goal=None if using_terminal else route_goal,
                         )
                     if previous is not None:
                         if admissible_result(planner, solve_state, points, point_heights,
@@ -1420,7 +1429,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                                     state, points, measured_velocity=measured_velocity,
                                     point_heights=point_heights, point_scope=point_scope,
                                     search_deadline=request.get("search_deadline"),
-                                    observed_state=observed_state)
+                                    observed_state=observed_state, route_goal=route_goal)
                             else:
                                 terminal_deferred = True
                                 action = np.zeros((2, 1))
@@ -1471,8 +1480,10 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     "terminal_exit_reason": terminal_progress.exit_reason if terminal_progress else "none",
                     "terminal_preview_deferred": terminal_deferred,
                     "candidate_search_deferred": bool(info.get("candidate_search_deferred", False)),
+                    "candidate_search_outcome": info.get("candidate_search_outcome"),
                     "terminal_fallback": terminal_abandoned,
                     "route_tracking": info.get("route_tracking"),
+                    "goal_stop_rejection": info.get("goal_stop_rejection"),
                     "dynamic_input_points": int(getattr(planner, "info", {}).get("dynamic_input_points", 0)),
                     "dynamic_selected_points": int(getattr(planner, "info", {}).get("dynamic_selected_points", 0)),
                     "avoidance_side": int(getattr(planner, "info", {}).get("avoidance_side", 0)),

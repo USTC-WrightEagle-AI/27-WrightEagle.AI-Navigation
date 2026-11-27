@@ -1827,7 +1827,10 @@ class N116Node(N115Node):
                     if self._continuation_worker is not None:
                         if "trajectory" in planner_result:
                             self._remember_continuation(planner_result, execution_context)
-                        elif arrived:
+                        elif arrived or (stop_requested and record.get("info", {}).get("stop_reason")
+                                         == "route_blocked_no_progress"):
+                            # A completed stop decision supersedes earlier
+                            # motion. Deferred searches return before here.
                             self._continuation_plans.clear()
                             self._continuation_worker.clear()
                 else:
