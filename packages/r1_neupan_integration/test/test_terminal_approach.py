@@ -411,6 +411,22 @@ def test_raw_rays_must_cross_the_swept_arm_from_the_real_sensor(side):
     assert not covered(None)
     assert observed_component_sweeps(DynamicGeometry([chassis]), dense, None, .05)
 
+    diagnostics = {}
+    recent_blocker = occluded.copy()
+    recent_blocker[3] = .175
+    previous_clear = np.vstack((ray, np.full(ray.shape[1], -.1), np.zeros(ray.shape[1])))
+    blocked = np.vstack((recent_blocker, np.zeros(ray.shape[1]), np.zeros(ray.shape[1])))
+    combined = np.hstack((previous_clear, blocked))
+    assert not observed_component_sweeps(geometry, dense, combined, .05, diagnostic=diagnostics)
+    assert diagnostics['component_index'] == 1
+    assert diagnostics['reason'] in ('first_return_occlusion', 'occupied')
+    assert len(diagnostics['cell_map_xy_base_height_m']) == 3
+
+    combined[6, :ray.shape[1]] = 0.
+    combined[6, ray.shape[1]:] = -.1
+    assert observed_component_sweeps(geometry, dense, combined, .05, diagnostic=diagnostics)
+    assert not diagnostics
+
 
 def test_worker_uses_requested_goal_yaw_after_the_smaller_planner_endpoint(tmp_path):
     checkpoint = ROOT/'packages/r1_neupan_integration/config/models/dune_model_5000.pth'

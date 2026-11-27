@@ -863,6 +863,8 @@ class _WorkerTiming:
             "worker_nrmp_ms": 0.0,
             "worker_cvxpy_ms": 0.0,
             "worker_pan_ms": 0.0,
+            "worker_sweep_ms": 0.0,
+            "worker_candidate_rollout_ms": 0.0,
         }
         self.pan_iterations = 0
         self.pan_early_converged = False
@@ -898,6 +900,8 @@ class _WorkerTiming:
 
         pan.stop_criteria = counted_stop
         self._wrap(pan, "forward", "worker_pan_ms")
+        self._wrap(planner, "_sweep_distances", "worker_sweep_ms")
+        self._wrap(planner, "_reference_controls", "worker_candidate_rollout_ms")
         self._wrap(pan.dune_layer, "forward", "worker_dune_ms")
         self._wrap(pan.nrmp_layer, "forward", "worker_nrmp_ms")
         self._wrap(pan.nrmp_layer.nrmp_layer, "forward", "worker_cvxpy_ms")
@@ -1297,6 +1301,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             ecos_outcome.begin()
             solver_failure = None
             terminal_deferred = False
+            arm_observation = {}
             previous = None
             terminal_observed = request.get("terminal_observed")
             observed_state = request.get("terminal_state")
@@ -1433,7 +1438,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                         def translation_observed(controls):
                             return observed_translation(
                                 planner, observed_state, points, rays, extents, controls,
-                                component_rays=component_rays)
+                                component_rays=component_rays, diagnostic=arm_observation)
 
                     with torch.set_grad_enabled(True):
                         action, info = planner(
@@ -1495,6 +1500,9 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     status = "recoverable_solver_failure"
                     solver_failure = {k: ecos_outcome.info[k] for k in ("exitFlag", "pres", "dres", "gap", "iter")}
                     _reset_planner_state(planner)
+            component_index = arm_observation.get("component_index")
+            if geometry_record is not None and component_index is not None:
+                arm_observation["component_frame"] = snapshot.components[component_index - 1].frame
             core_wall_finished = time.perf_counter_ns()
             core_cpu_finished = time.process_time_ns()
             core_finished_monotonic = time.monotonic()
@@ -1527,6 +1535,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     "terminal_phase": terminal_progress.phase if terminal_progress else "none",
                     "terminal_exit_reason": terminal_progress.exit_reason if terminal_progress else "none",
                     "terminal_preview_deferred": terminal_deferred,
+                    "arm_observation": arm_observation or None,
                     "candidate_search_deferred": bool(info.get("candidate_search_deferred", False)),
                     "candidate_search_outcome": info.get("candidate_search_outcome"),
                     "terminal_fallback": terminal_abandoned,

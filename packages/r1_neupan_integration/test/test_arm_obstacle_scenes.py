@@ -129,3 +129,18 @@ def test_fused_scan_waits_for_matching_sources_before_binding(monkeypatch):
     assert bridge._scene_waiting_scan is None
     sources.clear()
     assert bind(bridge, scan) is bound
+
+
+def test_visibility_window_keeps_only_past_rays_with_an_exact_fusion_anchor():
+    worker = LatestArmObstacleScenes(lambda frame, stamp: np.eye(4), with_origins=True)
+    try:
+        for stamp in (98, 99, 100, 101):
+            assert worker.submit("front", cloud(stamp, 1.))
+            stop = time.monotonic() + 1.
+            while not worker.snapshot((stamp * 10**9, 1), exact=True) and time.monotonic() < stop:
+                time.sleep(.005)
+        window = worker.visibility_window((100 * 10**9, 100 * 10**9), 10**9)
+        assert [frame['stamp_ns'] for frame in window['front']] == [99 * 10**9, 100 * 10**9]
+        assert not worker.visibility_window((102 * 10**9, 102 * 10**9), 10**9)
+    finally:
+        assert worker.close()

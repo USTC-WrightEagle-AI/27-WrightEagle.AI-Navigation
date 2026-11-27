@@ -355,13 +355,19 @@ def observed_approach(state, goal, scan, measured_rays, lateral_extent, yaw_tole
     return observed and (not turns or surrounding)
 
 
-def observed_translation(planner, state, points, rays, extents, controls, *, component_rays=None):
+def observed_translation(planner, state, points, rays, extents, controls, *, component_rays=None,
+                         diagnostic=None):
     """Check the observation of an already swept, feasible translation."""
+    if diagnostic is None:
+        diagnostic = {}
+    diagnostic.clear()
     if points is None or not rays.size:
+        diagnostic["reason"] = "missing_chassis_returns"
         return False
     dense = planner._rollout_controls(state, controls, subdivisions=3)
     yaw_change = np.arctan2(np.sin(dense[2] - dense[2, 0]), np.cos(dense[2] - dense[2, 0]))
     if np.max(np.abs(yaw_change)) > planner.ipath.terminal_heading_tolerance:
+        diagnostic["reason"] = "requires_rotation_observation"
         return False
     endpoint = dense[:, -1:]
     displacement = endpoint[:2, 0] - state[:2, 0]
@@ -371,11 +377,14 @@ def observed_translation(planner, state, points, rays, extents, controls, *, com
     progress = displacement @ (dense[:2] - state[:2]) / length
     if np.min(progress) < -1.e-6:
         return False
-    return observed_approach(
-        state, endpoint, points[:, rays], np.ones(rays.size, dtype=bool), extents[0],
-        planner.ipath.yaw_arrive_threshold, longitudinal_extent=extents[1], translation_only=True
-    ) and observed_component_sweeps(
-        planner.pan.dynamic_geometry, dense, component_rays, planner.ipath.close_threshold)
+    if not observed_approach(
+            state, endpoint, points[:, rays], np.ones(rays.size, dtype=bool), extents[0],
+            planner.ipath.yaw_arrive_threshold, longitudinal_extent=extents[1], translation_only=True):
+        diagnostic["reason"] = "chassis_corridor_unobserved"
+        return False
+    return observed_component_sweeps(
+        planner.pan.dynamic_geometry, dense, component_rays, planner.ipath.close_threshold,
+        diagnostic=diagnostic)
 
 
 def _component_cells(polygon, heights, poses, resolution):
@@ -400,43 +409,56 @@ def _component_cells(polygon, heights, poses, resolution):
     return {(x, y, z) for x, y in footprint for z in range(bottom, top + 1)}
 
 
-def observed_component_sweeps(geometry, dense, rays, resolution):
-    """Certify newly swept arm cells with measured sensor-to-return segments."""
+def observed_component_sweeps(geometry, dense, rays, resolution, *, diagnostic=None):
+    """Require measured visibility where the current motion enters new space."""
+    if diagnostic is None:
+        diagnostic = {}
+    diagnostic.clear()
     if geometry is None or not np.isfinite(resolution) or resolution <= 0.:
+        diagnostic["reason"] = "missing_geometry"
         return False
     base = geometry.components[0]
     lower, upper = base.min(axis=0), base.max(axis=0)
-    components = [(polygon, heights) for polygon, heights in
-                  zip(geometry.components[1:], geometry.height_ranges[1:])
-                  if np.any((polygon < lower - 1.e-6) | (polygon > upper + 1.e-6))]
+    components = [(index, polygon, heights) for index, (polygon, heights) in
+                  enumerate(zip(geometry.components, geometry.height_ranges))
+                  if index and np.any((polygon < lower - 1.e-6) | (polygon > upper + 1.e-6))]
     if not components:
         return True
-    if (rays is None or rays.ndim != 2 or rays.shape[0] != 6 or not np.isfinite(rays).all() or
-            not all(np.isfinite(heights).all() for _, heights in components)):
+    if rays is None or rays.ndim != 2 or rays.shape[0] not in (6, 8) or not np.isfinite(rays).all():
+        diagnostic["reason"] = "missing_paired_rays"
+        return False
+    if not all(np.isfinite(heights).all() for _, _, heights in components):
+        diagnostic["reason"] = "unknown_component_height"
         return False
     occupied_now = set()
-    for polygon, heights in components:
-        occupied_now.update(_component_cells(polygon, heights, dense[:, :1], resolution))
-    # Braking rollouts can repeat the same pose for most of the horizon.
+    for polygon, heights in zip(geometry.components, geometry.height_ranges):
+        if np.isfinite(heights).all():
+            occupied_now.update(_component_cells(polygon, heights, dense[:, :1], resolution))
     poses = np.unique(dense, axis=1)
-    origins, hits = rays[:3].T, rays[3:].T
+    origins, hits = rays[:3].T, rays[3:6].T
+    stamps = rays[6] if rays.shape[0] == 8 else np.zeros(rays.shape[1])
+    sensors = rays[7] if rays.shape[0] == 8 else np.zeros(rays.shape[1])
     direction = hits - origins
     length = np.linalg.norm(direction, axis=1)
     valid = length > 1.e-6
     origins, hits, direction, length = origins[valid], hits[valid], direction[valid], length[valid]
+    stamps, sensors = stamps[valid], sensors[valid]
     direction /= length[:, None]
-    # Earliest hits outside the region can occlude later returns inside it.
-    # Resolve coincident rays before the spatial filter.
-    keys = np.column_stack((origins, direction))
+    # Resolve multiple returns per acquisition before clipping to the sweep.
+    keys = np.column_stack((origins, direction, stamps, sensors))
     order = np.argsort(length, kind="stable")
     _, nearest = np.unique(np.round(keys[order], 5), axis=0, return_index=True)
     keep = order[nearest]
     origins, hits, direction, length = origins[keep], hits[keep], direction[keep], length[keep]
-    lower = np.minimum(origins, hits)
-    upper = np.maximum(origins, hits)
+    stamps, sensors = stamps[keep], sensors[keep]
+    sensor_ranges = {sensor: float(np.max(length[sensors == sensor])) for sensor in np.unique(sensors)}
+    reach = np.array([sensor_ranges[sensor] for sensor in sensors])
+    far_end = origins + direction * reach[:, None]
+    lower = np.minimum(origins, far_end)
+    upper = np.maximum(origins, far_end)
     radius = resolution * .5
     checked_cells = set()
-    for polygon, heights in components:
+    for component, polygon, heights in components:
         required = _component_cells(polygon, heights, poses, resolution) - occupied_now - checked_cells
         if not required:
             continue
@@ -445,16 +467,29 @@ def observed_component_sweeps(geometry, dense, rays, resolution):
                   (lower <= centers.max(axis=0) + radius)).all(axis=1)
         starts, endpoints = origins[viable], hits[viable]
         vectors, ranges = direction[viable], length[viable]
+        times = stamps[viable]
         for offset in range(0, centers.shape[0], 32):
             cells = centers[offset:offset + 32]
             delta = cells[:, None] - starts
             along = np.einsum("cni,ni->cn", delta, vectors)
             distance2 = np.einsum("cni,cni->cn", delta, delta) - along ** 2
-            clear = (distance2 <= radius ** 2) & (along >= 0.) & (along + radius < ranges)
-            if not np.all(clear.any(axis=1)):
-                return False
-            # A measured hit competes with free rays in the same volume.
-            if np.any(np.all(np.abs(endpoints[None] - cells[:, None]) <= radius, axis=2)):
+            aimed = (distance2 <= radius ** 2) & (along >= 0.) & (along <= reach[viable])
+            through = aimed & (along + radius < ranges)
+            hit = np.all(np.abs(endpoints[None] - cells[:, None]) <= radius, axis=2)
+            occluded = aimed & (along - radius >= ranges)
+            newest_free = np.max(np.where(through, times, -np.inf), axis=1, initial=-np.inf)
+            newest_hit = np.max(np.where(hit, times, -np.inf), axis=1, initial=-np.inf)
+            newest_occluded = np.max(np.where(occluded, times, -np.inf), axis=1, initial=-np.inf)
+            blocked = np.isfinite(newest_hit) & (newest_hit >= newest_free)
+            unobserved = ~np.isfinite(newest_free) | (newest_occluded > newest_free)
+            failures = np.flatnonzero(blocked | unobserved)
+            if failures.size:
+                index = int(failures[0])
+                reason = ("occupied" if blocked[index] else "first_return_occlusion" if
+                          np.isfinite(newest_occluded[index]) else "no_sampled_ray")
+                diagnostic.update(reason=reason, component_index=component,
+                                  cell_map_xy_base_height_m=cells[index].tolist(),
+                                  component_cells=len(required), covering_rays=int(through[index].sum()))
                 return False
         checked_cells.update(required)
     return True

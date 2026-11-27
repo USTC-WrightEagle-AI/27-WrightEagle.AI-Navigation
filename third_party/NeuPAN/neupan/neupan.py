@@ -291,7 +291,8 @@ class neupan(torch.nn.Module):
                                      self.preferred_avoidance_mode in ("forward", "reverse", "turn", "retreat"))
                     if active_detour or self._route_rejoin is not None:
                         direct = self._rejoin_active_route(
-                            state, nom_input_np, measured_velocity, scene, search_deadline)
+                            state, nom_input_np, measured_velocity, scene, search_deadline,
+                            goal=route_goal, tolerances=completion_tolerances)
                     else:
                         self._route_rejoin = None
                     if direct is None and route_goal is not None:
@@ -995,7 +996,7 @@ class neupan(torch.nn.Module):
                 turn_remaining -= path._angle_delta(previous_yaw, float(pose[2, 0]))
         return None
 
-    def _rejoin_curve(self, state, point, goal, gear):
+    def _rejoin_curve(self, state, point, goal, gear, *, tangents=(.4, .4)):
         """Connect the current detour to the goal with both endpoint tangents."""
         origin = state[:2, 0]
         delta = point - origin
@@ -1006,8 +1007,8 @@ class neupan(torch.nn.Module):
         end = gear * np.array([math.cos(goal[2, 0]), math.sin(goal[2, 0])])
         if float(delta @ start) <= 0.:
             return None
-        control_a = origin + start * distance * .4
-        control_b = point - end * distance * .4
+        control_a = origin + start * distance * tangents[0]
+        control_b = point - end * distance * tangents[1]
         u = np.linspace(0., 1., max(8, math.ceil(distance / self.ipath.close_threshold) + 1))
         t = 1. - u
         xy = (origin[:, None] * t ** 3 + 3. * control_a[:, None] * t ** 2 * u +
@@ -1029,7 +1030,7 @@ class neupan(torch.nn.Module):
                                    available_w / np.maximum(curvature, 1.e-6))
         return np.vstack((xy, np.unwrap(yaw))), speeds[:-1]
 
-    def _rejoin_active_route(self, state, nominal, measured, scene, deadline):
+    def _rejoin_active_route(self, state, nominal, measured, scene, deadline, *, goal=None, tolerances=None):
         """Join a downstream translation and verify travel beyond its join point."""
         prefix = self._translation_prefix(nominal[2], nominal[3])
         if prefix is None:
@@ -1043,9 +1044,13 @@ class neupan(torch.nn.Module):
         route_heading = float(np.interp(progress[0], arc, yaw_ref))
         heading_matches = abs(self.ipath._angle_delta(float(state[2, 0]), route_heading)) <= (
             self.ipath.terminal_bearing_tolerance)
-        if error[0] <= tolerance and (heading_matches or self._route_rejoin is None):
-            self._route_rejoin = None
-            return None
+        if error[0] <= tolerance:
+            if self._route_rejoin is None:
+                return None
+            anchor_arc, _ = self._route_projection(self._route_rejoin[1][:, None], ref)
+            if heading_matches and progress[0] + self.ipath.close_threshold >= anchor_arc[0]:
+                self._route_rejoin = None
+                return None
         gear = np.sign(speeds[0])
         width = float(np.ptp(self.robot.vertices[1]))
         speed = abs(float(measured[0, 0]))
@@ -1053,46 +1058,65 @@ class neupan(torch.nn.Module):
         available = float(arc[-1] - progress[0])
         if available < 2. * self.ipath.close_threshold:
             return None
-        candidates = sorted({float(progress[0]) + min(lead * scale, available * .88)
-                             for scale in (1., 1.5, 2., 3., 4.)})
+        curved = np.ptp(yaw_ref) > self.ipath.yaw_arrive_threshold
+        # On a bend, a long tangent preview can cut the corner. Use it on
+        # straight sections to begin straightening during the merge.
+        preview_steps = 1 if curved else 3
+        scales = (1., 1.5, 2., 3., 4.) if curved else (3., 4., 2., 1.5, 1.)
+        candidates = tuple(dict.fromkeys(float(progress[0]) + min(lead * scale, available * .88)
+                                         for scale in scales))
 
         def connections():
             if self._route_rejoin is not None and self._route_rejoin[0] == gear:
-                _, anchor, joined, joined_speeds = self._route_rejoin
+                _, anchor, joined, joined_speeds, *preview = self._route_rejoin
                 previous, offset = self._route_projection(anchor[:, None], ref)
                 suffix = joined[:, -1:]
                 _, suffix_error = self._route_projection(suffix[:2], ref)
                 if offset[0] <= tolerance and suffix_error[0] <= tolerance:
-                    yield max(float(previous[0]), float(progress[0])), anchor, joined, joined_speeds
+                    yield (max(float(previous[0]), float(progress[0])), anchor, joined, joined_speeds,
+                           preview[0] if preview else 1)
             for join in candidates:
                 if join + self.ipath.close_threshold >= arc[-1]:
                     continue
                 index = int(np.searchsorted(arc, join, side="right"))
                 anchor = np.array([np.interp(join, arc, row) for row in ref[:2]])
                 yaw = float(np.interp(join, arc, yaw_ref))
-                curve = self._rejoin_curve(state, anchor, np.r_[anchor, yaw][:, None], gear)
-                if curve is None:
-                    continue
-                onramp, ramp_speed = curve
-                continuation = ref[:, index:].copy()
-                continuation[2] = np.unwrap(np.r_[onramp[2, -1], yaw_ref[index:]])[1:]
-                joined = np.column_stack((onramp, continuation))
-                distances = np.linalg.norm(np.diff(onramp[:2], axis=1), axis=0)
-                remaining = np.cumsum(distances[::-1])[::-1]
-                deceleration = float(self.robot.acce_bound[0, 0]) / self.dt
-                join_speed = abs(float(speeds[index - 1]))
-                approach_ceiling = np.sqrt(join_speed ** 2 + 2. * deceleration * remaining)
-                for factor in (1., .8, .65):
-                    joined_speeds = np.r_[gear * np.minimum(np.abs(ramp_speed) * factor, approach_ceiling),
-                                          speeds[index - 1:]]
-                    yield join, anchor, joined, joined_speeds
+                handles = ((.4, .4),) if curved else ((.4, .4), (.3, .52), (.5, .32))
+                for tangents in handles:
+                    curve = self._rejoin_curve(
+                        state, anchor, np.r_[anchor, yaw][:, None], gear, tangents=tangents)
+                    if curve is None:
+                        continue
+                    onramp, ramp_speed = curve
+                    continuation = ref[:, index:].copy()
+                    continuation[2] = np.unwrap(np.r_[onramp[2, -1], yaw_ref[index:]])[1:]
+                    joined = np.column_stack((onramp, continuation))
+                    distances = np.linalg.norm(np.diff(onramp[:2], axis=1), axis=0)
+                    remaining = np.cumsum(distances[::-1])[::-1]
+                    deceleration = float(self.robot.acce_bound[0, 0]) / self.dt
+                    join_speed = abs(float(speeds[index - 1]))
+                    approach_ceiling = np.sqrt(join_speed ** 2 + 2. * deceleration * remaining)
+                    for factor in (1., .8, .65):
+                        joined_speeds = np.r_[gear * np.minimum(np.abs(ramp_speed) * factor, approach_ceiling),
+                                              speeds[index - 1:]]
+                        yield join, anchor, joined, joined_speeds, preview_steps
 
         winner = None
-        for join, anchor, joined, joined_speeds in connections():
-            if deadline is not None and time.monotonic() >= deadline:
+        desired_clearance = float(self.pan.nrmp_layer.d_min.detach().cpu().item())
+        # Use the configured distance and the path resolution to rank this
+        # optional candidate. Unselected connections leave the live solver
+        # free to follow or bypass using its ordinary candidates.
+        clearance_floor = max(0., desired_clearance - self.ipath.route_tracking_tolerance)
+        cutoff = time.monotonic() + self.dt * .65
+        cutoff = cutoff if deadline is None else min(deadline, cutoff)
+        attempts = 0
+        for join, anchor, joined, joined_speeds, preview in connections():
+            if time.monotonic() >= cutoff:
                 break
+            attempts += 1
             controls = self._reference_controls(state, joined, joined_speeds, measured,
-                                                2 * self.T, follow_tangent=True)
+                                                2 * self.T, follow_tangent=True,
+                                                tangent_preview_steps=preview)
             if controls is None or not self._within_approach_limit(controls):
                 continue
             if (self._opposing_distance(controls, gear, measured[0, 0]) > 1.e-5 or
@@ -1107,26 +1131,56 @@ class neupan(torch.nn.Module):
                     traveled[-1] < join + self.ipath.close_threshold):
                 continue
             distances = self._sweep_distances(
-                dense, *scene, np.arange(dense.shape[1]) * self.dt / 3.)
-            if distances is not None and float(np.min(distances)) < -1.e-6:
+                dense, *scene, np.arange(dense.shape[1]) * self.dt / 3., padding=clearance_floor)
+            if distances is not None and float(np.min(distances)) < clearance_floor - 1.e-6:
                 continue
             capture_time = capture[0] * self.dt / 3.
-            excess = max(0., float(np.max(deviation)) - float(error[0]))
-            step_speed = float(self.robot.acce_bound[0, 0])
-            rank = (capture_time + excess / max(step_speed, abs(self.ref_speed)), capture_time, join)
+            rank = self._rejoin_rank(dense, deviation, float(error[0]), capture_time, join,
+                                     goal, tolerances, float(arc[-1] - traveled[-1]))
+            if distances is not None:
+                clearance = float(np.min(distances))
+                deficit = max(0., desired_clearance - clearance)
+                rank = (rank[0] + deficit / max(abs(float(speeds[0])), self.ipath.close_threshold),
+                        *rank[1:])
             if winner is None or rank < winner[0]:
-                winner = rank, anchor, joined, joined_speeds, dense, controls, distances
+                winner = rank, anchor, joined, joined_speeds, preview, dense, controls, distances
             if self._route_rejoin is not None and joined is self._route_rejoin[2]:
                 break
         if winner is not None:
-            rank, anchor, joined, joined_speeds, dense, controls, distances = winner
-            self._route_rejoin = (gear, anchor, joined, joined_speeds)
+            rank, anchor, joined, joined_speeds, preview, dense, controls, distances = winner
+            self._route_rejoin = (gear, anchor, joined, joined_speeds, preview)
             result = self._record_checked_controls(dense, controls, distances, "rejoin_route")
             self.info["route_tracking"].update(join_point=anchor.tolist(), join_arc_m=rank[2],
-                                                rejoin_time_sec=rank[1])
+                                                rejoin_time_sec=rank[1], rejoin_trials=attempts)
             return result
         self._route_rejoin = None
         return None
+
+    def _rejoin_rank(self, dense, deviation, initial_error, capture_time, join, goal, tolerances,
+                     remaining_arc):
+        travel_speed = max(float(self.robot.acce_bound[0, 0]), abs(self.ref_speed))
+        turn_speed = max(float(self.robot.max_speed[1, 0]), 1.e-6)
+        excess = max(0., float(np.max(deviation)) - initial_error)
+        end_time = (dense.shape[1] - 1) * self.dt / 3.
+        eta = end_time + remaining_arc / travel_speed
+        stop = dense.shape[1] - 1
+        if goal is not None:
+            xy_limit, yaw_limit = tolerances or (self.ipath.goal_xy_tolerance,
+                                                  self.ipath.terminal_bearing_tolerance)
+            position_error = np.linalg.norm(dense[:2] - goal[:2], axis=0)
+            yaw_error = np.abs(np.arctan2(np.sin(dense[2] - goal[2, 0]),
+                                         np.cos(dense[2] - goal[2, 0])))
+            terminal = np.flatnonzero((position_error <= xy_limit) & (yaw_error <= yaw_limit))
+            if terminal.size:
+                stop = int(terminal[0])
+                eta = stop * self.dt / 3.
+            else:
+                eta = end_time + max(remaining_arc / travel_speed,
+                                     (position_error[-1] - xy_limit) / travel_speed,
+                                     (yaw_error[-1] - yaw_limit) / turn_speed)
+        rotation = float(np.abs(np.diff(np.unwrap(dense[2, :stop + 1]))).sum())
+        score = eta + excess / travel_speed + self.robot.smooth_weight * rotation / turn_speed
+        return score, capture_time, join
 
     def _goal_rejoin_controls(self, state, goal, measured, reference, scene, *, rejoining=True):
         ref, speeds = reference
@@ -1290,7 +1344,7 @@ class neupan(torch.nn.Module):
         return self._swept_braking_candidate(
             state, speeds, measured_velocity, scene, decision="approach_braking")
 
-    def _swept_braking_candidate(self, state, speeds, measured_velocity, scene, *, decision):
+    def _swept_braking_candidate(self, state, speeds, measured_velocity, scene, *, decision=None):
         previous = np.asarray(measured_velocity, dtype=float).reshape(2).copy()
         step = np.asarray(self.robot.acce_bound, dtype=float).reshape(2)
         controls = np.zeros((2, self.T))
@@ -1302,6 +1356,8 @@ class neupan(torch.nn.Module):
         distances = self._sweep_distances(dense, *scene, np.arange(dense.shape[1]) * self.dt / 3.)
         if distances is not None and not self._candidate_feasibility(distances)[0]:
             return None
+        if decision is None:
+            return dense, controls, distances
         return self._record_checked_controls(dense, controls, distances, decision)
 
     def _record_checked_controls(self, dense, controls, distances, decision):
@@ -1728,7 +1784,8 @@ class neupan(torch.nn.Module):
             return ref_s[:, :end + 2], np.r_[ref_us[:end], ref_us[end - 1]]
         return ref_s[:, :end + 1], ref_us[:end]
 
-    def _reference_controls(self, state, ref_s, ref_us, measured_velocity, steps, *, follow_tangent=False):
+    def _reference_controls(self, state, ref_s, ref_us, measured_velocity, steps, *, follow_tangent=False,
+                            tangent_preview_steps=1):
         """Roll out a signed tracking candidate along a single route segment."""
         knots = ref_s[:2].T
         edges = np.diff(knots, axis=0)
@@ -1777,7 +1834,7 @@ class neupan(torch.nn.Module):
             lateral = -np.sin(yaw) * offset[0] + np.cos(yaw) * offset[1]
             angular = (2. * linear * lateral / distance_sq if distance_sq > 1.e-8 else 0.)
             if follow_tangent:
-                next_arc = min(arc[-1], progress + abs(linear) * self.dt)
+                next_arc = min(arc[-1], progress + abs(linear) * self.dt * tangent_preview_steps)
                 tangent = np.interp(progress, arc, ref_s[2])
                 desired_heading = np.interp(next_arc, arc, ref_s[2])
                 on_path = np.array([np.interp(progress, arc, knots[:, i]) for i in range(2)])
@@ -2075,6 +2132,43 @@ class neupan(torch.nn.Module):
                          progress=displacement)
         return candidate
 
+    def _blocked_route_motion(self, state, reference, measured, scene, conflict, desired, blocked):
+        """Keep verified progress and braking ahead of general candidate search."""
+        ref, speeds = reference
+        direction = ref[:2, -1] - ref[:2, 0]
+        length = float(np.linalg.norm(direction))
+        if length <= 1.e-6:
+            return None
+        direction /= length
+        sign = int(np.sign(speeds[0]))
+        previous = blocked.get("conflict")
+        opened = previous is not None and float((conflict - previous) @ direction) >= self.ipath.close_threshold
+        forward = np.array([math.cos(state[2, 0]), math.sin(state[2, 0])])
+        _, cross = self._route_projection(state[:2], ref)
+        initial_reverse = (previous is None and sign < 0 and cross[0] <= self.ipath.route_tracking_tolerance
+                           and sign * (forward @ direction) > math.cos(self.ipath.terminal_heading_tolerance))
+        continuing = blocked.get("resuming") == sign
+        if not (opened or continuing or initial_reverse):
+            return None
+        if opened:
+            self.last_valid_avoidance_seed = None
+            self.preferred_avoidance_side = 0
+            self.preferred_avoidance_mode = None
+        result = self._resume_opened_route(state, reference, measured, scene, desired)
+        if result is not None:
+            self._blocked_route = dict(blocked, conflict=conflict, resuming=sign, state=state.copy(),
+                                       count=blocked.get("count", 0), observation=blocked.get("observation"))
+            return result
+        if continuing and not opened and sign * measured[0, 0] > 1.e-6:
+            result = self._swept_braking_candidate(
+                state, np.zeros(self.T), measured, scene, decision="brake_on_opened_route")
+            if result is not None:
+                self._blocked_route = dict(
+                    blocked, conflict=conflict,
+                    committed_stop=not np.any(np.abs(tensor_to_np(result[1])[:, 0]) > 1.e-6))
+                return result
+        return None
+
     def _resume_opened_route(self, state, reference, measured, scene, clearance):
         """Follow the newly available route arc and brake before the remaining obstacle."""
         ref_s, ref_us = reference
@@ -2091,7 +2185,8 @@ class neupan(torch.nn.Module):
             if unsafe[0] == 0:
                 return None
             arc, _ = self._route_projection(dense[:2, [0, unsafe[0] - 1]], ref_s)
-            if arc[1] - arc[0] <= self.ipath.close_threshold * .25:
+            minimum_progress = self.ipath.close_threshold * .25 if abs(measured[0, 0]) <= 1.e-6 else 1.e-5
+            if arc[1] - arc[0] <= minimum_progress:
                 return None
             knots = np.r_[0., np.cumsum(np.linalg.norm(np.diff(ref_s[:2], axis=1), axis=0))]
             end = int(np.searchsorted(knots, arc[1], side="left"))
@@ -2129,6 +2224,7 @@ class neupan(torch.nn.Module):
         reference_clearance = None
         tracking_floor = desired
         reference_witness = {}
+        settled_fallback = None
         route_diagnostic = self.info.setdefault("route_tracking", {})
         route_diagnostic.setdefault("decision", "candidate_search")
         if route_mode and full_points is not None:
@@ -2160,33 +2256,23 @@ class neupan(torch.nn.Module):
                     blocked = self._blocked_route or {}
                     previous_conflict = blocked.get("conflict")
                     conflict = np.asarray(reference_witness["point_xy"])
-                    if previous_conflict is not None:
-                        direction = ref_s[:2, -1] - ref_s[:2, 0]
-                        length = float(np.linalg.norm(direction))
-                        opened = length > 1.e-6 and (
-                            float((conflict - previous_conflict) @ direction) / length
-                            >= self.ipath.close_threshold)
-                        if opened:
-                            self.last_valid_avoidance_seed = None
-                            self.preferred_avoidance_side = 0
-                            self.preferred_avoidance_mode = None
-                        if (route_prefix is not None and measured_velocity is not None and
-                                (opened or blocked.get("resuming") == route_sign)):
-                            resumed = self._resume_opened_route(
-                                state, route_prefix, measured_velocity,
-                                (full_points, full_velocities, full_heights, full_scope), desired)
-                            if resumed is None and not opened and (
-                                    route_sign * measured_velocity[0, 0] > 1.e-6):
-                                resumed = self._swept_braking_candidate(
-                                    state, np.zeros(self.T), measured_velocity,
-                                    (full_points, full_velocities, full_heights, full_scope),
-                                    decision="brake_on_opened_route")
-                                if resumed is not None and not np.any(
-                                        np.abs(tensor_to_np(resumed[1])[:, 0]) > 1.e-6):
-                                    resumed = None
-                            if resumed is not None:
-                                self._blocked_route = dict(blocked, conflict=conflict, resuming=route_sign)
-                                return resumed
+                    scene = (full_points, full_velocities, full_heights, full_scope)
+                    if route_prefix is not None and measured_velocity is not None:
+                        resumed = self._blocked_route_motion(
+                            state, route_prefix, measured_velocity, scene, conflict, desired, blocked)
+                        if resumed is not None:
+                            return resumed
+                        if (blocked.get("committed_stop") and observation_id is not None and
+                                np.linalg.norm(conflict - previous_conflict) <= self.ipath.close_threshold and
+                                not np.any(np.abs(measured_velocity) > 1.e-5)):
+                            settled_fallback = self._swept_braking_candidate(
+                                state, np.zeros(self.T), measured_velocity, scene)
+                            if settled_fallback is not None:
+                                # An exact checked stop is already available.
+                                # Leave time for packing and publishing it.
+                                cutoff = time.monotonic() + self.dt * .65
+                                search_deadline = cutoff if search_deadline is None else min(search_deadline, cutoff)
+
         ref_dist = (self._candidate_distances(ref_s, points, velocities,
                     point_heights=point_heights, point_scope=point_scope)
                     if obstacle is not None else np.empty((0, 0)))
@@ -2337,6 +2423,7 @@ class neupan(torch.nn.Module):
         try_opposite_heading = (obstacle is not None and heading_delta is not None
                                 and abs(heading_delta) >= np.pi - 0.1)
         heading_goal = None if heading_delta is None else float(state[2, 0]) + heading_delta
+        retry_search |= settled_fallback is not None and self.candidate_search_cursor > 0
         if retry_search and search_deadline is not None and explore and cached_route is None:
             # A previous scan used its budget before finding an advance.
             # Test a different hypothesis first on this new observation.
@@ -2366,7 +2453,8 @@ class neupan(torch.nn.Module):
                                   obstacle, velocity, measured,
                                   None if point_heights is None else np_to_tensor(point_heights),
                                   None if point_scope is None else to_device(torch.as_tensor(point_scope)),
-                                  saturate_clearance=route_mode and not route_blocked)
+                                  saturate_clearance=route_mode and not route_blocked,
+                                  **({"refinement_deadline": search_deadline} if settled_fallback is not None else {}))
                 planned, controls, _ = result
                 control_np = tensor_to_np(controls)
                 planned_np = tensor_to_np(planned)
@@ -2535,6 +2623,8 @@ class neupan(torch.nn.Module):
                         fallback_added = True
                         break
         if not candidates:
+            if settled_fallback is not None:
+                return self._checked_settled_stop(settled_fallback)
             if last_error is not None:
                 raise last_error
             raise RuntimeError("NeuPAN candidate optimization produced no finite result")
@@ -2573,7 +2663,7 @@ class neupan(torch.nn.Module):
                 composite = []
                 for candidate in opposing:
                     gain = candidate["progress"] - direct_progress
-                    if route_blocked and gain > 1e-5:
+                    if route_blocked and gain > max(self.ipath.close_threshold * .25, speed * self.dt / 3.):
                         candidate["retreat_forward_gain_m"] = gain
                         composite.append(candidate)
                 verified = []
@@ -2593,6 +2683,18 @@ class neupan(torch.nn.Module):
                     retreat_unproven = bool(opposing) and not verified
                 nonoverlap = composite or verified or along_route
         best_progress = max((candidate["progress"] for candidate in nonoverlap), default=0.0)
+        if (settled_fallback is not None and best_progress < self.ipath.close_threshold * .25
+                and not any(c.get("retreat_forward_gain_m", 0.) > self.ipath.close_threshold * .25
+                            for c in nonoverlap)):
+            turn = (self._verified_turn_to_progress(nonoverlap, baseline, route_end, route_sign,
+                                                    route_direction, speed, scene, route_prefix)
+                    if baseline is not None else None)
+            if turn is None:
+                if budget_cut:
+                    self.candidate_search_cursor += 1
+                return self._checked_settled_stop(settled_fallback)
+            nonoverlap = [turn]
+            self._blocked_route = None
         if (route_blocked and route_mode and not budget_cut and measured_velocity is not None
                 and reference_witness):
             observed = state if observed_state is None else observed_state
@@ -2797,6 +2899,12 @@ class neupan(torch.nn.Module):
                     progress=progress, minimum=minimum, dune_min=minimum, conflict_witness=None,
                     first_effort=effort, full_sweep_checked=True, dune_points=None, nrmp_points=None,
                     nom_values=[None, None, None, None])
+
+    def _checked_settled_stop(self, braking):
+        result = self._record_checked_controls(*braking, "route_blocked")
+        self.info.update(route_blocked_settled=True, candidate_search_deferred=False,
+                         candidate_search_outcome="no_verified_forward_benefit")
+        return result
 
     def _blocked_route_candidate(self, observed, measured, scene, progress, conflict, direction, observation_id):
         """Quell numerical motion after repeated obstructed, unproductive solves."""

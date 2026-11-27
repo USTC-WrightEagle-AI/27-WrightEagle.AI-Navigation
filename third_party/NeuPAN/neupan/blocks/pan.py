@@ -20,6 +20,7 @@ along with NeuPAN planner. If not, see <https://www.gnu.org/licenses/>.
 
 import torch
 import numpy as np
+import time
 from neupan.blocks import NRMP, DUNE
 from math import inf
 from typing import Optional
@@ -202,6 +203,7 @@ class PAN(torch.nn.Module):
         obs_points: torch.Tensor = None, point_velocities: torch.Tensor = None,
         measured_velocity: torch.Tensor = None, point_heights: torch.Tensor = None,
         point_scope: torch.Tensor = None, saturate_clearance: bool = False,
+        refinement_deadline: float | None = None,
     ):
         """
         input:
@@ -227,8 +229,11 @@ class PAN(torch.nn.Module):
         # Convergence history belongs to this solve, not a previous scan.
         self.current_nom_values = [None, None, None, None]
         selected_for_candidate = None
+        previous_duration = 0.
         for i in range(self.iter_num):
-
+            started = time.monotonic()
+            if i and refinement_deadline is not None and started + previous_duration >= refinement_deadline:
+                break
             if has_obstacles and not self.no_obs:
                 point_flow_list, R_list, obs_points_list = self.generate_point_flow(
                     nom_s, obs_points, point_velocities, point_heights, point_scope,
@@ -254,6 +259,7 @@ class PAN(torch.nn.Module):
 
             if self.stop_criteria(nom_s, nom_u, mu_list, lam_list):
                 break
+            previous_duration = time.monotonic() - started
 
         return nom_s, nom_u, nom_distance
 

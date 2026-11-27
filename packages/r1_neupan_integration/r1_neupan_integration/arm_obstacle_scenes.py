@@ -88,6 +88,22 @@ class LatestArmObstacleScenes:
             return {kind: {**item, "points": item["points"] if share_points else item["points"].copy()}
                     for kind, item in selected.items()}
 
+    def visibility_window(self, source_stamps, max_age_ns):
+        """Use immutable samples anchored to an exact fused acquisition."""
+        with self._lock:
+            matches = {
+                kind: [item for item in self._history[kind]
+                       if 0 <= stamp - item["stamp_ns"] <= max_age_ns]
+                for kind, stamp in zip(("front", "rear"), source_stamps)
+            }
+            if not any(any(item["stamp_ns"] == stamp for item in matches[kind])
+                       for kind, stamp in zip(("front", "rear"), source_stamps)):
+                return {}
+            # Projection can complete out of order. Only use samples at or
+            # before the scan that was actually accepted by fusion.
+            return {kind: tuple(sorted(items, key=lambda item: item["stamp_ns"]))
+                    for kind, items in matches.items() if items}
+
     def close(self):
         with self._work:
             self._stopped = True

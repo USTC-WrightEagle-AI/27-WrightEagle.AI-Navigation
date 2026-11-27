@@ -590,15 +590,21 @@ class N116Node(N115Node):
             return None
         from .obstacle_scene import _base_heights
         scenes.prioritize(stamps)
-        records = scenes.snapshot(stamps, exact=True, share_points=True)
+        max_age_ns = int(1.e9 * min(float(self.get_parameter("dynamic_scene_max_skew_sec").value),
+                                    self._continuation_timeout))
+        records = scenes.visibility_window(stamps, max_age_ns)
+        scan_stamp = max(stamps)
         segments = []
-        for record in records.values():
-            origins, hits = record["ray_origins"], record["points"]
-            if origins is None or not hits.size:
-                continue
-            start = np.vstack((origins[:2], _base_heights(origins, base_z, base_pose)))
-            end = np.vstack((hits[:2], _base_heights(hits, base_z, base_pose)))
-            segments.append(np.vstack((start, end)).astype(np.float32))
+        for sensor_index, kind in enumerate(("front", "rear")):
+            for record in records.get(kind, ()):
+                origins, hits = record["ray_origins"], record["points"]
+                if origins is None or not hits.size:
+                    continue
+                start = np.vstack((origins[:2], _base_heights(origins, base_z, base_pose)))
+                end = np.vstack((hits[:2], _base_heights(hits, base_z, base_pose)))
+                sampled = np.full(hits.shape[1], (record["stamp_ns"] - scan_stamp) * 1.e-9)
+                sensor = np.full(hits.shape[1], sensor_index)
+                segments.append(np.vstack((start, end, sampled, sensor)).astype(np.float32))
         return np.hstack(segments) if segments else None
 
     def _shared_arm_obstacle_scene(self, points, scan_stamp, snapshot, base_z, base_pose, bound_scene):
@@ -1482,6 +1488,7 @@ class N116Node(N115Node):
                     return
                 previous_scan = int(self.last_processed_scan)
                 self.last_processed_scan = scan_counter
+            scene_started = time.perf_counter()
             point_heights = point_scope = None
             point_sources = (("fused_scan", int(round(scan_stamp * 1e9)), points.shape[1]),)
             dynamic_scene_complete = False
@@ -1558,6 +1565,7 @@ class N116Node(N115Node):
                         source[1] == stamp for source, stamp in zip(point_sources[1:], paired_stamps)))
                     if not terminal_observed:
                         component_rays = self._terminal_visibility_rays(paired_stamps, base_z, base_pose)
+            scene_finished = time.perf_counter()
             try:
                 self.client.startup(
                     path, state, points, path_version,
@@ -1642,6 +1650,7 @@ class N116Node(N115Node):
             record.setdefault("timings", {})["pose_prediction_sec"] = float(prediction_sec)
             record["timings"]["solve_latency_estimate_sec"] = float(estimated_solve)
             record["timings"]["tf_age_sec"] = float(tf_age)
+            record["timings"]["main_prepare_scene_ms"] = 1000. * (scene_finished - scene_started)
             record["timings"]["dynamic_scene_complete"] = float(dynamic_scene_complete)
             if getattr(self,"_dynamic_neupan_geometry_enabled",False):
                 record["timings"]["arm_geometry_stamp_sec"] = geometry_snapshot.stamp_ns * 1e-9
@@ -1667,7 +1676,8 @@ class N116Node(N115Node):
                 return  # A bounded search is inconclusive. Only a fresh proof can continue the old horizon.
             if record.get("info", {}).get("terminal_preview_deferred"):
                 self._trace_wait_state("terminal_preview", scan_counter=scan_counter,
-                                       reason=record["info"].get("stop_reason"))
+                                       reason=record["info"].get("stop_reason"),
+                                       arm_observation=record["info"].get("arm_observation"))
                 self._wake_continuation()
                 return
             # Classify the trajectory before any geometry runs. On a normal
