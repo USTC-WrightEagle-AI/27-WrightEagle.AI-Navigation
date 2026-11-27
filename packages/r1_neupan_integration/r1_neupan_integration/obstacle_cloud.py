@@ -62,7 +62,8 @@ def decode_xyz_timestamps(message, *, with_source_indices=False):
 
 
 
-def project_cloud_to_world(xyz, stamps_ns, header_stamp_ns, bin_ns, max_span_ns, lookup):
+def project_cloud_to_world(xyz, stamps_ns, header_stamp_ns, bin_ns, max_span_ns, lookup, *,
+                           with_origins=False):
     """Transform each acquisition-time bin using a caller-supplied 4x4 TF.
 
     Returns original-height world points, never a point-cloud warp to mimic
@@ -82,6 +83,7 @@ def project_cloud_to_world(xyz, stamps_ns, header_stamp_ns, bin_ns, max_span_ns,
         raise ValueError("point timestamp outside cloud span")
     bins = np.maximum(delta,0) // bin_ns
     world = np.empty_like(xyz)
+    origins = np.empty_like(xyz) if with_origins else None
     for index in np.unique(bins):
         tf_stamp = header_stamp_ns + int(index)*bin_ns + bin_ns//2
         tf = np.asarray(lookup(tf_stamp),dtype=np.float64)
@@ -89,10 +91,13 @@ def project_cloud_to_world(xyz, stamps_ns, header_stamp_ns, bin_ns, max_span_ns,
             raise ValueError("invalid timestamped transform")
         selected = bins == index
         world[:,selected] = tf[:3,:3] @ xyz[:,selected] + tf[:3,3:4]
-    return world
+        if origins is not None:
+            origins[:, selected] = tf[:3, 3:4]
+    return (world, origins) if with_origins else world
 
 
-def project_scan_to_world(scan, bin_ns, max_span_ns, lookup, *, with_source_indices=False):
+def project_scan_to_world(scan, bin_ns, max_span_ns, lookup, *, with_source_indices=False,
+                          with_origins=False):
     """Preserve rear laser beam height and acquisition time in world coordinates."""
     start = int(scan.header.stamp.sec)*1_000_000_000 + int(scan.header.stamp.nanosec)
     ranges = np.asarray(scan.ranges,dtype=np.float64)
@@ -106,8 +111,11 @@ def project_scan_to_world(scan, bin_ns, max_span_ns, lookup, *, with_source_indi
     local=np.vstack((ranges[valid]*np.cos(angles[valid]),
                      ranges[valid]*np.sin(angles[valid]),
                      np.zeros(np.count_nonzero(valid))))
-    world = project_cloud_to_world(local,times[valid],start,bin_ns,max_span_ns,lookup)
-    return (world, np.flatnonzero(valid)) if with_source_indices else world
+    projected = project_cloud_to_world(local, times[valid], start, bin_ns, max_span_ns,
+                                       lookup, with_origins=with_origins)
+    if with_origins:
+        return (*projected, np.flatnonzero(valid)) if with_source_indices else projected
+    return (projected, np.flatnonzero(valid)) if with_source_indices else projected
 
 
 def transform_matrix(transform):

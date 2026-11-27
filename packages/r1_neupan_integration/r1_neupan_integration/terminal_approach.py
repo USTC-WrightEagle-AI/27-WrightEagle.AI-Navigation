@@ -355,13 +355,10 @@ def observed_approach(state, goal, scan, measured_rays, lateral_extent, yaw_tole
     return observed and (not turns or surrounding)
 
 
-def observed_translation(planner, state, points, heights, scopes, rays, extents, info, *, component_rays=None):
-    """Keep a checked translation when only the pivot's observation is missing."""
-    if info.get("arrive"):
-        return True
-    if info.get("stop") or points is None or rays.size == 0:
+def observed_translation(planner, state, points, rays, extents, controls, *, component_rays=None):
+    """Check the observation of an already swept, feasible translation."""
+    if points is None or not rays.size:
         return False
-    controls = info["vel_tensor"].detach().cpu().numpy()
     dense = planner._rollout_controls(state, controls, subdivisions=3)
     yaw_change = np.arctan2(np.sin(dense[2] - dense[2, 0]), np.cos(dense[2] - dense[2, 0]))
     if np.max(np.abs(yaw_change)) > planner.ipath.terminal_heading_tolerance:
@@ -374,50 +371,92 @@ def observed_translation(planner, state, points, heights, scopes, rays, extents,
     progress = displacement @ (dense[:2] - state[:2]) / length
     if np.min(progress) < -1.e-6:
         return False
-    if planner.validate_remaining_trajectory(
-            state, controls, 0., points, point_heights=heights, point_scope=scopes) is None:
-        return False
     return observed_approach(
         state, endpoint, points[:, rays], np.ones(rays.size, dtype=bool), extents[0],
         planner.ipath.yaw_arrive_threshold, longitudinal_extent=extents[1], translation_only=True
-    ) and observed_component_sweeps(planner.pan.dynamic_geometry, dense, points, heights, component_rays)
+    ) and observed_component_sweeps(
+        planner.pan.dynamic_geometry, dense, component_rays, planner.ipath.close_threshold)
 
 
-def observed_component_sweeps(geometry, dense, points, heights, rays):
-    """Require height-tagged observations beyond each projecting component."""
-    if geometry is None:
+def _component_cells(polygon, heights, poses, resolution):
+    footprint = set()
+    yaw = poses[2]
+    cos, sin = np.cos(yaw), np.sin(yaw)
+    for x, y, c, s in zip(poses[0], poses[1], cos, sin):
+        outline = polygon @ np.array([[c, s], [-s, c]]) + [x, y]
+        lower = np.floor(outline.min(axis=0) / resolution).astype(int)
+        upper = np.floor(outline.max(axis=0) / resolution).astype(int)
+        xx, yy = np.meshgrid(*(np.arange(a, b + 1) for a, b in zip(lower, upper)))
+        indices = np.column_stack((xx.ravel(), yy.ravel()))
+        centers = (indices + .5) * resolution
+        edge = np.roll(outline, -1, axis=0) - outline
+        offsets = centers[:, None] - outline
+        cross = edge[None, :, 0] * offsets[:, :, 1] - edge[None, :, 1] * offsets[:, :, 0]
+        margin = np.linalg.norm(edge, axis=1) * resolution * .5
+        inside = np.all(cross >= -margin, axis=1) | np.all(cross <= margin, axis=1)
+        footprint.update(map(tuple, indices[inside]))
+    bottom = math.floor(heights[0] / resolution)
+    top = max(bottom, math.ceil(heights[1] / resolution) - 1)
+    return {(x, y, z) for x, y in footprint for z in range(bottom, top + 1)}
+
+
+def observed_component_sweeps(geometry, dense, rays, resolution):
+    """Certify newly swept arm cells with measured sensor-to-return segments."""
+    if geometry is None or not np.isfinite(resolution) or resolution <= 0.:
         return False
     base = geometry.components[0]
     lower, upper = base.min(axis=0), base.max(axis=0)
-    c, s = np.cos(dense[2]), np.sin(dense[2])
-    for polygon, (z_min, z_max) in zip(geometry.components[1:], geometry.height_ranges[1:]):
-        exposed = np.any((polygon < lower - 1.e-6) | (polygon > upper + 1.e-6), axis=1)
-        if not np.any(exposed):
+    components = [(polygon, heights) for polygon, heights in
+                  zip(geometry.components[1:], geometry.height_ranges[1:])
+                  if np.any((polygon < lower - 1.e-6) | (polygon > upper + 1.e-6))]
+    if not components:
+        return True
+    if (rays is None or rays.ndim != 2 or rays.shape[0] != 6 or not np.isfinite(rays).all() or
+            not all(np.isfinite(heights).all() for _, heights in components)):
+        return False
+    occupied_now = set()
+    for polygon, heights in components:
+        occupied_now.update(_component_cells(polygon, heights, dense[:, :1], resolution))
+    # Braking rollouts can repeat the same pose for most of the horizon.
+    poses = np.unique(dense, axis=1)
+    origins, hits = rays[:3].T, rays[3:].T
+    direction = hits - origins
+    length = np.linalg.norm(direction, axis=1)
+    valid = length > 1.e-6
+    origins, hits, direction, length = origins[valid], hits[valid], direction[valid], length[valid]
+    direction /= length[:, None]
+    # Earliest hits outside the region can occlude later returns inside it.
+    # Resolve coincident rays before the spatial filter.
+    keys = np.column_stack((origins, direction))
+    order = np.argsort(length, kind="stable")
+    _, nearest = np.unique(np.round(keys[order], 5), axis=0, return_index=True)
+    keep = order[nearest]
+    origins, hits, direction, length = origins[keep], hits[keep], direction[keep], length[keep]
+    lower = np.minimum(origins, hits)
+    upper = np.maximum(origins, hits)
+    radius = resolution * .5
+    checked_cells = set()
+    for polygon, heights in components:
+        required = _component_cells(polygon, heights, poses, resolution) - occupied_now - checked_cells
+        if not required:
             continue
-        if rays is None or heights is None or not np.isfinite([z_min, z_max]).all():
-            return False
-        hit_height = heights[rays]
-        hit_indices = rays[np.isfinite(hit_height) & (hit_height >= z_min) & (hit_height <= z_max)]
-        if not hit_indices.size:
-            return False
-        x, y = polygon[exposed].T
-        xx = dense[0, :, None] - dense[0, 0] + c[:, None] * x - s[:, None] * y
-        yy = dense[1, :, None] - dense[1, 0] + s[:, None] * x + c[:, None] * y
-        target_radius = np.hypot(xx, yy).ravel()
-        target_angles = np.unwrap(np.arctan2(yy, xx), axis=0).ravel()
-        center = math.atan2(float(np.sin(target_angles).mean()), float(np.cos(target_angles).mean()))
-        target_angles = np.arctan2(np.sin(target_angles - center), np.cos(target_angles - center))
-        azimuth = np.arctan2(points[1, hit_indices] - dense[1, 0], points[0, hit_indices] - dense[0, 0])
-        hit_angles = np.arctan2(np.sin(azimuth - center), np.cos(azimuth - center))
-        hit_radius = np.linalg.norm(points[:, hit_indices] - dense[:2, 0:1], axis=0)
-        edges = np.linspace(target_angles.min(), target_angles.max(), 4)
-        if edges[-1] - edges[0] <= 1.e-6:
-            edges = np.array([edges[0] - .01, edges[-1] + .01])
-        for a, b in zip(edges, edges[1:]):
-            sector = (target_angles >= a) & (target_angles <= b)
-            if np.any(sector) and not np.any(
-                    (hit_angles >= a) & (hit_angles <= b) & (hit_radius >= target_radius[sector].max())):
+        centers = (np.array(sorted(required), dtype=float) + .5) * resolution
+        viable = ((upper >= centers.min(axis=0) - radius) &
+                  (lower <= centers.max(axis=0) + radius)).all(axis=1)
+        starts, endpoints = origins[viable], hits[viable]
+        vectors, ranges = direction[viable], length[viable]
+        for offset in range(0, centers.shape[0], 32):
+            cells = centers[offset:offset + 32]
+            delta = cells[:, None] - starts
+            along = np.einsum("cni,ni->cn", delta, vectors)
+            distance2 = np.einsum("cni,cni->cn", delta, delta) - along ** 2
+            clear = (distance2 <= radius ** 2) & (along >= 0.) & (along + radius < ranges)
+            if not np.all(clear.any(axis=1)):
                 return False
+            # A measured hit competes with free rays in the same volume.
+            if np.any(np.all(np.abs(endpoints[None] - cells[:, None]) <= radius, axis=2)):
+                return False
+        checked_cells.update(required)
     return True
 
 

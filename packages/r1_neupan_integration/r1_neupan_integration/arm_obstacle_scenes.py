@@ -21,8 +21,10 @@ class _Frame:
 
 class LatestArmObstacleScenes:
     """Read-only sensor processing. Never publishes or commands motion."""
-    def __init__(self, lookup, bin_ns=5_000_000, max_span_ns=200_000_000, on_ready=None):
+    def __init__(self, lookup, bin_ns=5_000_000, max_span_ns=200_000_000, on_ready=None, *,
+                 with_origins=False):
         self.lookup=lookup
+        self.with_origins = with_origins
         self.bin_ns=int(bin_ns)
         self.max_span_ns=int(max_span_ns)
         self._lock=threading.Lock()
@@ -103,14 +105,23 @@ class LatestArmObstacleScenes:
         header = int(message.header.stamp.sec) * 1_000_000_000 + int(message.header.stamp.nanosec)
         if kind == "front":
             xyz, stamps, _, source_indices = decode_xyz_timestamps(message, with_source_indices=True)
-            world = project_cloud_to_world(xyz, stamps, header, self.bin_ns, self.max_span_ns, lookup)
+            projected = project_cloud_to_world(
+                xyz, stamps, header, self.bin_ns, self.max_span_ns, lookup,
+                with_origins=self.with_origins)
         else:
-            world, source_indices = project_scan_to_world(
-                message, self.bin_ns, self.max_span_ns, lookup, with_source_indices=True)
+            *projected, source_indices = project_scan_to_world(
+                message, self.bin_ns, self.max_span_ns, lookup,
+                with_source_indices=True, with_origins=self.with_origins)
+            if not self.with_origins:
+                projected = projected[0]
+        world, origins = projected if self.with_origins else (projected, None)
         world.setflags(write=False)
         source_indices.setflags(write=False)
+        if origins is not None:
+            origins.setflags(write=False)
         return dict(sequence=sequence, stamp_ns=header, received_monotonic=received,
-                    processed_monotonic=time.monotonic(), points=world, source_indices=source_indices)
+                    processed_monotonic=time.monotonic(), points=world, source_indices=source_indices,
+                    ray_origins=origins)
 
     def _run(self, kind):
         queue = self._pending[kind]

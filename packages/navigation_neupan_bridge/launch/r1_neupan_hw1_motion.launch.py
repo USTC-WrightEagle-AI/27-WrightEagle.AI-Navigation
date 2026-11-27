@@ -368,6 +368,8 @@ def _build(context):
                     integration_share, "config", "models", "dune_model_5000.pth"),
                 "scan_topic": navigation_scan_topic,
                 "dynamic_beam_origin_topic": beam_origin_topic,
+                "terminal_raw_front_topic": preprocess_input_cloud if use_indexed_projection else "",
+                "terminal_raw_rear_topic": "/scan" if use_indexed_projection else "",
                 "plan_input_topic": "/neupan_path",
                 "goal_topic": "/neupan_goal",
                 "map_frame": "map",

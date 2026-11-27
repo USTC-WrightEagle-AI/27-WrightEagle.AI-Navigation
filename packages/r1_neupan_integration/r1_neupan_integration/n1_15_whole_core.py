@@ -242,7 +242,7 @@ def _planner_exact_state(planner: Any) -> dict[str, Any]:
         "planner": _state_attrs(
             planner,
             ("T", "dt", "ref_speed", "collision_threshold", "cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode", "candidate_search_cursor", "last_valid_avoidance_seed",
-             "motion_intent", "_explicit_escape_preference", "_goal_stop", "_blocked_route"),
+             "motion_intent", "_explicit_escape_preference", "_goal_stop", "_route_rejoin", "_blocked_route"),
         ),
         "ipath": _state_attrs(
             ipath,
@@ -262,7 +262,7 @@ def _planner_exact_state(planner: Any) -> dict[str, Any]:
         "state_contract": {
             "planner": ["cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode",
                         "candidate_search_cursor", "last_valid_avoidance_seed", "motion_intent",
-                        "_explicit_escape_preference", "_goal_stop", "_blocked_route"],
+                        "_explicit_escape_preference", "_goal_stop", "_route_rejoin", "_blocked_route"],
             "initial_path": [
                 "initial_path", "curve_list", "curve_index", "point_index",
                 "waypoints", "interval", "loop", "arrive_flag",
@@ -318,7 +318,7 @@ def _restore_planner_state(planner: Any, snapshot: dict[str, Any]) -> None:
         planner.candidate_search_cursor = planner_state["candidate_search_cursor"]
 
     for name in ("last_valid_avoidance_seed", "motion_intent", "_explicit_escape_preference",
-                 "_goal_stop", "_blocked_route"):
+                 "_goal_stop", "_route_rejoin", "_blocked_route"):
         if name in planner_state:
             setattr(planner, name, _as_numpy_tree(planner_state[name]))
 
@@ -1422,6 +1422,19 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             planner, solve_state, terminal_path, measured_velocity,
                             active_goal_pose, terminal_turn, anticipated_state=state)
                     previous_tracking = _planner_exact_state(planner) if observed_route_only else None
+                    translation_observed = None
+                    if observed_route_only:
+                        rays = _unpack_array(request["terminal_rays"])
+                        extents = request["terminal_extents"]
+                        component_rays = request.get("component_rays")
+                        if component_rays is not None:
+                            component_rays = _unpack_array(component_rays)
+
+                        def translation_observed(controls):
+                            return observed_translation(
+                                planner, observed_state, points, rays, extents, controls,
+                                component_rays=component_rays)
+
                     with torch.set_grad_enabled(True):
                         action, info = planner(
                             solve_state, points,
@@ -1434,13 +1447,9 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             observation_id=int(request["scan_counter"]),
                             completion_goal=completion_goal, completion_tolerances=completion_tolerances,
                             completion_observed=completion_observed,
+                            translation_observed=translation_observed,
                         )
-                    if observed_route_only and not observed_translation(
-                            planner, observed_state, points, point_heights, point_scope,
-                            _unpack_array(request["terminal_rays"]),
-                            request["terminal_extents"], info,
-                            component_rays=(None if request.get("component_rays") is None else
-                                            _unpack_array(request["component_rays"]))):
+                    if observed_route_only and info.get("stop"):
                         _restore_planner_state(planner, previous_tracking)
                         terminal_deferred = True
                         action = np.zeros((2, 1))

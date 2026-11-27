@@ -381,7 +381,7 @@ def test_route_goal_keeps_the_same_pivot_across_a_short_observation_gap(tmp_path
 
 
 @pytest.mark.parametrize('side', [-1., 1.])
-def test_observation_must_cover_the_actual_projecting_arm_and_its_height(side):
+def test_raw_rays_must_cross_the_swept_arm_from_the_real_sensor(side):
     from r1_neupan_integration.terminal_approach import observed_component_sweeps
 
     chassis = dict(polygon_xy=[[-.34, -.26], [.34, -.26], [.34, .26], [-.34, .26]],
@@ -391,16 +391,25 @@ def test_observation_must_cover_the_actual_projecting_arm_and_its_height(side):
                z_min=.45, z_max=.55, uncertainty_rate_mps=0.)
     geometry = DynamicGeometry([chassis, arm])
     dense = np.vstack((np.linspace(0., .20, 13), np.zeros(13), np.zeros(13)))
-    angles = side * np.linspace(.5, 2., 100)
-    points = 2. * np.vstack((np.cos(angles), np.sin(angles)))
-    rays = np.arange(angles.size)
-    heights = np.full(angles.size, .50)
-    assert observed_component_sweeps(geometry, dense, points, heights, rays)
-    assert not observed_component_sweeps(geometry, dense, points, heights - .30, rays)
-    assert not observed_component_sweeps(geometry, dense, points * [[1.], [-1.]], heights, rays)
-    assert not observed_component_sweeps(geometry, dense, points * .10, heights, rays)
-    assert not observed_component_sweeps(geometry, dense, points, heights, None)
-    assert observed_component_sweeps(DynamicGeometry([chassis]), dense, points, heights, None)
+    yy, zz = np.meshgrid(side * np.arange(.225, .625, .025), [.425, .475, .525, .575])
+    origins = np.vstack((np.full(yy.size, .8), yy.ravel(), zz.ravel()))
+    hits = np.vstack((np.full(yy.size, -.8), yy.ravel(), zz.ravel()))
+    ray = np.vstack((origins, hits))
+
+    def covered(values):
+        return observed_component_sweeps(geometry, dense, values, .05)
+
+    assert covered(ray)
+    assert not covered(ray * [[1.], [-1.], [1.], [1.], [-1.], [1.]])
+    planar = ray.copy()
+    planar[[2, 5]] = .25
+    assert not covered(planar)
+    occluded = ray.copy()
+    occluded[3] = .32
+    assert not covered(occluded)
+    assert not covered(np.hstack((ray, occluded)))
+    assert not covered(None)
+    assert observed_component_sweeps(DynamicGeometry([chassis]), dense, None, .05)
 
 
 def test_worker_uses_requested_goal_yaw_after_the_smaller_planner_endpoint(tmp_path):

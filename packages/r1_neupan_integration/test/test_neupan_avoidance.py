@@ -961,3 +961,24 @@ def test_requested_goal_must_be_reached_independently_of_the_route_tail(offset):
         assert not info['stop'] and abs(action[0, 0]) < 1.e-7 and action[1, 0] > 0., info
         state[2, 0] += core.dt * action[1, 0]
     assert info['arrive'] and abs(state[2, 0] - goal[2, 0]) <= np.pi / 12.
+
+
+def test_partial_observation_keeps_a_shorter_verified_translation():
+    core = planner()
+    core.set_dynamic_geometry([])
+    state = np.zeros((3, 1))
+    outer_points = np.array([[2., 2., -2., -2.], [2., -2., -2., 2.]])
+    maximum_observed_arc = 1.1
+    observed_arcs = []
+
+    def observed(controls):
+        dense = core._rollout_controls(state, controls, subdivisions=3)
+        observed_arcs.append(float(dense[0, -1]))
+        return observed_arcs[-1] <= maximum_observed_arc
+
+    action, info = core(state, outer_points, measured_velocity=np.zeros((2, 1)),
+                        observed_route_only=True, translation_observed=observed)
+    assert not info['stop']
+    assert action[0, 0] > 0.
+    assert observed_arcs[0] > maximum_observed_arc >= observed_arcs[-1]
+    assert info['vel_tensor'][0, -1].item() == pytest.approx(0., abs=1.e-5)

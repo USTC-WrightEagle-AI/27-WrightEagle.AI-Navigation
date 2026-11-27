@@ -146,6 +146,8 @@ class N116Node(N115Node):
         self.declare_parameter("dynamic_beam_origin_topic", "")
         self.declare_parameter("dynamic_front_cloud_topic", "/r1_arm_self_filter_3d/cloud")
         self.declare_parameter("dynamic_rear_scan_topic", "/r1_arm_self_filter_3d/rear_scan")
+        self.declare_parameter("terminal_raw_front_topic", "")
+        self.declare_parameter("terminal_raw_rear_topic", "")
         self.declare_parameter("dynamic_scene_max_skew_sec", 0.15)
         self.declare_parameter("continuation_enabled", False)
         self.declare_parameter("terminal_approach_enabled", False)
@@ -356,6 +358,7 @@ class N116Node(N115Node):
         self._arm_geometry_snapshot = None
         self._arm_geometry_previous = None
         self._arm_obstacle_scenes = None
+        self._terminal_ray_scenes = None
         self._fused_origins = {}
         self._bound_fused_origins = (None, None)
         self._scene_waiting_scan = None
@@ -394,6 +397,18 @@ class N116Node(N115Node):
                 LaserScan, str(self.get_parameter("dynamic_rear_scan_topic").value),
                 lambda m: self._arm_obstacle_scenes.submit("rear",m),
                 qos_profile_sensor_data, callback_group=self.callback_group)
+            raw_topics = tuple(str(self.get_parameter(name).value) for name in
+                               ("terminal_raw_front_topic", "terminal_raw_rear_topic"))
+            if any(raw_topics):
+                self._terminal_ray_scenes = LatestArmObstacleScenes(lookup_sensor, with_origins=True)
+                self._terminal_raw_subscriptions = [
+                    self.create_subscription(
+                        msg_type, topic,
+                        lambda msg, kind=kind: self._terminal_ray_scenes.submit(kind, msg),
+                        qos_profile_sensor_data, callback_group=self.callback_group)
+                    for kind, msg_type, topic in zip(("front", "rear"), (PointCloud2, LaserScan), raw_topics)
+                    if topic
+                ]
         self._continuation_worker = None
         self._continuation_latency_trace = os.environ.get("R1_CONTINUATION_LATENCY_TRACE") == "1"
         self._continuation_latency_last_log = -1e9
@@ -568,6 +583,23 @@ class N116Node(N115Node):
                   None if rear is None else rear["stamp_ns"])
         sources = tuple(zip(("fused_scan", "front_cloud", "rear_scan"), stamps, source_counts))
         return (*result, oldest, sources)
+
+    def _terminal_visibility_rays(self, stamps, base_z, base_pose):
+        scenes = self._terminal_ray_scenes
+        if scenes is None:
+            return None
+        from .obstacle_scene import _base_heights
+        scenes.prioritize(stamps)
+        records = scenes.snapshot(stamps, exact=True, share_points=True)
+        segments = []
+        for record in records.values():
+            origins, hits = record["ray_origins"], record["points"]
+            if origins is None or not hits.size:
+                continue
+            start = np.vstack((origins[:2], _base_heights(origins, base_z, base_pose)))
+            end = np.vstack((hits[:2], _base_heights(hits, base_z, base_pose)))
+            segments.append(np.vstack((start, end)).astype(np.float32))
+        return np.hstack(segments) if segments else None
 
     def _shared_arm_obstacle_scene(self, points, scan_stamp, snapshot, base_z, base_pose, bound_scene):
         # All of these objects are immutable snapshots. Never reuse a scene
@@ -1025,6 +1057,7 @@ class N116Node(N115Node):
         immutable = {
             "worker_recovery_enabled", "worker_recovery_budget", "worker_recovery_wait_sec",
             "continuation_enabled", "continuation_input_timeout_sec",
+            "terminal_raw_front_topic", "terminal_raw_rear_topic",
             "require_execution_context", "worker_health_period_sec", "n115_timeout_sec",
             "use_sim_time", "control_frequency", "map_frame", "base_frame", "lidar_frame",
             "shadow_tf_fault_injection_allowed",
@@ -1520,18 +1553,11 @@ class N116Node(N115Node):
                         max(self.planner_base_extents["base_left_m"], self.planner_base_extents["base_right_m"]),
                         max(self.planner_base_extents["base_front_m"], self.planner_base_extents["base_rear_m"]),
                     )
-                    terminal_observed = (bool(terminal_rays.size) and point_sources[1][1] is not None
-                                         and point_sources[2][1] is not None)
-                    paired = bound_scene[0][0]
-                    parts = []
-                    offset = count
-                    for source, stamp in zip(point_sources[1:], paired):
-                        length = source[2]
-                        if source[1] == stamp:
-                            parts.append(np.arange(offset, offset + length))
-                        offset += length
-                    if parts:
-                        component_rays = np.concatenate(parts)
+                    paired_stamps = bound_scene[0][0]
+                    terminal_observed = (bool(terminal_rays.size) and all(
+                        source[1] == stamp for source, stamp in zip(point_sources[1:], paired_stamps)))
+                    if not terminal_observed:
+                        component_rays = self._terminal_visibility_rays(paired_stamps, base_z, base_pose)
             try:
                 self.client.startup(
                     path, state, points, path_version,
@@ -1637,10 +1663,12 @@ class N116Node(N115Node):
                              cycle_id=cycle_id, goal_version=goal_version)
             if record.get("info", {}).get("candidate_search_deferred") and self._continuation_worker is not None:
                 self._trace_wait_state("candidate_search_budget", scan_counter=scan_counter)
+                self._wake_continuation()
                 return  # A bounded search is inconclusive. Only a fresh proof can continue the old horizon.
             if record.get("info", {}).get("terminal_preview_deferred"):
                 self._trace_wait_state("terminal_preview", scan_counter=scan_counter,
                                        reason=record["info"].get("stop_reason"))
+                self._wake_continuation()
                 return
             # Classify the trajectory before any geometry runs. On a normal
             # arrive the core packs an empty opt_state; the >=3-state collision
@@ -2049,6 +2077,9 @@ class N116Node(N115Node):
         preview = getattr(self, "_route_preview_worker", None)
         if preview is not None:
             preview.close()
+        rays = getattr(self, "_terminal_ray_scenes", None)
+        if rays is not None:
+            rays.close()
         scenes = getattr(self, "_arm_obstacle_scenes", None)
         if scenes is not None:
             scenes.close()

@@ -69,4 +69,28 @@ class RearWallContinuation(chain.FailstopChainROS):
         if not result.done():self.future(handle.cancel_goal_async());self.future(result)
         print('new rear wall caused trajectory denial and guard revocation; no driver was run')
 
+    def test_delayed_result_keeps_verified_reverse_motion(self):
+        self.assertEqual(self.worker_mode, 'actual-solver')
+        handle = self.goal()
+        result = handle.get_result_async()
+        self.until(lambda: any(v < -.04 for _, v, _ in self.outputs) or result.done(), 55.)
+        self.assertFalse(result.done())
+        self.until(lambda: any(p.get('valid') for _, p in self.proofs), 6.)
+
+        pause = dict(hold_source=True, nonce=time.time_ns())
+        self.publish('inject', pause)
+        self.until(lambda: any(j == pause for _, j in self.inject_acks))
+        marker = time.monotonic()
+        self.until(lambda: time.monotonic() >= marker + .45 or result.done(), 2.)
+        after = [(v, w) for stamp, v, w in self.outputs if stamp >= marker + .1]
+        self.assertFalse(result.done())
+        self.assertGreater(len(after), 5)
+        self.assertTrue(all(v < -.04 for v, _ in after), after)
+        self.assertTrue(any(t >= marker and s.get('continuation_parent_request_id', 0) > 0
+                            for t, s in self.statuses))
+        self.publish('inject', dict(hold_source=False, nonce=time.time_ns()))
+        self.future(handle.cancel_goal_async())
+        self.future(result)
+
+
 if __name__=='__main__':unittest.main()

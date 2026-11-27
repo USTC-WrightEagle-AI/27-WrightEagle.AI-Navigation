@@ -53,8 +53,15 @@ class MotionWiring(unittest.TestCase):
         with self.assertRaises(RuntimeError):self.build(mesh_filter_mode="3d",mesh_3d_projection_margin_m="0.11")
         self.assertTrue(f["rear_scan_enabled"])
         self.assertEqual(f["output_cloud_topic"],"/r1_arm_self_filter_3d/cloud")
-        self.assertEqual(self.remaps(c,n["neupan_pointcloud_to_scan"])["cloud_in"],f["output_cloud_topic"])
         fusion=self.params(c,n["r1_scan_fusion"])
+        if "front_cloud_topic" in fusion:
+            self.assertNotIn("neupan_pointcloud_to_scan",n)
+            self.assertEqual(fusion["front_cloud_topic"],f["output_cloud_topic"])
+            worker = self.params(c,n["n1_16_production_bridge"])
+            self.assertEqual(worker["terminal_raw_front_topic"],f["input_cloud_topic"])
+            self.assertEqual(worker["terminal_raw_rear_topic"],f["input_scan_topic"])
+        else:
+            self.assertEqual(self.remaps(c,n["neupan_pointcloud_to_scan"])["cloud_in"],f["output_cloud_topic"])
         self.assertEqual(fusion["rear_scan_topic"],f["output_scan_topic"])
         self.assertEqual(fusion["output_scan_topic"],"/scan_neupan_mesh_shadow")
         self.assertEqual(self.params(c,n["n1_16_production_bridge"])["scan_topic"],fusion["output_scan_topic"])
