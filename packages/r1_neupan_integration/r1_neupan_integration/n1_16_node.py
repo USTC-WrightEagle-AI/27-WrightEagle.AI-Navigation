@@ -723,7 +723,7 @@ class N116Node(N115Node):
         if not target:
             return 0
         lane = plans.get(current)
-        if lane is None or now >= lane.end_monotonic:
+        if lane is None or now >= lane.end_monotonic - lane.source["trajectory"]["step_sec"]:
             return target
         status = self._continuation_guard_status
         parent_id = status.get("continuation_parent_request_id")
@@ -1355,6 +1355,13 @@ class N116Node(N115Node):
         }, allow_nan=False, sort_keys=True)
         self.forward_only_status_pub.publish(message)
 
+    def _next_processed_scan(self):
+        """Return the newest coherent scan even while a later receive is in flight."""
+        scan = self._processed_scan_identity
+        if scan is None or (self.latest_scan_only and scan.counter <= self.last_processed_scan):
+            return None
+        return scan
+
     def _fresh_for_publish(self, record: dict[str, Any], expected_scan: int,
                            expected_path: int, expected_goal: int,
                            expected_execution=None) -> tuple[bool, str]:
@@ -1439,17 +1446,15 @@ class N116Node(N115Node):
                     self._trace_wait_state("dynamic_footprint")
                     self._publish_failsafe_stop()
                     return
-                scan_counter = int(self.scan_counter)
-                if self.latest_scan_only and scan_counter <= self.last_processed_scan:
-                    self._trace_wait_state(
-                        "new_scan",
-                        scan_counter=scan_counter,
-                        last_processed_scan=self.last_processed_scan,
-                    )
+                scan_identity = self._next_processed_scan()
+                if scan_identity is None:
+                    processed = self._processed_scan_identity
+                    stage = "processed_scan" if processed is None or self.scan_counter > processed.counter else "new_scan"
+                    self._trace_wait_state(stage, scan_counter=self.scan_counter,
+                                           last_processed_scan=self.last_processed_scan)
                     return
-                if self.processed_scan_counter != scan_counter:
-                    self._trace_wait_state("processed_scan", scan_counter=scan_counter)
-                    return
+                # World points, beam indices and diagnostics share this identity.
+                scan_counter = scan_identity.counter
                 if self.obstacle_points is None:
                     self._trace_wait_state("scan_transform", scan_counter=scan_counter)
                     self._publish_failsafe_stop()
@@ -1463,8 +1468,9 @@ class N116Node(N115Node):
                 nav2_path_version = int(self.nav2_path_version)
                 goal = None if self.goal is None else self.goal.copy()
                 goal_version = int(self.goal_version)
-                scan_stamp = float(self.latest_scan_stamp_sec)
-                scan_receive = float(self.latest_scan_receive_monotonic)
+                scan_stamp = scan_identity.stamp_sec
+                scan_callback_receive = scan_identity.received_monotonic
+                scan_receive = scan_callback_receive
                 scan_update = float(getattr(self, "latest_scan_update_monotonic", -1.0))
                 scan_metrics = dict(self.latest_scan_metrics)
                 scan_filter = dict(self.latest_scan_filter)
@@ -1481,13 +1487,14 @@ class N116Node(N115Node):
                 active_gear = int(self.active_gear)
                 requested_gear = int(self.requested_gear)
                 gear_transition_pending = self.pending_gear is not None
-                bound_scene = (self._origins_for_processed_scan(self._processed_scan_identity)
+                bound_scene = (self._origins_for_processed_scan(scan_identity)
                                if getattr(self, "_dynamic_neupan_geometry_enabled", False) else None)
                 if bound_scene is _FUSED_SCENE_PENDING:
                     self._trace_wait_state("fused_scan_sources", scan_counter=scan_counter)
                     return
                 previous_scan = int(self.last_processed_scan)
                 self.last_processed_scan = scan_counter
+                scan_metrics["newer_received_scans"] = float(self.scan_counter - scan_counter)
             scene_started = time.perf_counter()
             point_heights = point_scope = None
             point_sources = (("fused_scan", int(round(scan_stamp * 1e9)), points.shape[1]),)
@@ -1502,6 +1509,10 @@ class N116Node(N115Node):
                 scan_filter["fused_height_total"] = int(fused_count)
                 scan_filter["fused_unknown_height_unrestricted"] = int(np.count_nonzero(
                     ~np.isfinite(point_heights[:fused_count]) & (point_scope[:fused_count] == 0)))
+            if self._continuation_worker is not None and time.monotonic() - scan_receive >= self._continuation_timeout:
+                self._trace_wait_state("planner_observation_expired", scan_counter=scan_counter)
+                self._wake_continuation()
+                return
             # Predict the pose at command availability from stamped TF and
             # measured twist; the world obstacle observation is unchanged.
             ros_now = self.get_clock().now().nanoseconds * 1e-9
@@ -1572,8 +1583,7 @@ class N116Node(N115Node):
                     navigation_loop_mode=self.navigation_mode,
                     active_gear=active_gear,
                 )
-                cycle_start = time.monotonic()
-                input_finished = time.perf_counter()
+                input_finished = time.monotonic()
                 geometry_args = ({"dynamic_geometry": {
                     "snapshot": geometry_snapshot.to_dict(),
                     "previous_snapshot": None if geometry_previous is None else geometry_previous.to_dict(),
@@ -1601,7 +1611,7 @@ class N116Node(N115Node):
                     goal=goal, goal_version=goal_version, cycle_id=cycle_id,
                     navigation_loop_mode=self.navigation_mode,
                     active_gear=active_gear,
-                    scan_callback_receive_monotonic=scan_receive,
+                    scan_callback_receive_monotonic=scan_callback_receive,
                     scan_update_monotonic=scan_update,
                     measured_velocity=measured_velocity,
                     execution_key=execution_context.identity if execution_context is not None else None,
@@ -1646,7 +1656,7 @@ class N116Node(N115Node):
                 self._handle_fatal_error("bridge_exception", str(exc))
                 return
 
-            self._solve_latency.observe(time.monotonic() - cycle_start)
+            self._solve_latency.observe(time.monotonic() - input_finished)
             record.setdefault("timings", {})["pose_prediction_sec"] = float(prediction_sec)
             record["timings"]["solve_latency_estimate_sec"] = float(estimated_solve)
             record["timings"]["tf_age_sec"] = float(tf_age)

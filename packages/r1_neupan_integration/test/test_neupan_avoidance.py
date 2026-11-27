@@ -813,6 +813,12 @@ def test_passed_turn_requires_complete_turn_and_checked_forward_rejoin():
     assert core._recover_passed_turn(state, still, clear) is not None
     assert core.ipath._is_rotation(core.ipath.point_index)
     core.ipath.point_index = before
+    import time
+    _, info = core(state, clear[0], measured_velocity=still, observed_state=state,
+                   search_deadline=time.monotonic() - 1.)
+    assert info['passed_turn_status'] == 'search_budget'
+    assert info['candidate_search_deferred']
+    assert core.ipath.point_index == before
     downstream_wall = (np.vstack((np.full(15, 2.25), np.linspace(-.2, .8, 15))), None, None, None)
     assert core._recover_passed_turn(state, still, downstream_wall) is None
     assert core.ipath.point_index == before
@@ -858,6 +864,39 @@ def test_passed_turn_blocked_rejoin_stops_instead_of_returning_to_anchor():
     assert not info['stop']
     expected = np.minimum(0., measured + core.robot.acce_bound)
     np.testing.assert_allclose(action, expected, atol=1.e-6)
+
+
+def test_turn_inside_requested_goal_disk_before_route_progress_is_complete():
+    core = planner()
+    core.set_dynamic_geometry([])
+    state = np.array([[0.08], [0.], [0.]])
+    goal = np.array([[0.], [0.], [np.pi / 2]])
+    action, info = core(state, np.array([[10.], [10.]]), measured_velocity=np.zeros((2, 1)),
+                        observed_state=state, completion_goal=goal,
+                        completion_tolerances=(.15, np.pi / 12), completion_observed=True)
+    assert not info['stop'] and not info['arrive']
+    assert info['route_tracking']['decision'] == 'requested_goal_turn'
+    assert abs(action[0, 0]) < 1.e-6 and action[1, 0] > 0.
+
+
+def test_final_approach_keeps_one_direction_for_comparable_verified_candidates():
+    from neupan.configuration import np_to_tensor
+    core = planner()
+    start = np.array([[3.65], [0.], [0.]])
+    goal = np.array([[4.], [0.], [0.]])
+
+    def candidate(end, linear, checked=True):
+        rollout = np.array([[3.65] * (len(linear) - 1) + [end], [0.] * len(linear), [0.] * len(linear)])
+        controls = np_to_tensor(np.array([linear, [0.] * len(linear)]))
+        clearance = np_to_tensor(np.full((1, len(linear)), .2))
+        return dict(feasible=True, full_sweep_checked=checked, result=(np_to_tensor(rollout), controls, clearance))
+
+    straight = candidate(3.89, [.04, .1, .15, .1])
+    shuttle = candidate(3.92, [-.04, -.04, .12, .15])
+    closer_unchecked = candidate(4., [.04, .1, .15, .1], checked=False)
+    assert core._prefer_final_approach([shuttle, straight, closer_unchecked], start, goal, (.15, .26), 1) == [straight]
+    short = candidate(3.7, [.04, .1, .1, .05])
+    assert core._prefer_final_approach([shuttle, short], start, goal, (.15, .26), 1) == [shuttle]
 
 
 @pytest.mark.parametrize("amplitude", [.09, .14, .18])

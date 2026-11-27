@@ -1540,6 +1540,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     "candidate_search_outcome": info.get("candidate_search_outcome"),
                     "terminal_fallback": terminal_abandoned,
                     "route_tracking": info.get("route_tracking"),
+                    "passed_turn_status": info.get("passed_turn_status"),
+                    "requested_goal_error": info.get("requested_goal_error"),
                     "goal_stop_rejection": info.get("goal_stop_rejection"),
                     "dynamic_input_points": int(getattr(planner, "info", {}).get("dynamic_input_points", 0)),
                     "dynamic_selected_points": int(getattr(planner, "info", {}).get("dynamic_selected_points", 0)),

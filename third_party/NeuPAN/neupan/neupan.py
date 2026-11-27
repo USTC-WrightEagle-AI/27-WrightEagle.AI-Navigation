@@ -187,6 +187,7 @@ class neupan(torch.nn.Module):
         self.info.pop("route_tracking", None)
         self.info.pop("passed_turn_recovery", None)
         self.info.pop("passed_turn_unverified", None)
+        self.info.pop("passed_turn_status", None)
         self.info.pop("candidate_search_outcome", None)
         self.info.pop("goal_stop_rejection", None)
         self.info.pop("route_blocked_settled", None)
@@ -200,19 +201,19 @@ class neupan(torch.nn.Module):
             xy_tolerance, yaw_tolerance = completion_tolerances
             self.info["requested_goal_error"] = [distance, abs(angle)]
             arrive = distance <= xy_tolerance and abs(angle) <= yaw_tolerance
-            if (path_arrived or self.ipath.arrive_flag) and not arrive:
-                self.info["arrive"] = False
-                scene = (points, velocities, point_heights, point_scope)
-                if distance > xy_tolerance:
-                    self.info.update(stop=True, stop_reason="route_end_outside_requested_goal")
-                    return np.zeros((2, 1)), self.info
-                if completion_observed and points is not None and measured_velocity is not None:
+            if not arrive:
+                route_ended = path_arrived or self.ipath.arrive_flag
+                if distance <= xy_tolerance and completion_observed and points is not None and measured_velocity is not None:
                     tail = self._requested_goal_turn(
-                        observed, goal, measured_velocity, scene, xy_tolerance, yaw_tolerance, search_deadline)
-                if tail is None:
-                    self.info.update(stop=True, stop_reason="requested_goal_turn_unverified")
+                        observed, goal, measured_velocity, (points, velocities, point_heights, point_scope),
+                        xy_tolerance, yaw_tolerance, search_deadline)
+                if tail is not None:
+                    state = observed
+                elif route_ended:
+                    reason = ("route_end_outside_requested_goal" if distance > xy_tolerance
+                              else "requested_goal_turn_unverified")
+                    self.info.update(arrive=False, stop=True, stop_reason=reason)
                     return np.zeros((2, 1)), self.info
-                state = observed
         else:
             arrive = path_arrived
             self.info.pop("requested_goal_error", None)
@@ -230,7 +231,8 @@ class neupan(torch.nn.Module):
                 and not observed_route_only and
                 points is not None and measured_velocity is not None):
             explicit = self._recover_passed_turn(
-                observed, measured_velocity, (points, velocities, point_heights, point_scope))
+                observed, measured_velocity, (points, velocities, point_heights, point_scope),
+                deadline=search_deadline)
         passed_turn_unverified = self.info.get("passed_turn_unverified", False)
         if explicit is not None or passed_turn_unverified:
             # Turn progress and its braking rollout start at the same observed
@@ -313,6 +315,8 @@ class neupan(torch.nn.Module):
                 if passed_turn_unverified and direct is None:
                     self.info["stop"] = True
                     self.info["stop_reason"] = "passed_turn_rejoin_unverified"
+                    if self.info.get("passed_turn_status") == "search_budget":
+                        self.info["candidate_search_deferred"] = True
                     return np.zeros((2, 1)), self.info
                 _, initial_error = self._route_projection(state[:2], nom_input_np[2])
                 active_off_route = (self.preferred_avoidance_side in (-1, 1) and
@@ -411,7 +415,8 @@ class neupan(torch.nn.Module):
                 full_points, full_heights, full_scope, heading_delta=heading_delta,
                 ordinary_translation=(explicit is None), full_velocities=full_velocities,
                 point_indices=point_indices, search_deadline=search_deadline,
-                retry_search=retry_search, observed_state=observed, observation_id=observation_id)
+                retry_search=retry_search, observed_state=observed, observation_id=observation_id,
+                completion_goal=completion_goal, completion_tolerances=completion_tolerances)
             if escape_diagnostics:
                 self.info['avoidance_candidates'][1:1] = escape_diagnostics
         else:
@@ -718,7 +723,7 @@ class neupan(torch.nn.Module):
                           linearization_error=0., selected=False, conflict_witness=witness or None)
         return rollout, controls, knot_min, diagnostic
 
-    def _recover_passed_turn(self, state, measured_velocity, scene):
+    def _recover_passed_turn(self, state, measured_velocity, scene, *, deadline=None):
         """Activate a passed pivot only after checking its full turn and rejoin."""
         path = self.ipath
         start = path.point_index
@@ -749,12 +754,14 @@ class neupan(torch.nn.Module):
         finally:
             path.point_index = original
         if pending is None:
+            self.info["passed_turn_status"] = "heading_unresolved"
             return None
         rotated, turn_controls, _, diagnostic = self._rotation_trajectory(
             state, pending[1], scene[0], scene[1], measured_velocity,
             scene[2], scene[3], complete=True)
         if (not diagnostic["feasible"] or
                 diagnostic["remaining_yaw_rad"] > path.yaw_arrive_threshold):
+            self.info["passed_turn_status"] = "rotation_unverified"
             return None
         end_turn = turn
         turn_sign = np.sign(pending[1])
@@ -762,26 +769,37 @@ class neupan(torch.nn.Module):
             a, b = path.cur_curve[end_turn:end_turn + 2]
             delta = path._angle_delta(float(a[2, 0]), float(b[2, 0]))
             if np.sign(delta) != turn_sign:
+                self.info["passed_turn_status"] = "intervening_rotation"
                 return None
             end_turn += 1
         end = end_turn
         while end + 1 < len(path.cur_curve) and not path._is_rotation(end):
             end += 1
         if end <= end_turn:
+            self.info["passed_turn_status"] = "no_downstream_translation"
             return None
         ref = np.hstack([p[:3] for p in path.cur_curve[end_turn:end + 1]])
         direction = np.sign(float(path.cur_curve[end_turn][-1, 0]))
         if direction == 0.:
+            self.info["passed_turn_status"] = "no_downstream_translation"
             return None
         limits = path._curvature_speed_limits(self.ref_speed)[end_turn:end]
         maximum = (float(self.robot.max_speed[0, 0]) if direction > 0. else
                    -float(self.robot.speed_lower_bound[0, 0]))
         end_state = rotated[:, -1:]
-        # Validate an executable configured-speed rejoin; progressively slower
-        # profiles give the bounded yaw controller room to converge.
-        for scale in (1., .5, .25, .125):
+        # Start with the original connection, then try a tangent-following
+        # connection without returning to the pivot. Both must verify actual
+        # downstream travel and its complete swept footprint.
+        profiles = ((1., False), (.5, False), (.25, False), (.125, False),
+                    (.5, True), (.25, True), (.125, True))
+        for scale, follow_tangent in profiles:
+            if deadline is not None and time.monotonic() >= deadline:
+                self.info["passed_turn_status"] = "search_budget"
+                return None
             speeds = direction * np.minimum(limits, maximum) * scale
-            controls = self._reference_controls(end_state, ref, speeds, turn_controls[:, -1:], 3 * self.T)
+            controls = self._reference_controls(
+                end_state, ref, speeds, turn_controls[:, -1:], 3 * self.T,
+                follow_tangent=follow_tangent)
             if controls is None:
                 continue
             dense = self._rollout_controls(end_state, controls, subdivisions=3)
@@ -791,8 +809,10 @@ class neupan(torch.nn.Module):
             times = turn_controls.shape[1] * self.dt + np.arange(dense.shape[1]) * self.dt / 3.
             distances = self._sweep_distances(dense, *scene, times)
             if distances is None or self._candidate_feasibility(distances)[0]:
+                self.info["passed_turn_status"] = "tangent_rejoin" if follow_tangent else "verified_rejoin"
                 break
         else:
+            self.info["passed_turn_status"] = "rejoin_unverified"
             return None
         path.point_index = turn
         self.info.pop("passed_turn_unverified", None)
@@ -2208,7 +2228,8 @@ class neupan(torch.nn.Module):
                           point_scope=None, full_points=None, full_heights=None, full_scope=None,
                           heading_delta=None, ordinary_translation=True, full_velocities=None,
                           point_indices=None, search_deadline=None, retry_search=False,
-                          observed_state=None, observation_id=None):
+                          observed_state=None, observation_id=None, completion_goal=None,
+                          completion_tolerances=None):
         from diffcp.cone_program import SolverError
         nom_s, nom_u, ref_s, ref_us = nominal
         measured = None if measured_velocity is None else np_to_tensor(measured_velocity)
@@ -2586,10 +2607,11 @@ class neupan(torch.nn.Module):
             viable_progress = any(c["feasible"] and c["progress"] >= search_progress
                                   and c["first_effort"] > 0.05 and not c.get("opposes_route", False)
                                   for c in candidates)
-            if (cached_route == (side, mode) and result_candidate is not None
-                    and result_candidate["full_sweep_checked"] and result_candidate["feasible"]
-                    and baseline is not None and result_candidate["progress"] > baseline + 1e-5
-                    and result_candidate["first_effort"] > 0.05):
+            if (result_candidate is not None and result_candidate["full_sweep_checked"]
+                    and result_candidate["feasible"] and baseline is not None
+                    and result_candidate["progress"] > baseline + 1e-5
+                    and result_candidate["first_effort"] > 0.05
+                    and (not result_candidate.get("opposes_route", False) or cached_route == (side, mode))):
                 explore = False
                 break
             if (articulated and not route_mode and heading_delta is None and index == 1 and mode is not None
@@ -2789,6 +2811,9 @@ class neupan(torch.nn.Module):
             for axis, threshold in enumerate((0.08, 0.12)):
                 if abs(measured_controls[axis]) >= threshold:
                     intent[axis] = int(np.sign(measured_controls[axis]))
+        if ordinary_translation and completion_goal is not None and completion_tolerances is not None:
+            observed = state if observed_state is None else observed_state
+            pool = self._prefer_final_approach(pool, observed, completion_goal, completion_tolerances, intent[0])
         raw_best = min(pool, key=base_cost)
         margin = max(0.1, abs(base_cost(raw_best)) * 0.1)
         def continuity_cost(candidate):
@@ -2842,6 +2867,39 @@ class neupan(torch.nn.Module):
             self.info["avoidance_candidates"].insert(0, self.info["explicit_rotation_candidate"])
         self.info["avoidance_side"] = best["side"]
         return best["result"]
+
+    def _prefer_final_approach(self, pool, state, goal, tolerances, direction):
+        """Among equally advancing verified approaches, keep the simpler signed motion."""
+        path = self.ipath
+        if path.curve_index + 1 != path.curve_number:
+            return pool
+        goal = np.asarray(goal).reshape(3, 1)
+        initial_error = float(np.linalg.norm(state[:2] - goal[:2]))
+        if initial_error > path.terminal_handover_distance:
+            return pool
+        advancing = []
+        for candidate in pool:
+            if not (candidate["feasible"] and candidate["full_sweep_checked"]):
+                continue
+            rollout, controls = map(tensor_to_np, candidate["result"][:2])
+            error = float(np.linalg.norm(rollout[:2, -1:] - goal[:2]))
+            if error > tolerances[0] and initial_error - error < path.close_threshold * .25:
+                continue
+            signs = [int(np.sign(v)) for v in controls[0] if abs(v) > .02]
+            if not signs:
+                continue
+            changes = sum(a != b for a, b in zip(signs, signs[1:]))
+            changes += int(bool(direction and direction != signs[0]))
+            advancing.append((error, changes, candidate))
+        if not advancing:
+            return pool
+        nearest = min(error for error, _, _ in advancing)
+        # Prefer a capture over near misses. Otherwise use the existing path
+        # sample resolution to compare genuinely similar progress.
+        comparable = [entry for entry in advancing if entry[0] <= (
+            tolerances[0] if nearest <= tolerances[0] else nearest + path.close_threshold)]
+        fewest_changes = min(changes for _, changes, _ in comparable)
+        return [candidate for _, changes, candidate in comparable if changes == fewest_changes]
 
     def _verified_turn_to_progress(self, candidates, baseline, end, sign, direction, speed, scene, reference):
         turns = [item for item in candidates if item["mode"] == "turn"

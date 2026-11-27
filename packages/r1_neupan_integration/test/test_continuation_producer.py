@@ -55,6 +55,20 @@ class Producer(unittest.TestCase):
         return [json.loads(call.args[0].data)
                 for call in self.node._continuation_pub.publish.call_args_list]
 
+    def test_latest_completed_frame_is_usable_while_a_new_scan_is_in_flight(self):
+        node = self.node
+        node.latest_scan_only = True
+        node.last_processed_scan = 9
+        node.scan_counter = 11
+        ready = SimpleNamespace(counter=10, stamp_sec=42., received_monotonic=self.now)
+        node._processed_scan_identity = ready
+        self.assertIs(node._next_processed_scan(), ready)
+        node.last_processed_scan = 10
+        self.assertIsNone(node._next_processed_scan())
+        newer = SimpleNamespace(counter=11, stamp_sec=42.1, received_monotonic=self.now + .1)
+        node._processed_scan_identity = newer
+        self.assertIs(node._next_processed_scan(), newer)
+
     def test_visualization_is_scheduled_after_authorized_source(self):
         # Prevent a slow path serializer or DDS publisher from delaying the
         # command/source stream. Inspect nesting as well as execution order.
