@@ -1,245 +1,245 @@
-# UI7 导航鲁棒性：轮廓同步恢复进度
+# UI7 Navigation Robustness: Footprint Synchronization Recovery Progress
 
-本次仅改变实时轮廓和 costmap 均存在且新鲜、但两者不一致时的处理：
-先进入零速 HOLD，允许最多 1 秒的连续/间歇同步窗口；仅轮廓同步不一致时，
-恢复不再等待完整 3 秒冷启动窗口，而是等待两次 costmap 确认及恢复后的新输入。
-缺失或过期输入、定位跳变及其他异常仍按原故障策略处理。Guard 和 Controller
-在 READY 后要求新输入和新结果，Guard 还要求两条速度流先各自观察到零速。
+This change handles only fresh, present runtime footprint/costmap disagreement:
+Enter zero-speed HOLD with at most a 1-second continuous/intermittent synchronization window. Footprint-only
+recovery waits for two costmap confirmations and fresh post-recovery input instead of the full 3-second cold-start window.
+Missing/stale inputs, localization jumps, and other exceptions retain original fault policies. After READY, Guard/Controller
+require fresh inputs/results; Guard additionally observes zero on both velocity streams first.
 
-验证：独立构建 navigation_neupan_bridge、r1_collision_guard；3 个 C++ 测试组通过；
-Guard 17 项隔离 ROS 测试通过；真实 ControllerServer、Controller 插件、速度平滑器、
-Guard 的隔离链 HOLD 与恢复测试通过。后者使用模拟 Worker/传感器，不代表实机或真实
-NeuPAN 求解的端到端验收。另用真实定位监视器及模拟 TF、里程计、轮廓和 costmap
-验证短时不同步恢复与持续不同步锁存，尚未与真实 Worker 串成完整链。
+Validation: Independent navigation_neupan_bridge/r1_collision_guard builds; three C++ test groups passed;
+17 isolated Guard ROS tests passed; the real ControllerServer/plugin, smoother,
+and Guard passed isolated HOLD/recovery tests with simulated Worker/sensors. These are not physical or actual
+NeuPAN end-to-end acceptance. A real localization monitor with simulated TF, odometry, footprint, and costmap also
+verified brief mismatch recovery/persistent latching, but has not joined the complete real-Worker chain.
 
-构建输出及测试日志：`/home/rpp/neupan_failstop_ws/robustness/`。ROS 测试只用 188/192
-隔离域和测试速度话题。此次未切换 UI7 发布指针或启动底盘；现有在役发布包不含本次改动。
-完整鲁棒性方案其余项目仍待实施和验证。原主工作树未提交的 Clarabel 实验与事故日志
-保存在带说明的 Git stash 中，不包含于 main；不能把它当成已验证的求解器修复。
+Build/test logs: `/home/rpp/neupan_failstop_ws/robustness/`. ROS tests used isolated Domains 188/192
+and test velocity topics only. UI7's release pointer was not switched and the chassis was not started; the active release lacks these changes.
+Other robustness work remains unimplemented/unvalidated. Original uncommitted Clarabel experiments/incident logs
+are preserved in an annotated Git stash, outside main; they are not validated solver fixes.
 
-## 求解结果持续超时的任务级退出
+## Task-Level Exit for Persistent Solver Result Timeouts
 
-最终 Guard 和 Controller 内部监督器将持续超过恢复预算的结果缺失改为 `TASK_FAILED`：
-撤销并永久退休旧 attempt 和 grant，等待该 Action 明确撤权后才能接收新的 attempt。
-缺失 Worker 健康或授权时仍优先按致命故障锁存；迟到的旧结果和旧授权不能重放。
-Controller 发现当前任务的这个原因后结束 FollowPath，不再把健康进程永久锁存。
+Final Guard and Controller supervisors classify missing results beyond recovery budgets as `TASK_FAILED`:
+Revoke/permanently retire old attempts/grants; accept new attempts only after explicit Action revocation.
+Missing Worker health/authorization still takes fatal-latching precedence; late old results/grants cannot replay.
+Controller ends FollowPath on this task-specific reason without permanently latching a healthy process.
 
-验证：37 项授权单测、18 项 ControllerExecution 单测和 17 项真实 Guard 隔离 ROS
-测试通过。使用真实 Controller、Guard、平滑器与发布包 NeuPAN Worker 的隔离链测试中，
-短暂断流后当前任务恢复；持续断流后旧任务 ABORTED，恢复后新目标重新产生速度。
-过程未启动硬件且输出为测试话题。第一轮构建误用旧发布包 runtime 头文件，测试暴露
-Controller 仍锁存；清理 CMake 缓存并显式指定候选 runtime 路径后重建，检查编译参数
-确认来源正确再通过。另一轮测试误加载共享旧 NeuPAN 导致接口不兼容，修正 PYTHONPATH
-后重新验证；以上失败均保留在 robustness/reports 中。此次尚未切换 UI7 发布包。
+Validation: 37 authorization tests, 18 ControllerExecution tests, and 17 isolated real-Guard ROS
+tests passed. In an isolated real Controller/Guard/smoother/release-NeuPAN-Worker chain,
+brief loss recovered the current task; sustained loss ABORTED it and a new goal produced velocity after recovery.
+No hardware ran; outputs used test topics. An initial build used old release runtime headers, exposing continued
+Controller latching. Clearing CMake cache, explicitly selecting candidate runtime paths, and checking compile flags
+fixed build provenance and passed tests. Another run loaded old shared NeuPAN, causing incompatible interfaces; correcting PYTHONPATH
+and retesting resolved it. Failures remain in robustness/reports. UI7 has not been switched.
 
-## 首次结果和路径修订超时
+## Initial Result and Path Revision Timeouts
 
-首次结果等待和路径修订等待超时时，只失败并撤销当前任务；进程/协议故障仍独立锁存。
-任务失败标志不会被迟到结果、重复路径修订清除，新的任务建立独立身份。
+Initial-result/path-revision timeouts fail and revoke only the current task; process/protocol faults latch independently.
+Late results or repeated revisions cannot clear task failure; new tasks receive independent identities.
 
-验证：ControllerExecution 的 18 项单测通过；真实 NeuPAN Worker、Controller、平滑器
-和 Guard 的隔离链验证完整 40 秒首次结果超时后新目标可运行，路径修订等待超时、
-连续修订不能续期、旧速度尾迹阻断，以及失败后新目标可运行。路径恢复测试首次因
-Action 结果先于异步 END 状态消息被测试夹具收到而失败；测试改为有界等待 END 后通过。
-未更改运行超时值，未进行实机验收或切换发布包。
+Validation: 18 ControllerExecution tests passed. The real NeuPAN Worker/Controller/smoother/
+Guard isolated chain verified new goals after the full 40-second initial-result timeout, path-revision timeout,
+repeated revisions without renewal, blocked old-velocity tails, and postfailure new goals. Path recovery initially failed
+because Action results arrived before asynchronous END; bounded END waiting corrected the fixture.
+Runtime timeout values were unchanged; no physical acceptance or release switch occurred.
 
-## 启动时重复 ROS 接口检查
+## Duplicate ROS Interface Checks at Startup
 
-UI7 启动脚本在启动导航前只读发现已有导航节点和 `/cmd_vel` 发布者，发现冲突则退出并
-列出来源；不停止任何已有进程。检查窗口 2 秒，只是 DDS 发现快照，不能防止另一个程序
-随后启动或网络分区隐藏节点，也不代替运行时的速度授权。隔离域空图和模拟重复规划器／
-速度发布者已验证；当前域只读检查发现已有运行节点，未启动新导航。此源码改动尚未进入
-在役 UI7 发布包。
+UI7 discovers existing navigation nodes and `/cmd_vel` publishers read-only before launch, exiting with
+origins on conflict rather than stopping processes. The 2-second DDS discovery snapshot cannot prevent later
+launches or reveal network-partitioned nodes, and does not replace velocity authorization. Empty/duplicate planner
+and velocity-publisher cases passed in isolated domains. Read-only inspection of the current domain found existing nodes without starting navigation. This source change is not in
+the active UI7 release.
 
-## 只读诊断与已有数据基线
+## Read-Only Diagnostics and Existing Data Baseline
 
-新增 UI7 只读录包脚本及关闭后离线分析器，记录速度、状态、扫描、轮廓与任务身份，
-统计接收间隔和状态/速度变化；见 `tools/diagnostics/README.md`。合成 sqlite rosbag
-单测通过。已有 2026-11-02 的 411 秒录包包含 41102 条 `/odom`，录包接收间隔
-p99 10.231 ms、最大 13.060 ms；该录包不包含控制和传感器全链路，不能证明所有现场
-负载或当前运行状态，不能据此调整 150 ms 看门狗。分析结果保存在
-`/home/rpp/neupan_failstop_ws/robustness/odom-baseline-20261102.json`。
+Added UI7 read-only recording and postclosure offline analysis for velocity, state, scan, footprint, and task identity,
+including reception intervals/state changes; see `tools/diagnostics/README.md`. Synthetic sqlite rosbag
+tests passed. An existing 411-second 2026-11-02 bag contains 41102 `/odom` messages with reception gaps
+p99 10.231 ms, maximum 13.060 ms. It lacks the complete control/sensor chain and cannot establish all on-site
+loads/current state or justify changing the 150 ms watchdog. Analysis is saved in
+`/home/rpp/neupan_failstop_ws/robustness/odom-baseline-20261102.json`.
 
-## 候选包验收和其他短时输入中断
+## Candidate Acceptance and Other Brief Input Interruptions
 
-基于 `3825710` 的候选包 597 个安装文件经哈希核验，Controller 与 Guard 的编译参数
-均指向候选 runtime 头文件。42 项候选包隔离验收中 41 项通过；另一项在 Navigator
-配置期间，服务端收到请求但 Fast DDS 报告响应发送超时，未进入故障注入且缺少求解器
-来源证据。两项 ACK 场景随后单独复测通过、来源验证通过，但不能由此宣称该偶发响应
-问题已解决。全套失败日志 `robustness/candidate-acceptance-all.log`，复测日志
-`robustness/candidate-ack-delay-rerun.log`。
+All 597 install files in the `3825710` candidate were hash-verified; Controller/Guard compile flags
+selected candidate runtime headers. 41/42 isolated acceptance cases passed; one reached Navigator
+configuration but Fast DDS timed out sending a received request's response, before injection and without solver
+provenance. Two ACK cases subsequently passed separately with provenance, without proving the intermittent response
+issue solved. Full failure log: `robustness/candidate-acceptance-all.log`; rerun log:
+`robustness/candidate-ack-delay-rerun.log`.
 
-进一步将新鲜数据短时缺失、TF 暂不可用、轮廓及 costmap 不同步纳入停速等待；除了
-定位状态使用原来的绝对故障期限，其余合格暂态等待上限 1 秒，交替故障不重新计时。
-明确 LOST、未知错误、跳变等仍按原故障处理。恢复前持续零速且等待新输入。真实定位
-监视器与模拟输入的 4 项隔离测试通过，包括短时轮廓缺失恢复和定位状态持续断流锁存。
-此项变更发生在上述候选构建之后，须重新构建候选才能包含。
+Brief fresh-data loss, unavailable TF, and footprint/costmap mismatch now enter zero-speed waits. Localization
+status keeps its original absolute fault deadline; other qualifying transients have at most 1 second without resetting for alternating faults.
+Explicit LOST, unknown errors, and jumps retain fault handling. Remain at zero until fresh inputs recover. Four isolated real-localization-monitor
+tests with simulated inputs passed, including brief missing-footprint recovery and persistent localization-status loss latching.
+This followed the candidate build above and requires rebuilding to include it.
 
-## 缩短轮廓同步恢复等待
+## Shorter Footprint Synchronization Recovery
 
-对于定位、TF 和其他输入都健康，仅轮廓确认暂时不一致的情况，恢复需要两次新 costmap
-观测、匹配的实时轮廓、零速尾迹排空和恢复后的新求解结果，不再机械等待冷启动的 3 秒。
-真实监视器的模拟输入回归中从恢复匹配到 READY 为约 1.00 秒；持续数据缺失、TF 异常
-或定位状态异常不会进入该快速路径。这个数字仅是隔离测试，现场仍需测量；频繁轮廓
-不同步仍可能引发停车，不能据此保证机器人实机完全没有顿挫。
+When localization, TF, and other inputs are healthy and only footprint confirmation briefly disagrees, recovery needs two new costmap
+observations, matching fresh footprint, drained zero-speed tails, and fresh solver results, rather than a fixed 3-second cold wait.
+Real-monitor simulated-input regressions reached READY about 1.00 second after matching resumed. Persistent missing data, TF faults,
+or localization faults cannot take this fast path. This isolated timing needs field measurement; frequent footprint
+mismatch may still stop motion, so it does not guarantee jerk-free hardware operation.
 
-## 避免短时有效状态导致停车
+## Avoid Stops During Briefly Valid Intermediate States
 
-针对现场连续运动要求，已有可信状态不再因为以下两种中间状态变化立即停止：
+For continuous on-site motion, previously trusted state no longer stops immediately on these intermediate changes:
 
-- 定位状态消息晚于正常间隔、但最后状态为 NORMAL 时，在原有 3 秒绝对故障期限内，
-  只要 TF、里程计、costmap 和机械臂轮廓仍通过各自的检查，继续输出 READY；状态原因
-  报告 `localization_status_delayed_using_last_normal`。新的 LOST 等明确异常立即生效。
-- costmap 已确认的凸轮廓完全包含当前新鲜的机械臂轮廓时，该较大轮廓仍保守有效，
-  不因边界变化进入 HOLD；状态原因报告 `using_conservative_costmap_footprint`。凸性、
-  自交、坐标变换、全部顶点和有限数值均作检查；无法确认包含时不使用这个快速路径。
+- If localization messages are delayed but last state was NORMAL, continue READY within the original 3-second absolute deadline
+  while TF, odometry, costmap, and arm footprint pass their individual checks; report
+  `localization_status_delayed_using_last_normal`. Explicit new LOST/errors act immediately.
+- A confirmed convex costmap footprint containing the complete fresh arm footprint remains conservative;
+  do not HOLD solely for boundary changes; report `using_conservative_costmap_footprint`. Validate convexity,
+  self-intersection, transforms, all vertices, and finite values; skip the fast path if containment cannot be confirmed.
 
-真实定位监视器和模拟数据的 6 项测试验证正常、短暂状态延迟、实际 LOST、新轮廓
-缩小和扩张/缺失情况。Controller/Guard/平滑器隔离链测试证实有效状态延迟期间连续
-非零输出；该测试的 Worker 和输入是模拟的，不证明实机运动体验。规划结果、扫描及
-里程计在原有新鲜期限内本来继续使用，过期后不得无限重发旧速度；尚需继续审查其余
-门控并进行更广的负载和延迟注入，不能承诺机器人绝不顿挫。
+Six real-localization-monitor/synthetic-data tests cover normal state, brief delays, actual LOST, shrinking footprints,
+expansion, and missing data. An isolated Controller/Guard/smoother chain confirmed continuous
+nonzero output during valid state delays using simulated Worker/inputs, not physical motion. Results, scans, and
+odometry already remain valid within existing freshness limits; expired velocities cannot be replayed indefinitely. Other gates and
+broader load/delay injection remain under review; no guarantee of completely jerk-free hardware is made.
 
-## Worker 心跳短间隙的连续输出
+## Continuous Output Across Brief Worker Heartbeat Gaps
 
-同一已授权 Worker 的健康心跳短暂延迟时，如果它仍持续提供身份匹配、序号递增、
-输入和求解时间均在原有效期内的新结果，Guard 与 Controller 可暂时用该证据维持运行。
-该过渡不超过 `worker_health_timeout + planner_source_timeout`，不能被重复旧结果、
-旧输入或旧授权续期；收到真实 Worker 故障、身份冲突或超过上限仍锁存。Guard 状态新增
-`worker_health_age_sec` 和 `worker_health_bridged_by_source`，可观测该过渡。
+If the same authorized Worker's health heartbeat is briefly delayed but matching, increasing results
+with fresh input/solve times continue, Guard/Controller can temporarily use that evidence to remain running.
+This lasts at most `worker_health_timeout + planner_source_timeout`; duplicates, old input,
+or grants cannot extend it. Real Worker faults, identity conflicts, or expiry still latch. Guard adds
+`worker_health_age_sec` and `worker_health_bridged_by_source` for observation.
 
-39 项授权单测、19 项 Controller 状态单测、真实 Guard 隔离测试，以及真实 NeuPAN
-Worker/Controller/Guard/平滑器隔离链测试通过；测试中暂停约 0.68 秒健康消息，
-新结果持续更新时最终输出连续为非零。这里不改变规划结果、扫描或里程计的新鲜期限，
-也不能证明实机一定无顿挫；新的代码尚未进入当前 UI7 运行包。
+39 authorization tests, 19 Controller state tests, isolated real-Guard tests, and a real NeuPAN
+Worker/Controller/Guard/smoother isolated chain passed. Approximately 0.68 seconds of missing health messages
+with fresh results retained continuous nonzero final output. Result, scan, and odometry freshness limits are unchanged;
+physical jerk-free motion is unproven and this code is not yet in the active UI7 bundle.
 
-## 小速度和原地转向
+## Small Velocities and In-Place Rotation
 
-发现通用命令稳定器对低于强转阈值的有效原地角速度会与零线速度一起清零。修复
-通用稳定器，使通过角速度死区的原地转向保留角速度。HW1 关闭额外的命令稳定器，
-并将 Nav2 平滑器死区设为零，避免同一小幅 NeuPAN 修正被重复吞掉；加减速、最大速度
-和正反向切换仍由原有机制约束。未移除求解器停止指令、障碍预测或路径偏离保护。
+The generic stabilizer cleared valid in-place angular velocities below the forced-turn threshold along with zero linear velocity. Fix
+the generic stabilizer to retain angular velocity above its angular deadband. HW1 disables the extra stabilizer
+and sets the Nav2 smoother deadband to zero, preventing repeated suppression of small NeuPAN corrections. Existing acceleration/deceleration, maximum velocity,
+and direction-switch constraints remain; solver stop commands, obstacle prediction, and deviation protection are retained.
 
-通用稳定器离线检查通过；真实 Nav2 平滑器在隔离 ROS 域使用 HW1 参数时，0.004 m/s
-线速度和 0.005 rad/s 角速度均能输出，不连接硬件。底盘在极小指令下能否平稳动作、
-是否出现方向抖动仍须现场验收；该配置尚未部署到当前 UI7。
+Generic stabilizer offline checks passed. The real Nav2 smoother using HW1 parameters in isolated ROS outputs
+0.004 m/s linear and 0.005 rad/s angular velocity without hardware. Smooth physical response to tiny commands
+and direction jitter require on-site acceptance; this configuration is not deployed to current UI7.
 
-## 启动服务响应延迟
+## Startup Service Response Delays
 
-对 42 项测试中出现的生命周期响应超时，检查确认请求已到达 Navigator，Fast DDS 在
-发送应答时报告 timeout。生产启动包含 `nav_lifecycle_ensure`：它使用持续存在的客户端
-读取实际 lifecycle 状态，再决定是否配置或激活。新增隔离测试使用真实 reconciler 和
-模拟服务端：配置操作已生效但应答延迟超过 3 秒时，reconciler 查询到 INACTIVE、继续
-激活，并且没有重复发送配置；测试通过。
+Investigation of the lifecycle timeout in the 42-case suite confirmed Navigator received the request and Fast DDS
+timed out sending its response. Production startup includes `nav_lifecycle_ensure`, whose persistent client
+queries actual lifecycle state before configuring/activating. A new isolated real-reconciler/mock-server test
+delayed configuration replies over 3 seconds after application; the reconciler observed INACTIVE, proceeded to
+activation, and did not repeat configuration. It passed.
 
-这证明已有状态对账能处理该注入场景，不证明 Fast DDS 偶发丢响应的底层原因已消失，
-也不证明所有服务及 Action 响应都能恢复；先前全套 41/42 的失败记录保留。
+This establishes reconciliation for the injected case, not resolution of intermittent Fast DDS response loss,
+nor recovery of every service/Action response. Retain the earlier 41/42 failure record.
 
-## HW1 控制策略连续性专项测试
+## Dedicated HW1 Control Continuity Tests
 
-原通用链路夹具默认关闭障碍速度策略和自动换向，因此过去的连续输出结果不能代表
-HW1 完整逻辑。新增专项场景启用 HW1 的障碍策略、NeuPAN 绕障开关、自动换向及禁用
-额外稳定器，使用真实 Worker/求解器、Controller、平滑器、Guard 和模拟空旷扫描。
-10 秒观察内 475 个最终速度采样均非零；没有启动硬件，模拟静止里程计与禁用动态机械臂
-轮廓使其仅验证空旷测试输入下输出连续，不能代替复杂障碍、真实轮廓及运动验收。
+Generic chain fixtures disabled obstacle speed policies and automatic direction changes, so previous continuity results did not represent
+full HW1 logic. New dedicated cases enable HW1 obstacle policy, NeuPAN bypass, automatic direction switching, and disable
+the extra stabilizer, using real Worker/solver, Controller, smoother, Guard, and synthetic open scans.
+All 475 final velocity samples over 10 seconds were nonzero without hardware. Synthetic stationary odometry and disabled dynamic-arm
+footprints limit this to open-input continuity; it does not replace complex-obstacle, real-footprint, or motion acceptance.
 
-## 同任务路径更新连续交接
+## Continuous Handover of Same-Task Path Updates
 
-同一任务的路径修订可在旧来源的原始新鲜期限、健康和授权均仍有效时继续旧命令。
-新路线结果必须具有相同任务和 Worker 身份及递增的请求、扫描和求解序号；独立构建的
-Nav2 平滑器报告其实际接收的输入及对应输出，Guard 验证后才交给新授权。相同或不同
-新目标均可交接；旧版平滑器缺少确认时采用原有零速屏障。取消、明确故障和来源过期
-不能续用旧结果。
+Same-task revisions may continue old commands while original source freshness, health, and authorization remain valid.
+New-route results must retain task/Worker identity with increasing request, scan, and solve sequences. The independently built
+Nav2 smoother reports actual input/output; Guard validates them before adopting new authority. Same or different
+new endpoints can hand over. Without acknowledgement from an old smoother, retain the zero-speed barrier. Cancellation, explicit faults, and expired
+sources cannot reuse old results.
 
-隔离测试中 44 项来源授权、19 项执行状态、20 项真实 Guard 场景通过；真实
-Controller/平滑器/Guard 搭配模拟 Worker 的 4 项路径交接场景通过，真实 NeuPAN
-求解器的 3 项路径交接及恢复场景通过。曾误用旧 Controller 可执行文件与新库混搭导致
-配置时崩溃，换用一致的 Controller 后上述求解器测试通过；该错误表明发布包必须固定
-整个二进制组合，不能仅更新单个库。所有测试不接机器人；尚需完成新候选包验收。
+Isolated tests passed: 44 source authorization cases, 19 execution-state cases, 20 real-Guard scenarios; four real
+Controller/smoother/Guard handover cases with simulated Worker; three actual NeuPAN
+solver handover/recovery cases. Mixing an old Controller executable with a new library initially crashed
+configuration; coherent binaries passed. This demonstrates releases must fix complete binary sets,
+not update individual libraries. All tests were robot-disconnected; candidate acceptance remains pending.
 
-## 路径更新服务短暂不可用
+## Brief Path Update Service Unavailability
 
-更新请求携带同一任务内单调递增的序号，Controller 只接收当前任务的新序号。
-Navigator 在更新服务短暂不可用、应答超时或被拒绝时保留当前 FollowPath 执行并按
-既有节奏重试，不再因此撤销整个任务；迟到的较旧请求不能覆盖较新路径。
+Update requests carry monotonically increasing same-task sequences; Controller accepts only newer requests for the current task.
+Navigator preserves current FollowPath during brief service unavailability, response timeout, or rejection, retrying
+at the existing cadence rather than revoking the entire task; late older requests cannot overwrite newer paths.
 
-真实 Navigator、Controller、NeuPAN 求解器和隔离 Guard 测试验证服务不可用时
-保持同一任务并持续运动输出，以及重复、较旧、错误任务和目标的更新被拒绝；未注入
-服务端已接受但应答延迟后恢复的完整传输故障。首次运行服务缺失场景时，Navigator
-配置服务应答发送超时，重跑后通过，原始日志保留。
+Real Navigator/Controller/NeuPAN and isolated Guard verified same-task continuity while service was unavailable
+and rejection of duplicate, older, wrong-task, and wrong-goal updates. Full transport failure after server acceptance,
+delayed response, and recovery was not injected. The first service-missing run hit a Navigator
+configuration response-send timeout; rerun passed and original logs remain.
 
-候选 v5 的全套验收 43 项中 42 项通过，另一次 FollowPath 动作应答超时导致初始任务
-结束，没有进入故障注入；终止后 5 秒未观察到迟到运动。该次同时缺少实际求解来源，
-未算通过。此现象和 Navigator lifecycle 应答发送超时仍未找到 DDS 层根因，不能仅因
-单次复测通过而认为已解决。v5 不包含本节路径更新重试，必须重新构建验收。
+Candidate v5 passed 42/43 cases; a FollowPath response timeout ended the initial task in another case
+before injection, with no late motion observed for 5 seconds after termination. Missing actual solver provenance also
+prevented counting it as passed. Neither this DDS issue nor lifecycle response-send timeouts has an established root cause;
+one successful rerun does not prove resolution. v5 lacks this update retry and must be rebuilt/reaccepted.
 
-## v6 隔离验收与现场检查
+## v6 Isolated Acceptance and On-Site Checks
 
-候选 v6 源码为 353f672，633 个安装文件已核验；路径更新专项首次 3/4，失败项
-在注入前遇到 FollowPath 应答超时；重跑 4/4，求解器来源核验通过。全套 43 项中
-42 项通过，另一项在 Navigator 配置阶段发生 Fast DDS 服务端应答发送超时，没有进入
-待测场景；该项也缺少求解器来源，不能视为通过。真实求解器、模拟传感器的 30 秒
-观察中 1499 个最终速度采样均非零。两种启动应答异常的根因仍不清楚，重跑通过
-也不改变这一事实。
+v6 source: 353f672; 633 install files verified. Dedicated path updates initially passed 3/4, with pre-injection
+FollowPath response timeout; rerun passed 4/4 with solver provenance. The full suite passed
+42/43; Fast DDS response-send timeout during Navigator configuration prevented the remaining scenario
+and solver provenance, so it is not a pass. A 30-second real-solver/synthetic-sensor observation
+saw all 1499 final velocity samples nonzero. Root causes of both startup response issues remain unknown;
+successful reruns do not change that.
 
-未切换当前 UI7 包，也未进行实机验收。现场验收应由操作人员控制场地及急停，
-先核对包身份与机器人状态，再记录完整控制、传感器和状态话题，覆盖直线、转弯、
-路径更新、短时可恢复输入间隙、目标取消和明确故障；分别检查速度连续性、定位与
-机械臂真实轮廓、停车响应及恢复。任何异常保留录包、日志和版本，先分析再调整。
-这些检查是待办，不是已完成的结果。
+UI7 has not switched and physical acceptance is incomplete. Operators must control the site/emergency stop,
+verify bundle identity/robot state, and record the full control, sensor, and status chain across straight motion, turns,
+path updates, brief recoverable input gaps, cancellation, and explicit faults. Separately inspect velocity continuity, localization,
+actual arm footprint, stopping, and recovery; preserve bags/logs/versions for anomalies and analyze before adjustment.
+These checks are pending, not completed results.
 
-Navigator 专项单独复测 3 项中 2 项通过，另 1 项再次在配置阶段等待生命周期应答
-超时，未进入场景；日志为 robustness/candidate-v6-navigator-rerun.log。
+A separate Navigator rerun passed 2/3; the other configuration lifecycle-response wait
+timed out again before its scenario. Log: robustness/candidate-v6-navigator-rerun.log.
 
-## FollowPath 接受应答的短暂延迟
+## Brief Delays in FollowPath Acceptance Responses
 
-原实现将客户端等待和 Controller 等待所有者的窗口均限制在约 1 秒。服务器已经接受
-任务但应答稍晚时，客户端可能将仍在运行的任务判为失败并锁存。现在 FollowPath 节点
-继续等待同一个未决结果；默认允许 30 秒，Controller 等待首个所有者确认允许 35 秒，
-与原有 40 秒首个来源期限协调。该较长等待仅用于目标应答，取消和其他服务仍使用原
-超时。等待期间没有所有者确认，不产生运动授权；取消时仍撤销，撤销服务不可用时
-未确认的旧任务不能取得授权。超过等待期限或明确故障仍按现有故障流程处理。
-可通过 Navigator 节点参数 neupan_follow_path_ack_timeout_ms 调整，允许 1–34000 ms。
+Previously client waiting and Controller owner-confirmation windows were both about 1 second. When the server accepted
+a task but replied late, clients could falsely fail/latch an active task. FollowPath now
+continues waiting for the same pending result, default 30 seconds; initial owner confirmation allows 35 seconds,
+coordinated with the existing 40-second first-source deadline. Only goal-response waiting is extended; cancellation/services retain original
+timeouts. No owner confirmation means no motion grant while waiting. Cancellation still revokes; if revocation service is unavailable,
+the unconfirmed old task cannot gain authority. Expiry or explicit faults retain existing failure handling.
+Navigator parameter neupan_follow_path_ack_timeout_ms allows adjustment from 1–34000 ms.
 
-隔离真实求解链中，将已接受的 FollowPath 应答延迟约 2 秒，同一目标在应答到达后
-继续运行；应答之前无非零输出。3 项延迟应答测试和 6 项取消、所有者缺失/过期场景
-通过。另将已接受的路径更新应答延迟约 0.85 秒，延迟期间 43 个最终速度采样均非零。
-这些是软件注入，不证明所有 DDS 故障都可恢复。
+In an isolated real-solver chain, delaying an accepted FollowPath response about 2 seconds kept the same goal
+running after acknowledgement, with no nonzero output beforehand. Three delayed-response and six cancellation/missing-or-expired-owner cases
+passed. Delaying an accepted path-update response about 0.85 seconds retained all 43 nonzero final samples.
+These software injections do not establish recovery from every DDS failure.
 
-验收夹具在生命周期转换应答超时时查询实际状态，只有状态已达到目标才继续，不重复
-转换；记录 response_timeout 和 reconciled_without_response。严格诊断场景仍直接统计
-原始应答失败。生产生命周期对账器已有独立延迟应答集成测试；Fast DDS 应答丢失的
-底层原因尚未确定，不能由重试或状态对账推断已修复。
+On lifecycle-response timeout, acceptance fixtures query actual state and continue only if it reached the target, without repeating
+transitions; record response_timeout/reconciled_without_response. Strict diagnostic scenarios still count
+raw reply failures. Production lifecycle reconciliation has independent delayed-reply integration coverage; underlying Fast DDS response loss
+remains unexplained, and retries/reconciliation do not prove it fixed.
 
-## v7 候选包隔离验收
+## v7 Candidate Isolated Acceptance
 
-v7 基于 eb02d0a，633 个安装文件和发布包内清单已校验；兼容性预检通过。真实
-NeuPAN 求解器的完整隔离验收 44/44 通过，44 个场景的求解器来源均核验通过。
-30 秒连续观察的 1499 个最终速度采样均非零。一次 Navigator 配置应答实际丢失，
-测试对账查到 INACTIVE 后继续，记录在该场景的 lifecycle-client-events.json；没有
-把应答丢失记作 DDS 底层已修复。
+v7 is based on eb02d0a; 633 install files and bundle inventories verified; compatibility preflight passed. The actual
+NeuPAN solver passed all 44 isolated acceptance scenarios, each with verified solver origins.
+All 1499 final velocity samples during 30 seconds were nonzero. One Navigator configuration reply was actually lost;
+state reconciliation found INACTIVE and continued, recording lifecycle-client-events.json rather than
+claiming the underlying DDS issue resolved.
 
-路径更新 5/5，以及求解器 BT 恢复、自动准入、实际参数核验、诊断隔离、底盘无响应
-和求解器恢复专项通过，来源核验均通过。托管恢复专项首次 1/2：测试启动新组件后
-误用了旧 Controller 的缓存 armed 状态，新组件拒绝了过早发送的目标。夹具修正为只
-接受新进程身份、启动后收到的 armed 状态；重跑 2/2，来源核验通过。完整日志位于
-/home/rpp/neupan_failstop_ws/robustness/candidate-v7-*.log；此后仅测试夹具及文档
-发生变化，候选包内生产代码与 eb02d0a 一致。
+Path updates passed 5/5; solver BT recovery, auto-admission, effective parameters, diagnostic isolation, chassis nonresponse,
+and solver recovery checks passed with provenance. Managed recovery initially passed 1/2: after starting new components,
+the fixture reused cached armed state from the old Controller and sent a premature goal, correctly rejected. The fixture now
+accepts only poststartup armed status with new process identity; rerun passed 2/2 with provenance. Complete logs:
+/home/rpp/neupan_failstop_ws/robustness/candidate-v7-*.log. Only fixtures/docs changed afterward;
+production bundle code still matches eb02d0a.
 
-仅完成隔离软件验收，未连接底盘或切换在役 UI7。实机检查项目见上节；复杂环境、
-底盘响应和 DDS 网络状况仍需现场测量。
+Only isolated software acceptance is complete; no chassis connection or active UI7 switch. Physical checks are above; complex environments,
+chassis response, and DDS networking require field measurements.
 
-补充核对：v7 完整验收的 44 份运行记录均实际加载候选包内平滑器核心库，路径和
-SHA-256 与清单一致。使用真实 v7 NeuPAN Worker/求解器、Controller、Guard 和
-平滑器，模拟定位健康消息的有效延迟及 HOLD 后恢复，两项均通过；定位监视器本身
-另有真实节点测试，此两项不是实机传感器或完整定位监视器端到端测试。
+Additional verification: All 44 v7 acceptance records loaded the candidate's actual smoother core library with paths and
+SHA-256 matching the manifest. Real v7 NeuPAN Worker/solver, Controller, Guard, and
+smoother passed simulated valid localization-health delays and post-HOLD recovery. The actual localization monitor
+has separate node tests; these two are neither physical-sensor nor full-monitor end-to-end tests.
 
-补充 HW1 配置：真实求解器启用 HW1 障碍策略和自动换向，模拟空旷通道中 476 个
-最终速度采样均非零。另在同任务路径交接时向真实求解器注入前方 1.5 米的模拟障碍，
-新路线收到障碍扫描后的交接及短暂观察中 42 个最终速度采样均非零。后者使用
-BUILD_TESTING 开启的路径更新适配器、v7 Worker 和 Guard；障碍距离、静止里程计和
-观察时间均为有限模拟条件，不能当作实际避障性能或现场安全结论。
+Additional HW1 configuration: With real solver HW1 obstacle policy/auto-direction, all 476 final samples in a simulated
+open passage were nonzero. A same-task handover injecting a synthetic obstacle 1.5 m ahead into the actual solver
+kept all 42 final velocity samples nonzero after the new route received the scan. This used
+a BUILD_TESTING path-update adapter, v7 Worker, and Guard. Obstacle distance, stationary odometry, and observation
+duration were limited simulations, not real avoidance-performance or field-safety evidence.
 
-平滑确认延迟专项使用真实 v7 Guard、模拟速度与确认消息：确认晚到期间沿用仍有效的
-交接状态且保持非零，确认到达后再提交；缺少确认不会提前提交。该专项模拟了平滑器
-确认延迟，真实平滑器正常交接另由完整链测试覆盖。
+Delayed smoother acknowledgement used real v7 Guard with simulated velocities/ACKs: valid handover
+state retained nonzero output until acknowledgement and committed only afterward; missing ACKs could not commit early. This simulates smoother
+ACK delay; full-chain tests separately cover normal real-smoother handover.

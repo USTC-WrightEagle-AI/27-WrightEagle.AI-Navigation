@@ -12,7 +12,7 @@ single_instance_or_exit() {
 
     exec 9>"$lock_file"
     if ! flock -n 9; then
-        echo "${name} 已在运行，忽略重复启动。"
+        echo "${name} is already running; ignoring duplicate launch."
         exit 0
     fi
 }

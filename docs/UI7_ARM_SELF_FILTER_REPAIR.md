@@ -1,63 +1,63 @@
-# 机械臂自体回波修复记录
+# Arm Self-Echo Repair Record
 
-目标是在不连接底盘、不执行实机运动的条件下完成姿态一致性、传感器时间对齐、
-三维过滤及连续性验证。当前 UI7 仍指向 v7，开发构建未部署。
+Objective: Validate pose consistency, sensor-time alignment,
+3D filtering, and continuity without chassis connection or physical motion. UI7 still uses v7; development builds are not deployed.
 
-## 阶段一：姿态和缓存
+## Phase One: Pose and Cache
 
-缓存验证改为比较全部部件 TF，包括臂关节未变化时的夹具部件变换；平移或旋转
-超过阈值重新投影，稳定 TF 复用缓存。单次 TF 短缺仅在原几何与现有臂关节相容、
-并且最近一次成功验证仍在有效期内时沿用；持续过期或姿态不相容时不再用旧几何
-过滤，并发布降级/故障原因。关节状态要求 1–7 号各一次、有限值、非过期且时间
-递增，重复或陈旧消息不能延长有效期。采样时钟倒退后允许重新建立时间序列。
+Cache validation compares TF for every part, including gripper transforms when arm joints are unchanged. Translation/rotation
+above thresholds triggers reprojection; stable TF reuses caches. A single missing TF may reuse geometry only when compatible with current joints
+and the last successful validation remains fresh. Persistent expiry/incompatible poses stop old-geometry filtering
+and publish degradation/fault reasons. Joint states require joints 1–7 exactly once, finite values, fresh increasing timestamps;
+duplicates/stale messages cannot extend validity. Time sequences may restart after a sampling-clock rollback.
 
-隔离 ROS 域 197 启动真实轮廓节点，模拟 36 个部件 TF 和双臂关节：夹具独立运动
-更新投影；短时 TF 缺失持续输出，持续过期后不再发布旧几何；恢复后继续输出；
-不断发送过期关节时间戳和重复关节名均不能延长有效期，恢复新鲜消息可恢复。
-另有 TF 位姿比较单测。TF 丢失、重算和过滤性能仍需与整个真实求解链联合验证。
+An isolated ROS Domain 197 ran the actual footprint node with 36 simulated part TFs and dual-arm joints: independent gripper motion
+updated projection; brief TF loss retained output; persistent expiry stopped old geometry; recovery resumed output.
+Repeated stale joint timestamps or duplicate names could not extend validity; fresh messages restored operation.
+TF pose comparison also has unit coverage. TF loss/recomputation/filter performance still need joint validation with the full real solver chain.
 
-只读采样：前雷达 /lidar/pointcloud 有 float64 逐点 timestamp，样本值为绝对纳秒；
-后雷达 /scan 样本有 2400 束、约 28.34 微秒 time_increment、约 68 毫秒扫描时间。
-当前双臂关节采样年龄分别不超过约 4.4 ms / 84.3 ms；这只是一次抽样，不是上限。
+Read-only sampling: Front `/lidar/pointcloud` has float64 per-point timestamps sampled as absolute nanoseconds;
+rear `/scan` has 2400 beams, approximately 28.34 microseconds time_increment and 68 ms scan time.
+Sampled arm-state ages were at most approximately 4.4 ms / 84.3 ms; these are one-off samples, not upper bounds.
 
-## 未完成
+## Incomplete Work
 
-扫描时刻 TF 插值、前三维点云与后雷达截面过滤、带标注回放及连续性负载验证尚未
-实现。不能把阶段一称为整套修复完成，也不能根据开发构建切换 UI7。
+Scan-time TF interpolation, front 3D/rear cross-section filtering, labeled replay, and continuity/load validation remain
+unimplemented. Phase one is not full repair completion and does not justify switching UI7.
 
-## 三维查询和时间分组的独立基础
+## Independent Foundations for 3D Queries and Time Grouping
 
-增加独立的三角网格表面接近查询和传感器时间分组组件；二维坐标相同、高度不同的
-测试点可区分，前雷达绝对纳秒时间和后雷达逐束时间计算、异常输入检查有单测。
-查询当前只判断距离网格表面是否在容差内，**不判断封闭体内部**，也尚未用于实际
-扫描；不能作为完整过滤器或证明无漏滤。
+Added independent triangle-mesh surface-proximity queries and sensor-time grouping. Tests distinguish points sharing XY
+but differing in height, front absolute-nanosecond/rear per-beam times, and invalid inputs.
+Queries currently check surface distance within tolerance only, **not closed-volume containment**, and do not process actual
+scans yet; they are neither a complete filter nor proof of no missed echoes.
 
-离线使用 36 个真实部件网格、每帧 20000 个合成点测试，构建索引约 4.63 秒，
-三帧查询平均约 5.36 ms/帧。该结果不含 TF 查询、时间分组、ROS 序列化、实际点云
-分布和真实导航负载，不能当作端到端时延上界。过滤链、历史姿态插值、降级处理、
-标注回放和实际求解链连续性验证仍待完成。
+Offline tests used 36 real meshes and 20000 synthetic points/frame: index construction about 4.63 seconds,
+three-frame query mean about 5.36 ms/frame. Excluded are TF lookup, time grouping, ROS serialization, real point-cloud
+distribution, and navigation load; this is not an end-to-end latency bound. Filtering, historical pose interpolation, degradation,
+labeled replay, and real-solver continuity validation remain incomplete.
 
-## 三维影子链与离线初测
+## 3D Shadow Pipeline and Initial Offline Tests
 
-新增独立影子节点，只订阅原始前点云和后扫描，按各自逐点/逐束时间分组查询 TF；
-仅发布 /r1_self_filter_3d_shadow/*，没有接入 UI7。闭合网格使用表面距离和内部
-判断；对不闭合网格仅判断表面接近，状态明确列出部件，不能声称内部判断完整。
-对零面积退化三角形进行拓扑核验时剔除后，实际模型中 17/36 部件通过严格闭合
-检查，其余 19 个仍有洞或非流形连接。例如左臂 link5 的边界跨约 0.168 m，不能
-简单自动封洞后就声称模型与实物一致。
+Added an independent shadow node subscribing only to raw front clouds/rear scans, grouping TF queries by point/beam time;
+it publishes only `/r1_self_filter_3d_shadow/*` and is not integrated with UI7. Closed meshes use surface proximity plus containment;
+open meshes use surface proximity only, with parts explicitly listed rather than claiming complete containment.
+After excluding zero-area triangles during topology checks, 17/36 actual model parts passed strict closure;
+the other 19 retain holes/nonmanifold connections. Left-arm link5 has a boundary spanning about 0.168 m;
+automatic hole filling cannot establish agreement with hardware.
 
-短时 TF 不可用时，只有在相邻历史姿态变化受限且时间差有界时才尝试上一次姿态，
-并标记降级；也可在已有输入仍处于原始有效期内复用最后已过滤帧，**保留原始
-时间戳**，不得借重发延长其寿命。明显运动、历史不足和超期不能伪称新鲜 TF。
-合成测试覆盖历史而非最新姿态、不同高度的近邻点、短暂 TF 缺失、超期及恢复。
+During brief TF loss, reuse the previous pose only with bounded adjacent-pose motion and time gap,
+marking degradation. The last filtered frame may also be reused within its original input validity, **preserving original
+timestamps** rather than extending lifetime by retransmission. Significant motion, insufficient history, and expiry cannot be presented as fresh TF.
+Synthetic tests cover historical rather than latest poses, neighboring heights, brief TF loss, expiry, and recovery.
 
-只读录制约 8.6 秒当前传感器与 TF，隔离域回放接真实点云转扫描和融合：前点云
-76/76 帧完成，后扫描 127/128 帧完成（第一帧历史 TF 未建立），融合稳定观察
-72 帧最大接收间隔约 130 ms，无内部队列丢帧；这些结果没有真实点标签。真实
-NeuPAN 求解器接影子过滤及融合、模拟传感器时，160 ms 单部件 TF 间隙前后
-58 个最终速度采样均非零。36 个模型各选取表面点、沿法线 ±5 mm 的 7176 个
-合成样本均被识别；随机 20000 点三帧的纯几何平均约 5.36 ms/帧。所有这些均是
-有限测试，不证明实机误删/漏滤率或复杂运动下的实时性。
+An approximately 8.6-second read-only sensor/TF recording was replayed in isolation through actual point-cloud conversion/fusion: front cloud
+76/76 frames, rear scans 127/128 (initial historical TF unavailable). Stable fusion observed
+72 frames with maximum receive gap around 130 ms and no internal queue drops; real points were unlabeled. With the actual
+NeuPAN solver connected to shadow filtering/fusion and synthetic sensors, all 58 final velocity samples around a 160 ms single-part TF gap
+were nonzero. All 7176 synthetic samples from surfaces and ±5 mm along normals across 36 meshes
+were identified; pure geometry on three random 20000-point frames averaged about 5.36 ms/frame. These limited tests
+do not establish physical false-removal/missed-filter rates or real-time performance under complex motion.
 
-尚未完成：非闭合部件深层点处理与模型覆盖策略、带标注的误删/漏滤对照、时间
-精度与负载压力测试、正式导航链集成及全面回归。影子节点不用于控制，不应切换 UI7。
+Still incomplete: Deep-point handling/model coverage for open parts, labeled false-removal/missed-filter comparisons, timing
+accuracy/load stress, production-chain integration, and full regression. The shadow node is not for control; do not switch UI7.

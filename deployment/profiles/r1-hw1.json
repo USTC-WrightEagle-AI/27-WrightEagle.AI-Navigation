@@ -9,7 +9,7 @@
   "python": "/home/rpp/venvs/neupan_ros_humble/bin/python",
   "python_environment": "/home/rpp/venvs/neupan_ros_humble",
   "ui_config": "/home/rpp/rpp_tools/starterbutton/.starterButton/config/config.json",
-  "ui_button": "7.双雷达NeuPAN导航",
+  "ui_button": "7.Dual-Lidar NeuPAN Navigation",
   "navigation_packages": ["navigation_2d", "navigation_neupan_bridge", "nav2_controller", "r1_collision_guard", "r1_neupan_integration", "r1_lidar_preprocess", "r1_description", "robot_bringup"],
   "assets": {
     "maps": "/home/rpp/rpp_data/map_high_sampling",

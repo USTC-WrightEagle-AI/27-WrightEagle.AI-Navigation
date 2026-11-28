@@ -3,9 +3,9 @@
   "captured_at": "2026-10-09T12:23:27.371854",
   "base_commit": "29200aa0aceacf1d722795f73b8d3577d0529fdc",
   "button": {
-    "name": "7.双雷达NeuPAN导航",
+    "name": "7.Dual-Lidar NeuPAN Navigation",
     "type": "QToolButton",
-    "Introduction": "启动双雷达 NeuPAN 高采样导航与 RViz；融合左前 Livox 和右后 2D 雷达。",
+    "Introduction": "Start dual-lidar NeuPAN high-sampling navigation and RViz; fuse front-left Livox and rear-right 2D lidar.",
     "bash_url": "~/rpp_tools/starterbutton/.bin/start_navigation_high_sampling_neupan.sh",
     "background_url": "navigation.png",
     "Additional_environment_variables": "RPP_NEUPAN_SCAN_SOURCE=dual RPP_NEUPAN_USE_MESH_SELF_FILTER=true",
@@ -958,7 +958,7 @@
       "source_path": "/home/rpp/rpp_ws/src/application/neupan_migration/neupan_ros2/README.md"
     },
     {
-      "repository_path": "packages/neupan_ros2/README_cn.md",
+      "repository_path": "packages/neupan_ros2/readme_zh.md",
       "sha256": "541e2f074e345674c8f593238ca46d1fe0e1f3e57ae28a6aea062bc068f03cf7",
       "source_path": "/home/rpp/rpp_ws/src/application/neupan_migration/neupan_ros2/README_cn.md"
     },

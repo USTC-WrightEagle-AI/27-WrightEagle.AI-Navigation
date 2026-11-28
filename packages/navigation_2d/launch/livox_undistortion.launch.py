@@ -17,7 +17,7 @@ def generate_launch_description():
                     ("/livox/imu", "/imu/imu_data"),
                     ("/livox/lidar_undistort", "/lidar/pointcloud_undistort"),
                 ],
-                arguments=["--ros-args", "--log-level", "WARN"],  # 终端仅仅输出WARN调试日志
+                arguments=["--ros-args", "--log-level", "WARN"],  # Show only WARN-level and higher logs in the terminal
             ),
         ]
     )

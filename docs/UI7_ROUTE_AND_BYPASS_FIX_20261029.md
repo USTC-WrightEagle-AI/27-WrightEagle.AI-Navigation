@@ -1,69 +1,69 @@
-# UI7 路径连续性与绕障恢复修复
+# UI7 Path Continuity and Bypass Recovery Fixes
 
-## 适用范围与现场结论
+## Scope and On-Site Conclusions
 
-适用分支：`codex/navigation-environment-snapshots`。修改范围为 Nav2 Controller
-接入、UI7 BT、Worker 通信与 NeuPAN 绕障；未修改 CogNav、UI8、底盘驱动、机械臂驱动。
+Branch: `codex/navigation-environment-snapshots`. Changes cover Nav2 Controller
+integration, UI7 BT, Worker communication, and NeuPAN bypass; CogNav, UI8, chassis/arm drivers are unchanged.
 
-此前现场已观察到机器人能够移动，但速度低、运动间断，随后再次停止。
-停车采样中定位 READY、Worker RUNNING、最终 Guard 已放行，NeuPAN 持续返回
-`stop=true / bypass_valid=false / bypass_phase=final`，距目标约 1.01 m。
-原路径同时报告 route_clear。该现象不能直接解释为最终 collision check 过于保守。
+Earlier field observations showed movement at low speed with interruptions, followed by another stop.
+Stop sampling showed localization READY, Worker RUNNING, and Guard permission, while NeuPAN kept returning
+`stop=true / bypass_valid=false / bypass_phase=final` about 1.01 m from the goal.
+The original route also reported route_clear; this does not directly implicate an overly conservative final collision check.
 
-本次修复未调整速度上限、避障距离或故障超时阈值。**独立构建、数据检查和隔离测试
-不等于实机验收通过；最终路径质量、速度、通行能力和停车距离仍须现场验证。**
+This fix changes no speed limits, avoidance distances, or fault timeouts. **Independent builds, data checks, and isolated tests
+do not establish physical acceptance; path quality, speed, traversability, and stopping distances require field validation.**
 
-## 行为变化
+## Behavior Changes
 
-1. 同一已接收导航请求的路径重规划通过绑定当前 FollowPath 身份的
-   `/update_follow_path` 接口更新，不再每秒结束执行并重新授权。时间戳变化不会
-   单独触发更新。实际路径变化继续通过原有路径筛选、版本更新和 Guard 握手。
-2. Controller 的控制循环应用更新；服务回调只校验身份、终点和几何并排入最新路径。
-   队列在执行结束时清除。更新保留 goal checker 状态，取消/故障/真正的新目标仍
-   按既有流程停车并结束身份。服务接收回执不等于运动许可。
-3. 原路径持续畅通至少 0.6 s，机器人距路径不超过 0.15 m、朝向误差不超过
-   0.35 rad、路径匹配无歧义且参考轨迹通过现有几何净空检查时，退出绕障。
-4. 机器人仍在路径侧方时，只在旋转、平移、再次对齐的连接轨迹通过机器人多边形
-   扫掠检查后，选取路径前方接回点。不能以终点直连代替全局路径跟踪。
-5. `final` 阶段先朝向位置目标，允许安全的原地转向按朝向改善量通过进展检查。
-   各候选报告求解异常、净空、首步运动量、进展量和具体拒绝原因。
-6. 连续无有效候选 0.8 s 后允许重建引导，最多两次；继续无解则报告
-   `bypass_recovery_exhausted`。等待不再误报 CLEAR，现有进度检查器按有界不可行
-   流程退出，上层 BT 最多执行原来允许的一次重规划重试。致命故障不自动恢复。
+1. Replanning within one accepted navigation request uses
+   `/update_follow_path` bound to the current FollowPath identity, avoiding termination/reauthorization every second. Timestamp changes alone
+   do not update paths. Actual changes still use filtering, revisions, and Guard handshakes.
+2. Controller applies updates in its control loop; service callbacks validate identity, endpoint, and geometry and enqueue the latest path.
+   Execution completion clears the queue. Updates retain goal-checker state; cancellation, faults, and genuinely new goals
+   still stop and terminate identity. Service acknowledgement is not motion permission.
+3. Exit bypass after at least 0.6 s of clear original route, robot distance at most 0.15 m, heading error at most
+   0.35 rad, unambiguous route matching, and passing existing reference-trajectory clearance checks.
+4. While beside the route, select a forward rejoin point only after the rotate–translate–realign connector passes robot-polygon
+   swept checks. Direct endpoint connections cannot replace global-route following.
+5. In `final`, face the position target first; safe in-place rotation can satisfy progress through heading improvement.
+   Candidates report solver exceptions, clearance, first-step motion, progress, and specific rejection reasons.
+6. After 0.8 s without valid candidates, rebuild the guide at most twice; persistent failure reports
+   `bypass_recovery_exhausted`. Waiting no longer falsely reports CLEAR; existing progress checking exits through bounded infeasibility,
+   and the upper BT retains at most its original single replanning retry. Fatal faults do not recover automatically.
 
-## 接口与协作约束
+## Interfaces and Collaboration Constraints
 
-`UpdatePath` 为新增的可选接口。请求包含服务端启动身份、已接收的 FollowPath UUID
-和新路径；终点变化必须使用新 FollowPath。接口不创建任务、不 arm、不清除故障。
-使用者必须继续持有当前 action，履行 owner 续租及取消义务。
+`UpdatePath` is optional and new. Requests include server boot identity, accepted FollowPath UUID,
+and new path; changed endpoints require a new FollowPath. It creates no tasks, arms nothing, and clears no faults.
+Clients must retain the current Action and fulfill owner renewal/cancellation obligations.
 
-CogNav 当前代码未修改，原有直接 FollowPath 方式仍保留新 UUID 的抢占语义。
-CogNav 接入应遵循 `COGNAV_NAVIGATION_HANDOFF_20261029.md` 和
-`packages/navigation_neupan_bridge/EXECUTION_OWNERSHIP.md`，不得自行发布伪造的
-Worker 结果、执行上下文或 Guard 授权。不得混用新旧 runtime、Controller 和 BT 插件。
+CogNav is unchanged; direct FollowPath retains new-UUID preemption semantics.
+CogNav integration follows `COGNAV_NAVIGATION_HANDOFF_20261029.md` and
+`packages/navigation_neupan_bridge/EXECUTION_OWNERSHIP.md`; never fabricate/publish
+Worker results, execution contexts, or Guard grants. Do not mix old/new runtime, Controller, or BT plugins.
 
-UI7 BT 使用与已接受路径配对的 parent pose/poses 区分更新；内容及 header 完全相同
-的重复请求无法仅靠这些端口区分。要求独立执行时，需先取消并等待结束，或使用新的
-带时间戳父请求。取消后重发始终建立新执行。
+UI7 BT distinguishes updates using parent pose/poses paired with accepted paths; requests with identical content and headers
+cannot be distinguished through those ports alone. For independent execution, cancel and await completion or use a new
+timestamped parent request. Resubmission after cancellation always starts new execution.
 
-## 最小现场验收
+## Minimum On-Site Acceptance
 
-先在空旷短路径检查周期性顿挫是否消失，再检查单障碍绕行和接回原路径；最后检查
-真实受阻、取消和新目标。比较最终速度零值占比、路径更新前后执行 UUID、候选拒绝
-原因、路径版本和求解时延。现场人员控制急停；维护程序不主动发送导航目标。
+First check periodic jerking on short open paths, then single-obstacle bypass/rejoining, followed by
+real blockage, cancellation, and new goals. Compare final zero-velocity fraction, execution UUIDs across updates, candidate rejection
+reasons, path revisions, and solve times. On-site personnel control emergency stops; maintenance tools send no goals automatically.
 
-## 本次验证与部署记录
+## Validation and Deployment Record
 
-- 构建源码：`1a2be6b5ea129b04c4b06061cb2e658fb68e5d0a`；8 个包独立构建，
-  `BUILD_TESTING=OFF`，UI7 使用发布包 `20261029-unified-03`。
-- 绕障检查 8 项（含真实求解器）、Worker 故障检查 16 项通过。
-- 最终发布包的真实 Navigator、Controller、Worker、速度平滑器与 Guard 隔离验证
-  3 项通过：重规划连续执行、非法更新拒绝、新目标抢占及旧 owner 重放隔离。
-  9 次全局规划保持一个执行 UUID；路径版本 1→2；所测稳态窗口最终零速度占比 0%。
-- 自动启用与致命故障停车真实求解器链路 1 项通过；所有最终包求解器来源检查通过。
-- 测试均无底盘驱动，ROS 域 192；上述速度输出不构成物理运动证据。
-- 隔离测试仍观察到既有 ROS Action 接收响应偶发超时；该通信问题未在本次根治。
-- 现场确认停航并保持急停后，UI7 已切换并启动。启动采样 540 条最终速度指令均为零；
-  当时定位为 BOOTSTRAP、缺少 map→base_link，未出现致命故障，自动启用尚在等待定位。
-  RViz 已以当前桌面显示环境恢复。需完成现场初始定位后再验收导航，不能将其报告为
-  “已可正常导航”。未由维护程序发送导航目标，未修改定位收敛阈值。
+- Build source: `1a2be6b5ea129b04c4b06061cb2e658fb68e5d0a`; eight packages independently built,
+  `BUILD_TESTING=OFF`; UI7 release `20261029-unified-03`.
+- Eight bypass checks, including actual solver, and 16 Worker fault checks passed.
+- Three final-release isolated cases with real Navigator/Controller/Worker/smoother/Guard
+  passed: continuous replanning, invalid-update rejection, new-goal preemption/old-owner replay isolation.
+  Nine global plans retained one execution UUID; path revision 1→2; measured steady-state zero-velocity fraction 0%.
+- One real-solver auto-arm/fatal-stop case passed; all final bundle solver-origin checks passed.
+- No chassis drivers; ROS Domain 192. Velocity outputs are not physical motion evidence.
+- Existing intermittent ROS Action acceptance-response timeouts still occurred; this fix does not resolve them.
+- After on-site stop confirmation with emergency stop held, UI7 switched and started. All 540 startup velocity samples were zero;
+  localization was BOOTSTRAP without map→base_link, no fatal fault occurred, and automatic arming still awaited localization.
+  RViz was restored using the current desktop environment. Complete initial localization before physical acceptance; this cannot be reported as
+  "navigation operating normally". Maintenance sent no goals and changed no localization-convergence thresholds.

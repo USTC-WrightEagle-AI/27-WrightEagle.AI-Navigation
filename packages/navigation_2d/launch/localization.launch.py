@@ -23,7 +23,7 @@ def generate_launch_description():
                         "eskf_cfg_file": eskf_cfg_path,
                     }
                 ],
-                arguments=["--ros-args", "--log-level", "WARN"],  # 终端仅仅输出WARN调试日志
+                arguments=["--ros-args", "--log-level", "WARN"],  # Show only WARN-level and higher logs in the terminal
             )
         ]
     )

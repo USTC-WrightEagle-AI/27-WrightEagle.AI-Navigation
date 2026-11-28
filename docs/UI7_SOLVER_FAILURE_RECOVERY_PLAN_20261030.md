@@ -1,278 +1,278 @@
-# UI7 求解失败恢复、数值稳定性与启动版本一致性改进方案
+# UI7 Solver Recovery, Numerical Stability, and Startup Version Consistency Plan
 
-日期：2026-10-30  
-目标分支：`codex/navigation-environment-snapshots`  
-状态：已进入分阶段实施。2026-11-02 已实现求解失败恢复、有限预算、受控运行重建、无响应识别和固定 UI7 入口；详见[实现与验证记录](UI7_SOLVER_RECOVERY_IMPLEMENTATION_20261102.md)。完整有状态数值回归、额外运动脱困和实机验收尚未完成，不能将候选构建或隔离测试等同于全方案验收通过。
+Date: 2026-10-30
+Target branch: `codex/navigation-environment-snapshots`
+Status: Phased implementation underway. Solver recovery, bounded budgets, controlled runtime reconstruction, nonresponse detection, and fixed UI7 entry were implemented on 2026-11-02; see [implementation/validation records](UI7_SOLVER_RECOVERY_IMPLEMENTATION_20261102.md). Complete stateful numerical regression, additional escape motion, and physical acceptance remain incomplete; candidate builds/isolated tests do not establish full-plan acceptance.
 
-交付目标分开验收：修复已复现的 ECOS 数值问题；避免单次可恢复失败永久停用导航；具备安全空间时执行有限自主脱困；真正进程故障后能够受控恢复。四项目标不得互相替代，也不承诺任意障碍布局均可自主脱困。
+Accept four objectives separately: Fix reproduced ECOS numerics; avoid permanent shutdown after one recoverable failure; bounded autonomous escape when space permits; controlled recovery after genuine process faults. None substitutes another or guarantees escape from arbitrary obstacle layouts.
 
-## 1. 问题、证据与实施范围
+## 1. Problems, Evidence, and Scope
 
-当前需要同时处理三个问题：单次求解失败使整个导航运行永久停用、ECOS 在现场输入上不收敛、启动器缓存旧发布包路径。重启后的定位未就绪是独立阻塞，必须与规划失败分别显示和处理。
+Address three issues together: Single-solve failure permanently disables navigation, ECOS fails to converge on field inputs, and launcher caches old bundle paths. Postrestart localization readiness is a separate blocker requiring separate display/handling.
 
-本轮已确认的事实：
+Confirmed facts:
 
-- 磁盘中的 UI7 配置已指向 `20261029-unified-03`，但当时打开的 starterbutton 缓存了旧入口；用户重新点击后实际启动 `20261029-unified-02`，Guard 构建标识为 `2787aa3`。
-- 该次停车期间定位为 READY；Worker 为 FAULT_LATCHED，故障码为 `worker_response_failure`；Controller 和 Guard 随后锁存，最终指令持续为零。
-- 日志中的底层异常为 `SolverError: Solver ecos errored.`。原始 ECOS 信息为 `exitFlag=-1`、`Maximum number of iterations reached`、`iter=100`，不能将其直接解释为物理路径必然无解。
-- 保存的锥规划输入在离线重放中复现相同失败；增加到 200、500 次迭代仍未成功。因此不能仅通过增加迭代次数解决。
-- 启动器已经重新加载，旧导航已退出，现场确认停航并保持急停后已启动 `unified-03`，并核对 Controller/Guard 实际加载路径。未由维护程序发送导航目标。
-- `unified-03` 的路径连续更新、绕障接回及候选诊断已有隔离验证；不能据此认定本次数值求解失败已经解决。最新切换后的定位仍在重定位，未达到 READY。
+- Disk UI7 configuration selected `20261029-unified-03`, but the open starterbutton cached the old entry; another click launched `20261029-unified-02`, with Guard build `2787aa3`.
+- During stopping, localization was READY, Worker FAULT_LATCHED with `worker_response_failure`, followed by Controller/Guard latching and sustained zero commands.
+- Underlying log: `SolverError: Solver ecos errored.` Raw ECOS: `exitFlag=-1`, `Maximum number of iterations reached`, `iter=100`; these do not prove physical infeasibility.
+- Saved cone programs reproduced failure offline; 200/500 iterations also failed, so increasing iterations alone is insufficient.
+- Launcher reloaded, old navigation exited, on-site stop/emergency-stop confirmation preceded launching `unified-03`; actual Controller/Guard loaded paths verified. Maintenance sent no goals.
+- `unified-03` path continuity, rejoining, and candidate diagnostics passed isolated validation, not this numerical-failure fix. Localization after switching still had not reached READY.
 
-现场证据目录：`/home/rpp/neupan_failstop_ws/reports/ui7-restart-stuck-20261029/`。原始失败输入已复制到其 `ecos-failure-evidence/`，大文件与现场日志不进入普通 Git 历史。
+Evidence: `/home/rpp/neupan_failstop_ws/reports/ui7-restart-stuck-20261029/`; raw failures copied to `ecos-failure-evidence/`. Large data/field logs stay outside normal Git history.
 
-实施范围限定在 Worker、NeuPAN、ROS2 接入和 UI7 启动入口。不修改 CogNav、UI8、底盘及机械臂驱动，不增加手动 arm 操作，不关闭现有结果校验与故障停车机制。
+Scope: Worker, NeuPAN, ROS2 integration, UI7 entry. Do not change CogNav/UI8/chassis/arm drivers, add manual arming, or disable result validation/fault stopping.
 
-相关文档：
+Related documentation:
 
-- [路径连续性与绕障恢复修复](UI7_ROUTE_AND_BYPASS_FIX_20261029.md)
-- [CogNav 接入技术说明](COGNAV_NAVIGATION_HANDOFF_20261029.md)
-- [执行归属协议](../packages/navigation_neupan_bridge/EXECUTION_OWNERSHIP.md)
-- [规划输出停止更新的诊断方案](PLANNER_STALL_IMPROVEMENT_PLAN_20261029.md)
+- [Path Continuity and Bypass Recovery Fixes](UI7_ROUTE_AND_BYPASS_FIX_20261029.md)
+- [CogNav Integration Guide](COGNAV_NAVIGATION_HANDOFF_20261029.md)
+- [Execution Ownership Protocol](../packages/navigation_neupan_bridge/EXECUTION_OWNERSHIP.md)
+- [Planner Output Stall Diagnostic Plan](PLANNER_STALL_IMPROVEMENT_PLAN_20261029.md)
 
-最后一份文档涉及不同的 UI8 输出断流现场；不能与本次 ECOS 数值失败混为同一根因。本方案后续实施时，对明确识别的求解不收敛采用下述可恢复语义；进程、协议、调度与数据损坏故障仍保留致命故障语义。
+The last document concerns a different UI8 output-loss incident, not the same ECOS root cause. Recognized nonconvergence will use recoverable semantics below; process, protocol, scheduling, and corrupted-data failures remain fatal.
 
-## 2. 重新划分故障，允许新目标重新尝试
+## 2. Reclassify Faults and Permit New-Goal Attempts
 
-当前调用链将求解异常归为通用 `worker_response_failure`，丢失了恢复决策所需的分类信息。应保留底层原始错误、请求上下文和求解状态，避免把可识别的数值不收敛直接等同于进程崩溃。
+Current calls reduce solver exceptions to generic `worker_response_failure`, losing recovery information. Preserve raw errors, request contexts, and solve status rather than equating recognized numerical nonconvergence to process crashes.
 
-| 类型 | 处理方式 | 新目标的恢复条件 |
+| Type | Handling | New-Goal Recovery Conditions |
 | --- | --- | --- |
-| ECOS 达到迭代上限，未得到可接受解 | 本次结果无效，输出零速度，报告可恢复失败 | 新任务清除旧求解状态，用最新输入重新计算 |
-| 路径受阻、绕障候选全部无效 | 有界等待、重规划或结束当前任务 | 允许新目标重新计算；仍需通过几何检查 |
-| Worker 崩溃、IPC 损坏、协议身份冲突 | 致命故障停车 | 新目标不能直接清除故障，执行受控恢复 |
-| NaN、Inf、结果结构错误 | 按致命故障处理 | 不能通过换目标绕过校验 |
-| 定位未就绪或失效 | 阻止运动并显示定位原因 | 先按现有定位流程恢复，再检查其他运动条件 |
+| ECOS iteration limit without acceptable solution | Invalid result, zero velocity, recoverable failure | New tasks clear old solve state and recompute fresh inputs |
+| Blocked path/all bypass candidates invalid | Bounded waiting/replanning or task exit | New goals may recompute but must pass geometry checks |
+| Worker crash, corrupt IPC, conflicting protocol identity | Fatal stopping | New goals cannot clear faults; controlled recovery required |
+| NaN, Inf, malformed results | Fatal fault | Changing goals cannot bypass validation |
+| Unready/invalid localization | Inhibit motion and show localization reason | Restore localization first, then check remaining motion conditions |
 
-只有能够可靠识别、完整传递的求解不收敛才能进入可恢复分支。不能通过捕获所有异常并标记“可重试”来掩盖代码错误、数据损坏或进程失效。
+Only reliably identified, completely propagated nonconvergence enters recovery; broad exception-to-retry conversion must not mask bugs, corruption, or process failures.
 
-恢复的前提是生成新的有效结果；收到新目标本身不构成运动许可。新目标处理顺序为：
+Recovery requires new valid results, not merely new goals. Process new tasks in order:
 
-1. 撤销旧任务运动授权，保持零速度。
-2. 建立新的任务身份，清除旧轨迹、绕障引导、失败计数和求解初值。
-3. 使用最新定位、里程计、障碍数据和新路径重新求解。
-4. 新结果通过数值、几何、时效、版本及现有授权检查后，才恢复运动。
+1. Revoke old motion grants and retain zero velocity.
+2. Establish new identity; clear old trajectories, bypass guides, failure counters, and solver initial values.
+3. Recompute using fresh localization, odometry, obstacles, and the new path.
+4. Resume only after numeric, geometry, freshness, revision, and existing authorization checks pass.
 
-旧目标迟到的结果不能进入新任务。新目标只能重置可恢复的任务失败状态，不能清除已锁存的致命故障。明确的新任务身份不得仅由终点坐标推断；取消、抢占和重复相同目标的语义需与现有执行归属协议一致。
+Late old-goal results cannot enter new tasks. New goals reset only recoverable task failures, never latched fatal faults. Identity cannot be inferred solely from endpoint coordinates; cancellation, preemption, and repeated-identical-goal semantics follow existing ownership contracts.
 
-建议在既有响应信封内增加明确的规划结果分类，例如 `success`、`recoverable_solver_failure`、`blocked`，同时保留原始求解器状态与错误摘要。字段命名与 schema 版本在实施中确定；若改变协议，应同步更新生产者、消费者、混版拒绝检查和发布清单，不能静默改变旧字段含义。
+Extend existing response envelopes with explicit categories such as `success`, `recoverable_solver_failure`, `blocked`, preserving raw solver status/error summaries. Final field/schema names follow implementation; update producers, consumers, mixed-version rejection, and release manifests together, without silently changing field meanings.
 
-### 2.1 按恢复层级区分“卡住”
+### 2.1 Distinguish Stall Recovery Levels
 
-| 层级 | 判定证据 | 恢复动作 | 退出条件 |
+| Level | Evidence | Recovery | Exit Conditions |
 | --- | --- | --- | --- |
-| R1：单次求解不收敛 | 当前请求收到完整、身份匹配的数值失败响应，进程及通信仍健康 | 零输出、清除不适用的求解缓存、使用最新输入有限重试 | 新有效结果通过检查，或升级为当前任务失败 |
-| R2：持续规划失败/路径受阻 | 连续求解失败，或有效候选始终不能通过通行检查 | 有界重规划、重建绕障引导；终止失败任务后可接收新目标 | 新路径可执行，或预算耗尽并报告失败 |
-| R3：有有效解但实际不前进 | 非零运动请求与新鲜有效结果存在，但里程计和路径进展持续不足 | 区分执行链阻断、几何受困与底盘未响应，再选择对应处理 | 恢复实际进展，或明确报告受困/执行异常 |
-| R4：进程或运行协议失效 | Worker 崩溃、IPC/协议异常、无效数值等致命证据 | 撤权、故障停车；按第 3.2 节受控恢复 | 建立全新有效运行上下文，等待新目标 |
+| R1: Single nonconvergent solve | Complete matching numerical-failure response with healthy process/communication | Zero output, clear unsuitable caches, bounded fresh-input retry | Valid checked results or task failure |
+| R2: Persistent planning failure/blockage | Repeated failures or candidates failing passage checks | Bounded replan/guide rebuild; end failed task before new goals | Executable new path or budget exhaustion |
+| R3: Valid solutions without actual progress | Fresh valid results/nonzero requests but insufficient odometry/path progress | Distinguish control blockage, geometric trapping, chassis nonresponse | Actual progress or explicit trapped/execution error |
+| R4: Process/protocol failure | Worker crash, IPC/protocol errors, invalid numerics | Revoke, fault-stop, controlled recovery under Section 3.2 | Fresh valid runtime context awaiting new goals |
 
-若 Controller/Guard 正在拒绝非零请求，应先报告具体拒绝原因；不能将授权阻断当成障碍受困并追加运动。若最终非零速度已输出但底盘没有响应，应报告执行或硬件异常，不能连续加大速度或反复倒车“试出来”。输入陈旧或定位不可靠时，不进入自主脱困。
+If Controller/Guard rejects nonzero requests, report its reason before treating it as geometric trapping and adding motion. If final nonzero velocities reach an unresponsive chassis, report execution/hardware failure instead of increasing speed or repeatedly reversing experimentally. Stale inputs/unreliable localization prohibit autonomous escape.
 
-## 3. 实现有界重试，避免永久停用或无限重算
+## 3. Bounded Retries Instead of Permanent Shutdown or Infinite Solving
 
-同一目标不应因一次数值失败永久停用，也不能无限重算。建议采用以下初始策略，具体预算依据现场耗时校核后固定：
+One numerical failure should not permanently disable a goal or cause infinite recomputation. Initial strategy, with budgets fixed after field timing checks:
 
-1. 首次求解失败：立即输出零速度，保存原始错误与诊断。
-2. 获取最新输入，清除不适用的热启动缓存，允许一次重新求解。
-3. 再次失败：结束当前 FollowPath，明确返回规划求解失败，允许现有 BT 执行一次重新规划。
-4. 重规划后仍未恢复：结束当前导航任务，保持停车，等待新目标。
+1. On first solve failure, immediately output zero and retain raw error/diagnostics.
+2. Obtain fresh inputs, clear unsuitable warm-start caches, and retry once.
+3. On repeated failure, end FollowPath with explicit solve failure and allow the existing BT one replan.
+4. If replanning still fails, end navigation, stay stopped, and await a new goal.
 
-重试次数以导航任务为单位累计，不能因每秒路径更新而归零。计数必须覆盖该任务下的 FollowPath 重建与 BT 重规划，不能只放在会随 action 重建而重置的局部对象中。
+Count retries per navigation task, without resetting on periodic path updates. Include FollowPath reconstruction/BT replanning; do not store budgets solely in Action-local objects reset on recreation.
 
-恢复成功应经过明确的稳定运行窗口后再清除连续失败记录，避免成功与失败交替时长期顿挫。稳定窗口和单次/累计重试预算均需记录在配置和诊断中。
+Clear consecutive failures only after an explicit stable-running window to avoid sustained success/failure jerking. Record stable windows and per-attempt/total retry budgets in configuration/diagnostics.
 
-连续失败计数与任务累计预算分开：稳定恢复只能清除连续失败计数，不能刷新该任务的累计重试、脱困次数和累计恢复耗时上限。每个恢复动作均使用单调时钟截止时间；计数、单次耗时和累计耗时任一耗尽即退出。单次有效解或一次短暂转动不能无限延续恢复。
+Keep consecutive counts separate from task totals: Stability cannot renew cumulative retries, escapes, or recovery time. Every recovery uses monotonic deadlines and exits on count, single-duration, or total-duration exhaustion. One valid solution/brief turn cannot extend recovery indefinitely.
 
-上述重试不重启 Worker，不清除真正的致命故障，不延长现有运动来源有效期。清除缓存或发起重试之前先保证无效结果不能继续授权运动；失败期间不得复用旧非零指令续命。
+Retries neither restart Worker, clear real fatal faults, nor extend source validity. Before clearing caches/retrying, ensure invalid results cannot authorize motion; never sustain failures with old nonzero commands.
 
-### 3.1 跨组件恢复契约
+### 3.1 Cross-Component Recovery Contract
 
-仅改变 Worker 的异常分类不构成恢复完成。必须逐层验证以下契约：
+Worker exception classification alone is insufficient. Validate each layer:
 
-| 组件 | 可恢复失败时 | 新目标/恢复成功时 |
+| Component | During Recoverable Failure | On New Goal/Successful Recovery |
 | --- | --- | --- |
-| Worker 与 IPC | 返回明确失败类别和原始求解信息；不得携带可执行速度，不伪装成功；仍能接收请求 | 新目标清除旧求解状态，关联新的任务与请求；继续使用最新输入 |
-| ROS2 主节点 | 发布零命令及对应失败状态；禁止把结构完整的失败响应当成有效规划结果 | 新的有效结果通过后处理与版本检查后才成为运动来源 |
-| Controller | 区分当前规划失败与致命故障；原有结果超时机制继续约束输出 | 同任务重试按协议恢复；新任务使用新身份；没有残留的错误致命锁存 |
-| Guard | 没有当前有效结果时零输出；不以健康心跳代替规划结果 | 仅在当前来源及授权握手全部满足后放行，不接收旧来源重放 |
-| BT/任务管理 | 执行有限重规划，保存任务累计预算，正确结束失败或取消的任务 | 新任务不继承旧轨迹和等待状态；不重启已取消任务 |
+| Worker/IPC | Return explicit failure/raw solver info, no executable velocity or false success; keep accepting requests | Clear old solve state for new tasks/requests and use fresh inputs |
+| ROS2 main node | Publish zero/failure status; complete failure envelopes are not valid plans | Only postprocessed, revision-checked valid results become motion sources |
+| Controller | Separate planning failures/fatal faults; retain result expiry | Protocol-based same-task retries; new identities for new tasks; no erroneous residual fatal latch |
+| Guard | Zero without valid current results; heartbeats cannot replace plans | Require current source/full grant handshake; reject stale replay |
+| BT/task manager | Bounded replans, cumulative budgets, correct failure/cancel termination | New tasks inherit no old trajectories/waits; canceled tasks never restart |
 
-若可恢复等待超过现有截止时间并触发运行故障，不能直接清除故障继续运行；应先修正恢复协议及其时序，或转入受控恢复。不得简单延长健康/授权超时使测试通过。
+If recovery exceeds existing deadlines and causes runtime faults, do not clear them directly. Fix protocol/timing or use controlled recovery; never extend health/authorization timeouts merely to pass tests.
 
-任务预算与取消状态应由能够覆盖同任务下多次 FollowPath 的现有导航接入管理层维护。UI7 使用 Nav2 BT 现有运行边界；CogNav 生产代码不在本次修改范围内。不能宣称 CogNav 已适配新增自动重试；直接 FollowPath 客户端至少仍具备失败终态、新目标独立重试及既有身份隔离语义。
+Maintain task budgets/cancellation in the integration layer spanning multiple FollowPaths. UI7 uses existing Nav2 BT boundaries; production CogNav is outside scope. Do not claim CogNav supports new automatic retries; direct clients retain terminal failures, independent new-goal retries, and identity isolation.
 
-### 3.2 致命故障后的受控恢复入口
+### 3.2 Controlled Recovery After Fatal Faults
 
-增加或明确一个受控运行恢复入口，使真正的进程故障可以在不重启整台机器的情况下救回。它与“新目标重试”分开，也不等于增加正常导航的手动 arm 步骤；正常启动仍按既有就绪条件自动启用。
+Add or clarify controlled runtime recovery without rebooting the machine. Keep it separate from new-goal retry and normal manual arming; ordinary startup still arms automatically under existing readiness rules.
 
-恢复流程：
+Recovery flow:
 
-1. 停止接收旧任务的运动执行，撤销旧授权；通过独立输出与新鲜里程计确认零输出及底盘静止，不能只看 action 已结束。
-2. 保存首次故障及最小诊断，停止失效组件，确认旧进程/Worker 已退出。停止或确认失败则恢复失败，保持停车。
-3. 按故障范围重建所需组件，生成新的 boot/generation/执行上下文。必要时重建完整 UI7 导航组件集合，不能只清空一个 Python 布尔值。
-4. 重新检查版本来源、通信、扫描、里程计、定位、轮廓及 Guard 状态；旧命令、旧授权和迟到消息不能跨恢复边界生效。
-5. 全部就绪后进入“等待新目标”；不恢复旧目标、不继承原任务重试动作、不自动继续故障前的非零指令。
+1. Stop old-task execution and revoke grants; independently confirm zero output and fresh stationary odometry, not just terminal Actions.
+2. Preserve first fault/minimal diagnostics, stop failed components, and verify old processes/Workers exited. Failed stopping/confirmation fails recovery and retains stopping.
+3. Rebuild components appropriate to fault scope with new boot/generation/context, including the full UI7 set if needed; clearing one Python boolean is insufficient.
+4. Recheck versions, communication, scans, odometry, localization, footprint, and Guard. Old commands/grants/late messages cannot cross recovery boundaries.
+5. Once ready, await new goals without resuming old tasks, retries, or prior nonzero commands.
 
-每次入口调用只有一个恢复操作，设置明确期限；重复调用合并或拒绝，不形成重启循环。失败时报告失败阶段和原始故障并保持停车，允许现场排查后再次明确发起恢复。不得启动或停止无关 CogNav、UI8、底盘、机械臂驱动进程。
+Allow one bounded operation per call; merge/reject duplicates instead of restart loops. Failures retain stopping and report stage/original fault, permitting a later explicit retry after inspection. Do not start/stop unrelated CogNav, UI8, chassis, or arm processes.
 
-该入口需通过进程崩溃、停止超时、重建失败、重复请求、旧消息重放和恢复中取消的隔离验证后才用于现场。恢复成功的证明包括旧进程退出、新身份就绪、无目标零输出和新目标可执行，不能仅以服务返回 success 判定。
+Validate process crashes, stop timeouts, rebuild failures, duplicates, replay, and cancellation in isolated tests before field use. Success requires old-process exit, fresh ready identities, zero without goals, and executable new goals, not only a successful service response.
 
-## 4. 修复 ECOS 不收敛的数值原因
+## 4. Fix Numerical Causes of ECOS Nonconvergence
 
-离线重放是本阶段的主入口。先对相同现场输入建立可重复基线，再区分数据问题、状态问题和问题条件数问题。
+Use offline replay to establish repeatable baselines on identical field input and distinguish data, state, and conditioning problems.
 
-### 4.1 检查项
+### 4.1 Checks
 
-- 输入、目标函数、约束矩阵和常量是否有限，数值尺度是否相差过大。
-- 障碍距离线性化是否退化，是否存在重复或近乎重合的约束。
-- 速度、加速度、当前测量速度和路径参考是否产生冲突。
-- 路径、档位或绕障阶段切换后是否沿用不适用的热启动状态。
-- 强惩罚项与距离变量是否造成病态问题。
-- 失败发生在哪个求解子阶段，以及原始返回码、残差、对偶间隙和耗时。
+- Finiteness/scaling of inputs, objectives, constraint matrices, constants.
+- Degenerate obstacle-distance linearization or duplicate/nearly coincident constraints.
+- Conflicts among velocity, acceleration, measured speed, and reference paths.
+- Invalid warm starts after path/gear/bypass-phase changes.
+- Ill-conditioning from strong penalties/distance variables.
+- Failing solve substage, raw codes, residuals, duality gaps, timing.
 
-### 4.2 修复顺序
+### 4.2 Fix Order
 
-1. 优先修复输入构造和状态重置错误。
-2. 对确认存在的问题实施变量或约束尺度归一化，保持物理含义及约束不变。
-3. 在同一现场输入上比较求解状态、约束残差、轨迹和耗时。
-4. 只有确有必要才评估备用求解器；备用求解器的“成功”不能替代独立结果校验，也不能直接触发速度发布。
+1. Fix input construction/state reset errors first.
+2. Normalize confirmed variable/constraint scaling while preserving physical meanings/constraints.
+3. Compare solver status, residuals, trajectories, and timing on identical field inputs.
+4. Evaluate fallback solvers only when necessary; fallback success cannot replace independent validation or directly publish velocity.
 
-不接受负返回码的结果；近似解必须沿用明确、可验证的接受标准。不得通过放松碰撞约束强行获得解，不使用失败结果中的速度作为降级输出，不把增加迭代次数或放大超时作为默认修复。
+Reject negative return codes; approximate solutions need explicit verifiable acceptance criteria. Do not relax collision constraints, execute failed-result velocities, or default to higher iteration/time limits.
 
-验收时须区分“本输入得到有效解”和“本输入被正确识别为可恢复失败”。后一种可以证明故障处理正确，不能证明数值收敛问题已经解决。
+Distinguish valid solutions from correctly recognized recoverable failures. The latter proves fault handling, not numerical convergence repair.
 
-### 4.3 数值修复的独立验收标准
+### 4.3 Independent Numerical Acceptance Criteria
 
-建立有校验值和来源清单的小型回归集合，至少包含当前稳定复现的失败锥规划、对应完整求解上下文（能够采集时）、相邻正常样本及相关阶段切换样本。缺失完整上下文时明确记录，不能把单次锥规划重放替代完整有状态求解验证。大数组单独保存，Git 记录采集版本、求解器/依赖版本、路径及 SHA256。
+Create a small checksummed/provenance-tracked set containing reproducible failing cone programs, complete solve contexts where capturable, adjacent normal samples, and relevant phase changes. Mark missing context explicitly; single cone replay cannot replace stateful validation. Store large arrays separately; Git records capture/solver/dependency versions, paths, SHA256.
 
-将以下验证分别执行和记录：
+Run and record separately:
 
-1. 固定锥规划重放：相同输入多次重放，记录返回码、原始尺度下的约束残差、间隙、解的有限性、迭代数与耗时。若采用尺度变换，须还原到原物理尺度检查，不能只看缩放后的残差。
-2. 完整求解链重放：检查参考路径、热启动、机器人几何、障碍映射及阶段切换；证明修复后的输入生成过程没有改变约束含义或再次产生同类退化问题。
-3. 正常样本对照：比较轨迹、控制、净空、求解成功率与 p50/p95/最大周期耗时；确认没有以明显降低导航质量或违反现有运行预算换取成功。
+1. Fixed cone replay: Repeat identical inputs and record codes, original-scale residuals/gaps, solution finiteness, iterations, timing. Undo scaling for physical residual checks.
+2. Full-chain replay: Check reference paths, warm starts, robot geometry, obstacle mappings, phase changes; establish unchanged constraint meaning/no recurrent degeneracy.
+3. Normal controls: Compare trajectories, controls, clearance, solve success, and p50/p95/max cycle time; success must not buy unacceptable quality/budget regression.
 
-残差、几何、近似解接受标准和性能预算在评估前固定并记录。只有已复现失败样本获得经独立检查的有效解，且正常对照无不可接受退化，才能标记“本次数值修复通过”。若只能可靠识别失败并停车，则只标记“容错恢复通过”，数值问题继续保持未完成。
+Fix residual/geometry/approximate-solution/performance criteria before evaluation. Mark numerical repair passed only when independently valid solutions resolve reproduced failures without unacceptable normal-case regression. If only failure recognition/stopping succeeds, mark fault recovery passed and retain numerical work as incomplete.
 
-备用求解器如确需引入，也必须受同一总求解期限、任务预算和结果检查约束。备用路径耗尽预算后返回明确失败，不得串联无上限尝试，也不能为运动来源重新打时间戳掩盖输入过期。
+Fallback solvers share total solve deadlines, task budgets, and validation; exhaustion returns failure without unlimited chains or refreshed source timestamps masking old inputs.
 
-## 5. 与既有路径、绕障修复衔接
+## 5. Integration with Existing Path/Bypass Fixes
 
-保留 `unified-03` 已加入的路径连续更新、绕障接回、候选拒绝诊断和有限引导重建，并落实以下约束：
+Retain `unified-03` path continuity, rejoining, rejection diagnostics, and bounded guide rebuilding, with:
 
-- 常规重规划保持当前执行身份及任务级失败预算。
-- 新任务清除旧绕障状态、轨迹与求解缓存。
-- 绕障候选无效属于规划失败，不直接等同于 Worker 进程故障。
-- 绕障退出必须满足接回路径的几何、方向、路径匹配及稳定条件。
-- 求解失败期间不继续发送先前的非零指令。
-- 身份、路径版本、Worker 代际、输入和结果新鲜度检查继续有效。
+- Stable execution identity/task failure budgets during ordinary replanning.
+- New tasks clear old bypass state, trajectories, solve caches.
+- Invalid bypass candidates are planning failures, not automatically Worker process faults.
+- Bypass exits satisfy rejoin geometry, heading, route matching, stability.
+- No prior nonzero commands during solve failures.
+- Identity, path revision, Worker generation, input/result freshness remain enforced.
 
-隔离测试通过不代表真实路径质量、通行能力和持续运行稳定性已经通过验收。现有正常速度与避障参数先保持，待逻辑和时序稳定后再分别评估，避免同时改动导致无法归因。
+Isolated tests do not establish physical path quality, traversability, or sustained stability. Retain normal speed/avoidance settings until logic/timing stabilize, then evaluate separately to preserve attribution.
 
-### 5.1 有限自主脱困
+### 5.1 Bounded Autonomous Escape
 
-自主脱困作为单独能力实现和验收，不能把“换目标可以重试”称为“已经能够自主脱困”。允许其处理可感知、存在安全运动空间的几何受困场景，不保证在无通路、障碍贴身或感知不足时自行脱离。
+Implement/accept escape separately; new-goal retries do not establish autonomous escape. Handle perceptible traps with safe motion space, without guarantees for blocked routes, nearby obstacles, or inadequate sensing.
 
-停滞检测同时使用实际里程计、当前位置在路径上的有效进展、目标距离变化、最终输出及 Controller/Guard 放行状态。区分正常等待、到达减速、合法原地转向与真实停滞；在定位重定位、输入陈旧或停车请求期间不得触发运动恢复。脱困成功以实际有效进展判定，不能仅用求解器预测进展或发出非零命令判定。
+Detect stalls using actual odometry, valid path progress, goal-distance changes, final output, and Controller/Guard permission. Separate normal waiting, arrival braking, valid in-place turning, and actual stalls. No motion recovery during relocalization, stale input, or stopping requests. Success requires actual progress, not predicted progress/nonzero commands.
 
-恢复动作按以下顺序执行：
+Recovery order:
 
-1. 停车，使用最新障碍数据重新规划。
-2. 有限重建绕障引导，评估另一侧可行性，避免左右反复切换及重复相同失败动作。
-3. 存在经过检查的安全空间时，选择有限原地转向或短距离后退，随后重新规划并接回路径。
-4. 无安全候选、实际未取得进展或预算耗尽时，结束任务并报告受困，允许现场处理后重新提交目标。
+1. Stop and replan on fresh obstacles.
+2. Bounded guide rebuilding/alternate-side evaluation without oscillating sides or repeating identical failed actions.
+3. With checked space, choose bounded in-place rotation/short reverse, then replan/rejoin.
+4. Without safe candidates, actual progress, or remaining budget, end/report trapped and permit resubmission after field handling.
 
-每个动作必须具备最大距离、角度、速度、持续时间和中止条件，并共同消耗任务累计恢复预算；具体值依据有效感知范围和真实制动能力确定，未确定前不能启用。每个动作后重新评估障碍与实际进展，不连续播放预录制动作序列。
+Each action needs maximum distance, angle, velocity, duration, abort conditions and shared task recovery budgets, fixed from sensing/braking capability before enablement. Reevaluate obstacles/progress after every action; no continuous prerecorded sequences.
 
-转向或后退必须满足：扫描与 TF 新鲜、定位可信、相应方向具有有效感知覆盖、机器人完整轮廓及机械臂投影可用、动作全过程扫掠检查通过，并继续接受现有独立授权、输入时效和停车约束。后方感知或完整轮廓检查未验证时，后退脱困保持禁用；只修复有界重规划和新目标重试也应可独立交付。
+Turning/reversing requires fresh scans/TF, trusted localization, directional sensing, complete base/arm footprint, swept-path checks, and existing independent authority/freshness/stopping. Disable reverse until rear sensing/full footprint checks are validated; bounded replanning/new-goal retry may ship independently.
 
-执行期间持续检查上述条件；新障碍、输入失效、轮廓变化、取消或新目标均中止当前脱困，撤销对应命令。新目标按照新任务处理，不能与旧脱困命令交错执行。最终非零输出存在但底盘不响应的场景转为执行异常，不尝试增加动作强度。
+Continuously recheck conditions; new obstacles, invalid inputs, footprint changes, cancellation, or new goals abort/revoke escape. New goals create new tasks without interleaved old commands. Nonzero output without chassis response becomes execution failure, not stronger escape actions.
 
-## 6. 修复 UI7 启动版本不一致
+## 6. Fix UI7 Startup Version Inconsistency
 
-当前 starterbutton 在创建按钮时保存脚本路径，修改磁盘配置不会更新已创建的按钮。本次已经通过重新加载启动器完成临时纠正；后续采用稳定入口消除这一依赖：
+starterbutton caches script paths when creating buttons; disk changes do not update existing buttons. Reloading temporarily corrected this; use a stable entry going forward:
 
 ```text
-UI7 固定入口
-    → 每次点击时读取当前发布版本指针
-    → 校验发布清单和关键文件
-    → 显式加载固定环境
-    → 核对组件来源
-    → 启动导航
+Fixed UI7 entry
+    → Read current release pointer on every click
+    → Validate manifest/critical files
+    → Load fixed environment explicitly
+    → Verify component origins
+    → Launch navigation
 ```
 
-切换时原子更新版本指针，保留上一版本用于回退。既有发布包保持不可变；不能通过覆盖旧 bundle 内容或修改旧路径指向来伪装版本切换。稳定入口本身首次注册后，应重新加载当前打开的启动器。
+Atomically switch pointers and retain rollback versions. Bundles remain immutable; do not overwrite old content/redirect old paths to disguise switches. Reload an already-open launcher after first registering the stable entry.
 
-启动终端必须明确显示发布包编号、构建提交、Controller/Worker/NeuPAN 实际加载路径、地图及配置来源、启动检查结果。组件混用或校验失败时应明确报错停止，不能静默回落到其他环境。
+Startup terminals display bundle ID, build commit, actual Controller/Worker/NeuPAN paths, map/config origins, and check results. Mixed versions/failed checks stop explicitly without silent environment fallback.
 
-验收必须覆盖：启动器保持打开，更新发布指针后再次点击，实际进程及共享库仍正确加载目标版本。只读取配置文件不足以证明切换成功。
+Acceptance must leave the launcher open, update pointers, click again, and verify actual process/shared-library origins; reading configuration alone is insufficient.
 
-## 7. 分离定位等待与规划失败
+## 7. Separate Localization Waiting and Planning Failure
 
-运行状态至少区分以下情形，并分别携带原因及对应任务身份：
+Runtime states include separate reasons/task identities for:
 
-- 等待定位。
-- 等待路径。
-- 正在求解。
-- 求解失败，准备有界重试。
-- 当前任务失败，可以接收新目标。
-- 致命故障，需要受控恢复。
+- Waiting for localization.
+- Waiting for a path.
+- Solving.
+- Solve failure, preparing bounded retry.
+- Current task failed, accepting new goals.
+- Fatal fault, controlled recovery needed.
 
-重启时允许保存有效定位用于初始化，但前提是机器人静止、里程计连续、地图一致且数据足够新。必须核对位置、朝向、坐标系和数据时效；任一条件不满足时由现场重新定位。
+Restart may reuse localization initialization only with stationary robot, continuous odometry, unchanged map, and fresh data. Check position, orientation, frame, and age; otherwise relocalize on site.
 
-恢复初值后仍须通过正常匹配检查，不能直接设置 READY，不能降低定位收敛阈值。当前未收敛的定位与此前 READY 状态下发生的 ECOS 失败是两个独立问题。
+Initialization still passes ordinary matching; never force READY or lower convergence thresholds. Current unready localization and earlier ECOS failure while READY are independent issues.
 
-## 8. 实施顺序与最小验证
+## 8. Implementation Order and Minimum Validation
 
-| 阶段 | 工作 | 完成判据 |
+| Phase | Work | Completion Criteria |
 | --- | --- | --- |
-| P1 | 求解错误分类及跨进程传播 | 可识别的单次不收敛不永久锁存；真正致命故障仍停车 |
-| P2 | 新目标状态重置、有界重试及跨组件恢复 | 新目标重新计算；各层无残留错误锁存；旧结果无法复用；任务预算不被路径更新刷新 |
-| P2b | 致命故障受控恢复入口 | 旧执行彻底撤销；有界重建并获得新身份；等待新目标；失败仍停车 |
-| P3 | 现场 ECOS 数值问题修复 | 满足第 4.3 节标准；仅实现正确失败处理不能标记本阶段完成 |
-| P4 | 停滞检测与有限自主脱困 | 区分规划/执行/几何受困；安全候选才运动；实际无进展有界退出；后退按条件启用 |
-| P5 | UI7 固定入口与版本校验 | 启动器保持打开时切换版本，再点击加载正确发布包 |
-| P6 | 独立构建与隔离验证 | 目标切换、失败恢复、脱困取消、致命故障救回及实际加载来源检查通过 |
-| P7 | 实机短程验收 | 分别验证数值、任务恢复、有限脱困和受控救回，记录通过范围与未完成项 |
+| P1 | Classify/propagate solver faults across processes | Recognized single nonconvergence avoids permanent latching; real fatal faults stop |
+| P2 | New-goal resets, bounded retries, cross-layer recovery | Fresh recomputation, no erroneous residual latches/replay; revisions cannot renew budgets |
+| P2b | Controlled fatal-fault recovery | Revoke old execution, bounded fresh-identity rebuild, await new goals, stop on failure |
+| P3 | Field ECOS numerical repair | Section 4.3 criteria; correct failure handling alone is insufficient |
+| P4 | Stall detection/bounded escape | Distinguish planning/execution/trapping; checked candidates only, bounded no-progress exit, conditional reversing |
+| P5 | Stable UI7 entry/version verification | Open launcher loads correct bundle after pointer change |
+| P6 | Independent builds/isolated validation | Goal changes, recovery, escape cancellation, fatal rescue, actual origins verified |
+| P7 | Short physical acceptance | Separately validate numerics, task recovery, escape, controlled rescue; document passed/pending scopes |
 
-P3、P4 的研究和实现可以在明确接口后分别开展；发布必须按实际完成能力标记。后退条件未满足时保持禁用，不阻塞单次失败恢复的独立发布，也不能因此将完整自主脱困标记为完成。
+P3/P4 may proceed separately after interface agreement; release labels must reflect actual capabilities. Disabled reverse does not block standalone single-failure recovery or establish complete escape.
 
-必要的回归场景限定为：
+Required regression scenarios:
 
-| 场景 | 预期 |
+| Scenario | Expected Outcome |
 | --- | --- |
-| 单次求解失败后恢复 | 失败期间零输出；新有效结果通过检查后恢复 |
-| 持续求解失败 | 重试有明确上限，最终任务退出，底盘保持停车 |
-| 失败后发送新目标 | 清除旧任务求解状态，使用最新输入重新计算 |
-| 新目标到来时旧结果迟到 | 旧身份或旧版本结果不能发布为新任务命令 |
-| 路径持续更新 | 保持执行连续性，也不能无限重置失败预算 |
-| Worker 崩溃、IPC/协议异常 | 新目标不能解除致命故障 |
-| 无效数值、错误结果形状 | 不降级为普通可重试失败，不产生非零输出 |
-| 取消与重试竞争 | 取消优先撤权；迟到重试不能重新启动已取消任务 |
-| 启动器缓存与发布切换 | 实际进程和模块来源符合发布清单，混版拒绝启动 |
-| 可恢复失败后的跨层状态 | Worker 能接收请求，Controller/Guard 无误锁存，BT 可重试或正常终止 |
-| 成功/失败交替及 action 重建 | 连续计数与累计预算分离，不能无限重试或长期顿挫 |
-| 有有效解但没有实际运动 | 区分执行链拒绝、底盘未响应和几何受困，不盲目加速脱困 |
-| 合法转向、终点减速、定位等待 | 不误判为需要运动脱困的停滞 |
-| 有安全空间的转向/后退 | 检查完整轮廓扫掠、方向感知、真实进展和动作预算；无条件不启用 |
-| 无通路、后方感知缺失、新障碍 | 不执行不安全动作，预算耗尽后明确受困并允许人工处理后重试 |
-| 新目标/取消与脱困竞争 | 旧动作停止，旧结果不能进入新任务，取消不触发补偿运动 |
-| 致命故障的受控救回 | 旧进程退出，新身份就绪，无目标零输出，新目标可执行；失败保持停车 |
-| 恢复入口停止超时、重建失败或重复调用 | 恢复有期限，无重启循环，不虚报成功 |
+| Single solve failure/recovery | Zero during failure; resume after fresh valid checked results |
+| Persistent failure | Bounded retries then task exit, chassis stopped |
+| New goal after failure | Clear old solve state and recompute fresh inputs |
+| Late old result after new goal | Old identity/revision cannot command new task |
+| Continuous path revisions | Continuous execution without unlimited budget resets |
+| Worker crash/IPC/protocol faults | New goals cannot clear fatal faults |
+| Invalid numerics/shapes | No ordinary-retry downgrade or nonzero output |
+| Cancel/retry race | Cancel revokes first; late retries cannot restart canceled tasks |
+| Cached launcher/release switch | Actual process/module origins match manifest; mixed versions rejected |
+| Cross-layer recovery state | Worker accepts, Controller/Guard avoid false latches, BT retries/terminates correctly |
+| Alternating success/failure, Action reconstruction | Separate consecutive/total budgets; no infinite retries/sustained jerking |
+| Valid solution without motion | Distinguish rejected authority, chassis nonresponse, trapping; no blind acceleration |
+| Valid turning, arrival slowing, localization waits | No false escape triggers |
+| Turning/reversing with safe space | Full sweeps, directional sensing, actual progress, budgets; disabled if unmet |
+| No route, missing rear sensing, new obstacles | No unsafe motion; bounded trapped report permitting manual handling/retry |
+| New goal/cancel racing escape | Stop old actions; no stale results in new tasks or compensating cancel motion |
+| Controlled fatal-fault rescue | Old process exits, fresh identities ready, zero without goal, new goal executable; stop on failure |
+| Stop timeout, rebuild failure, duplicate recovery | Bounded operations, no restart loops/false success |
 
-先完成离线重放和必要单元验证，再运行带真实 Worker/Controller/Guard 的隔离 ROS 链路。使用独立 ROS 域，不启动真实底盘或双臂驱动；不能仅凭话题重映射宣称隔离。
+Complete offline replay/unit checks before isolated actual Worker/Controller/Guard ROS chains. Use independent Domains and no real chassis/arm drivers; remapping alone does not establish isolation.
 
-构建、封装、来源核验通过后，在现场确认停航、静止并保持急停的条件下切换。维护程序不主动发送运动目标；实机按空旷短路径、单障碍绕行、失败后新目标、取消和受阻停车的顺序验收。自主脱困只在对应方向感知、轮廓及动作预算已通过隔离验证后，在可控空旷场地验收；致命故障主动注入先在无硬件隔离链路完成，不直接带运动目标在真机上试错。
+After builds, packaging, and origin checks, switch only with field confirmation of stopped navigation/robot and held emergency stop. Maintenance sends no goals. Accept open short paths, single-obstacle bypass, postfailure new goals, cancel, blockage in order. Escape requires isolated sensing/footprint/budget validation before controlled open-site testing; active fatal injection occurs robot-disconnected first, never experimentally on goal-driven hardware.
 
-记录最终零速度占比、指令最大间隔、规划耗时分布、求解失败/重试次数、任务终态、执行及路径身份。既有 ROS Action 响应偶发超时仍需单独记录，不通过扩大全部超时掩盖。
+Record final zero fraction, maximum command gaps, timing distributions, failures/retries, task terminals, execution/path identities. Record intermittent Action response timeouts separately rather than increasing all timeouts.
 
-## 9. 交付、提交与回退要求
+## 9. Delivery, Commits, and Rollback
 
-- 以阶段划分小提交，更新协议说明、失败分类、默认预算与验收记录。
-- 不混入现有未提交的求解器实验、现场日志或其他工作树产物；必要实现从明确的提交基线开展。
-- 新运行代码独立构建为新发布包，核对实际加载路径，不在运行进程中热替换代码。
-- 版本清单分别记录“源码已保存”“构建通过”“隔离验证通过”“实机验收通过”，不能互相替代。
-- 能力清单分别记录“数值修复通过”“单次失败/新目标恢复通过”“有限自主脱困通过”“致命故障受控救回通过”，写明测试集合、预算、禁用动作与适用条件，任何一项通过不能替代其他项。
-- 回退前停止当前任务并确认静止，切回完整旧发布版本；不能恢复旧目标或通过回退自动解除运动限制。
-- CogNav 生产代码、UI8 及其旧环境保持独立；接口变更以技术说明提供给维护人员，不代其修改生产适配。
+- Small phase-specific commits with protocol, failure classification, default budgets, acceptance records.
+- Exclude existing uncommitted experiments, field logs, other worktree outputs; start required work from explicit commit baselines.
+- Independently build new runtime bundles and verify loaded paths; no process hot patches.
+- Separately record source saved, build passed, isolated validation passed, physical acceptance passed; none substitutes another.
+- Separately record numerical repair, single-failure/new-goal recovery, bounded escape, fatal rescue with test sets/budgets/disabled actions/conditions; no interchangeable passes.
+- Stop tasks/confirm rest before complete-version rollback; never resume old goals or automatically remove motion restrictions.
+- Keep production CogNav, UI8, old environments independent; document interface changes for maintainers rather than modifying their production adapters.
 
-交付标准不仅是“重新发目标后又动了”，还必须满足：失败原因可解释、重试有边界、新目标确实重新计算、旧结果不能串入、真正故障仍可靠停车。具备安全空间时能够尝试有限脱困；无安全解时有界退出，现场处理后能重新接收目标；进程故障可经受控重建救回，不需要重启整台机器，也不自动续跑旧目标。数值稳定性、脱困范围及实机效果未验证时应明确保留未完成项。
+Delivery requires explainable failures, bounded retries, actual new-goal recomputation, no stale-result mixing, and reliable stopping after real faults—not merely renewed motion after goal resend. Try bounded escape only with safe space, otherwise exit and accept new goals after field handling. Controlled process rebuild avoids machine reboot without resuming old goals. Explicitly retain unvalidated numerics, escape scope, and physical behavior as incomplete.

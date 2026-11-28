@@ -1,259 +1,259 @@
-> 2026-11-02 接口补充：本仓库新增候选版使用 `r1_neupan_worker_health_v2`，其恢复语义及兼容边界见[求解失败恢复实现报告](UI7_SOLVER_RECOVERY_IMPLEMENTATION_20261102.md)。旧版 `v1` 说明仅适用于旧发布包。CogNav 生产适配未代为修改；已有仅接受 `v1` 的监控适配必须由 CogNav 负责人协调升级后再接入新发布版，不能将不兼容状态忽略。实机验收仍未完成。
+> Interface update, 2026-11-02: New candidates use `r1_neupan_worker_health_v2`; see the [solver failure recovery implementation report](UI7_SOLVER_RECOVERY_IMPLEMENTATION_20261102.md) for recovery semantics and compatibility. The old `v1` description applies only to old releases. Production CogNav adapters were not modified. Adapters accepting only `v1` must be upgraded in coordination with CogNav maintainers before connecting to a new release; incompatibility must not be ignored. Physical acceptance remains incomplete.
 
-# R1 导航系统现状与 CogNav 接入技术说明
+# R1 Navigation Status and CogNav Integration Technical Guide
 
-日期：2026-10-29
+Date: 2026-10-29
 
-适用对象：CogNav 决策与 ROS 2 接口维护人员、导航系统维护人员
+Audience: CogNav decision/ROS 2 interface maintainers and navigation maintainers
 
-适用版本：`codex/navigation-environment-snapshots` 分支；UI7 发布包 `20261029-unified-03`
+Applicable version: `codex/navigation-environment-snapshots` branch; UI7 release `20261029-unified-03`
 
-## 1. 系统状态与适用范围
+## 1. System Status and Scope
 
-当前版本同时修复了 NumPy 布尔值进入语义 JSON 消息时导致调度异常的问题；这项修复不改变规划器数值、命令或故障判据。
+This version also fixes scheduling exceptions caused by NumPy booleans in semantic JSON messages, without changing planner numerics, commands, or fault criteria.
 
-当前导航端已实现 NeuPAN 求解进程故障隔离、执行身份绑定、上游任务有效性确认、控制授权以及故障/超时停车机制，并形成可构建的独立发布包。CogNav 生产程序尚未完成与这些机制的适配，完整 CogNav—导航—底盘链路尚未联调通过。
+Navigation implements NeuPAN solver process isolation, execution identity binding, upstream task validity checks, control authorization, and fault/timeout stopping in a buildable standalone release. Production CogNav has not yet adapted to these mechanisms; the complete CogNav–navigation–chassis chain has not passed integration testing.
 
-**修复版尚未完成实机导航验收，实际效果待验证。** 此前版本已现场观察到移动，但存在低速、顿挫和再次停滞；此次针对路径更新及绕障退出修复，不能据此提前认定问题已解决。 目前无法确认真实环境中的路径跟随、避障、持续运行稳定性、故障后停车时间与距离，也不能确认此前“导航停滞且重新发送目标无效”的现场问题已经解决。代码实现、构建成功及隔离环境测试结果，不构成上述实机效果的证明。
+**The fixed version has not passed physical navigation acceptance; its effectiveness remains unverified.** Earlier versions moved on site but showed low speed, jerking, and renewed stalls. These path-update and bypass-exit fixes do not establish resolution. Path following, avoidance, sustained stability, physical fault stopping time/distance, and the previous stall unaffected by resending goals remain unconfirmed. Implementation, successful builds, and isolated tests do not prove those physical outcomes.
 
-| 项目 | 当前状态 | 对接含义 |
+| Item | Current Status | Integration Implication |
 | --- | --- | --- |
-| 导航端代码与发布包 | 已实现并构建；发布包使用固定源码版本 | CogNav 应按本文协议适配，不应混用旧控制组件 |
-| UI7 | 新版使用独立发布包，定位与 Guard 就绪后自动启用；未完成目标运动验收 | 入口配置完成不代表新版已通过现场验收 |
-| UI8 | 旧版导航独立入口 | 不属于本次新版联调对象；联调时需避免两套导航争用底盘 |
-| CogNav 生产适配 | 尚未完成 | 现有 `/follow_path` 调用不能直接视为兼容新版 |
-| 隔离验证 | 有组件、协议和局部 ROS 2 链路验证证据 | 仅支持对应机制在所测条件下的行为结论 |
-| 实机验证 | 未完成 | 导航质量、可靠性和物理停车效果均待验证 |
+| Navigation code/release | Implemented and built from fixed source versions | CogNav must follow this protocol and avoid mixing old control components |
+| UI7 | Standalone release; automatically armed after localization and Guard readiness; goal-motion acceptance incomplete | Entry-point configuration does not establish on-site acceptance |
+| UI8 | Independent legacy navigation entry | Outside this integration scope; prevent competing chassis control |
+| Production CogNav adaptation | Incomplete | Existing `/follow_path` calls are not automatically compatible |
+| Isolated validation | Component, protocol, and partial ROS 2 chain evidence | Supports only tested mechanisms under tested conditions |
+| Physical validation | Incomplete | Navigation quality, reliability, and physical stopping remain unverified |
 
-导航系统仍存在启动通信响应超时、Worker 健康状态间歇超时等未关闭问题；现场定位链、完整启动配置及停止阶段异常也需复核。CogNav 接入前应将这些问题作为导航端已知限制，而非通过上层重发目标或放宽时限规避。
+Unresolved issues include startup communication response timeouts and intermittent Worker health timeouts; on-site localization, complete launch configuration, and shutdown exceptions also need review. Treat these as known navigation limitations before CogNav integration, rather than bypassing them by resending goals or relaxing deadlines.
 
-## 2. 系统结构及功能边界
+## 2. Architecture and Responsibility Boundaries
 
 ```text
-CogNav 决策程序
-  │ 参考路径、父任务有效性
+CogNav decision program
+  │ Reference path and parent-task validity
   ▼
 CogNav ROS bridge
-  │ FollowPath Action、执行归属确认、取消及状态观察
+  │ FollowPath Action, execution ownership confirmation, cancellation, and status observation
   ▼
 Nav2 ControllerServer / NeuPANController
-  │ 带执行身份的路径上下文
+  │ Path context with execution identity
   ▼
-Worker 管理进程 ── IPC ── NeuPAN 求解子进程
-  │ 当前任务对应的求解结果
+Worker supervisor ── IPC ── NeuPAN solver subprocess
+  │ Solver results for the current task
   ▼
-NeuPANController → 速度平滑器（启用时）→ 最终 Guard → /cmd_vel → 底盘驱动
+NeuPANController → velocity smoother (when enabled) → final Guard → /cmd_vel → chassis driver
 ```
 
-CogNav 负责决策、参考路径及该任务是否仍应执行；导航端负责局部求解、速度生成、授权检查和故障处理。CogNav 通过 Action 提交路径，不直接驱动底盘，也不接管导航内部的结果与授权话题。
+CogNav owns decisions, reference paths, and whether tasks should continue; navigation owns local solving, velocity generation, authorization, and fault handling. CogNav submits paths through Actions, without driving the chassis directly or taking over internal result/authorization topics.
 
-| 组件 | 当前职责及主要行为 |
+| Component | Current Responsibilities and Behavior |
 | --- | --- |
-| Worker 管理进程 | 通过独立子进程运行求解器；发布健康状态；求解失败、进程异常及协议错误按故障语义传播，首次致命故障保留 |
-| NeuPAN 求解器 | 根据路径、扫描和机器人几何生成局部轨迹与速度；现有扫描、自过滤及避障功能保留 |
-| ControllerServer | 以实际 FollowPath 目标句柄作为执行身份，管理开始、取消、抢占、完成和失败 |
-| NeuPANController | 检查求解结果身份与时间、上游任务有效性及 Guard 握手；周期发布执行状态 |
-| 最终 Guard | 独立检查授权、Worker/结果状态、命令时效、里程计、定位及速度限值，并在条件不满足时输出零速度 |
-| Nav2 BT | 通过 Nav2 导航入口调用时管理 FollowPath、执行归属续租及受限重试；CogNav 直接调用 FollowPath 时须自行实现对应义务 |
+| Worker supervisor | Runs the solver in a subprocess; publishes health; propagates solver/process/protocol faults and retains the first fatal fault |
+| NeuPAN solver | Generates local trajectories/velocities from paths, scans, and robot geometry; retains scanning, self-filtering, and avoidance |
+| ControllerServer | Uses actual FollowPath goal handles as execution identities; manages start, cancel, preemption, completion, and failure |
+| NeuPANController | Checks result identity/time, upstream task validity, and Guard handshake; periodically publishes execution status |
+| Final Guard | Independently checks authorization, Worker/results, command age, odometry, localization, and limits; outputs zero if requirements fail |
+| Nav2 BT | Manages FollowPath, ownership renewal, and bounded retries through Nav2; direct CogNav clients must implement equivalent obligations |
 
-HW1 已移除最终 Guard 中额外的障碍几何检查，`collision_check_enabled=false`。**Guard 节点本身仍是速度链的必要组成部分**，其授权及故障/超时处理保留。节点名称仍为 `r1_collision_guard`。NeuPAN 自身避障、双雷达输入和机器人 mesh 自过滤不因此移除；真实避障效果仍须实机验证。
+HW1 removes the final Guard's additional obstacle geometry check with `collision_check_enabled=false`. **The Guard node remains mandatory in the velocity chain**, retaining authorization and fault/timeout handling under node name `r1_collision_guard`. NeuPAN avoidance, dual-lidar inputs, and mesh self-filtering remain; actual avoidance still needs physical validation.
 
-## 3. 与 CogNav 有关的行为变化
+## 3. Behavior Changes Relevant to CogNav
 
-### 3.1 Action 接受与运动许可分离
+### 3.1 Action Acceptance and Motion Permission Are Separate
 
-FollowPath 返回 accepted，仅表示导航端接受了该目标请求。允许非零速度还需要满足运行启用、上游执行归属确认、当前求解结果有效、定位/里程计有效以及 Guard 授权等条件。
+Accepted FollowPath means only that navigation accepted the request. Nonzero velocity additionally requires arming, upstream ownership confirmation, valid current results, valid localization/odometry, and Guard authorization.
 
-因此，“Action 已接受但机器人不动”不能直接判断为求解器卡死。需联合检查执行状态、首故障、owner 确认、求解结果及 Guard 停止原因。
+An accepted Action without motion does not by itself indicate a hung solver. Check execution status, first fault, ownership confirmation, solver results, and Guard stop reasons together.
 
-### 3.2 使用真实执行身份关联路径、结果与授权
+### 3.2 Bind Paths, Results, and Authorization to Actual Execution Identity
 
-导航端将实际 Action UUID、控制组件启动身份以及路径/目标版本关联。旧目标的结果、旧进程的消息或重复消息不能作为当前目标的运动依据。
+Navigation binds the actual Action UUID, control-component boot identity, and path/goal revisions. Old-goal results, old-process messages, and duplicates cannot authorize the current goal.
 
-Worker 健康心跳和求解结果新鲜度独立判断：管理进程仍存活，不代表求解子进程仍正常产出，也不代表旧结果可以继续使用。结果重复发布不能延长其有效时间。
+Worker heartbeats and solver-result freshness are checked independently. A live supervisor does not prove solver output or permit old results; republishing results cannot extend their validity.
 
-### 3.3 致命故障采用锁存语义
+### 3.3 Fatal Faults Are Latched
 
-FATAL 表示当前运行周期进入不可自动恢复的故障状态。新目标、重复路径、bridge 重建或健康消息恢复，均不能清除该状态。自动 Worker 替换及自动故障恢复未启用。
+FATAL marks a runtime state that cannot automatically recover. New goals, repeated paths, bridge recreation, or renewed health messages cannot clear it. Automatic Worker replacement and fault recovery are disabled.
 
-普通取消、正常完成和允许重试的失败，应与 FATAL 区分。发生 FATAL 后，CogNav 应停止提交新计划，保留原始原因，由导航负责人按受控恢复流程处理；不能将反复发送目标作为恢复策略。
+Distinguish normal cancellation, completion, and retryable failures from FATAL. After FATAL, CogNav must stop new plans, retain the original cause, and let navigation maintainers perform controlled recovery; repeated goals are not a recovery strategy.
 
-### 3.4 上游任务必须持续有效
+### 3.4 Upstream Tasks Must Remain Valid
 
-CogNav bridge 需要向导航端确认：当前 Action 确实属于自己，父决策任务仍有效且仍要求执行。该确认称为 **owner 续租**。
+The CogNav bridge must confirm that it owns the current Action and that its parent decision task remains valid and requests execution. This is **owner lease renewal**.
 
-仅保持 bridge 进程或定时器存活不足以续租。父决策程序失联、输入过期、取消或任务结束后必须停止续租，避免上游已停止而底层仍执行旧路径。
+A live bridge or timer alone is insufficient. Stop renewals after parent disconnection, expired inputs, cancellation, or task completion, preventing continued execution of stale paths.
 
-## 4. ROS 2 接口契约
+## 4. ROS 2 Interface Contract
 
-以下为当前发布配置中的名称。若联调使用 namespace 或 remap，须由双方确认完整映射，不能仅依据源码默认值。
+Names below reflect current release configuration. For namespaces/remaps, both teams must confirm complete mappings rather than relying on source defaults.
 
-### 4.1 路径执行接口
+### 4.1 Path Execution Interface
 
-| 项目 | 定义 |
+| Item | Definition |
 | --- | --- |
 | Action | `/follow_path` |
-| 类型 | `nav2_msgs/action/FollowPath` |
+| Type | `nav2_msgs/action/FollowPath` |
 | `controller_id` | `FollowPath` |
 | `goal_checker_id` | `general_goal_checker` |
-| 导航参考坐标系 | 当前配置为 `map`；以实际有效参数为准 |
-| 客户端责任 | 校验路径坐标、有限数值、有效四元数和所需 TF；维护请求、句柄、取消及终态 |
+| Navigation reference frame | Currently `map`; actual effective parameters take precedence |
+| Client responsibilities | Validate path coordinates, finite numbers, valid quaternions, and required TF; manage requests, handles, cancellation, and terminal states |
 
-CogNav 应区分发送中、已接受、执行中、取消中和终态。发送响应超时不证明目标被拒绝，取消请求已发送也不证明取消完成。旧请求状态未解决前，不应直接创建重复执行。
+CogNav must distinguish sending, accepted, executing, canceling, and terminal states. Response timeout does not prove rejection; a sent cancellation does not prove completion. Do not create duplicate executions while old requests remain unresolved.
 
-### 4.2 状态观察接口
+### 4.2 Status Observation Interfaces
 
-下列话题均为 `std_msgs/msg/String`，内容为 JSON。消费者须按 `schema` 选择消息，并校验字段、时间、序列和身份；消息缺失、过期或无法解析不能视为正常。
+All following topics use `std_msgs/msg/String` containing JSON. Select messages by `schema` and validate fields, time, sequence, and identity. Missing, expired, or unparseable messages are not healthy status.
 
-| 话题 | schema | 用途 |
+| Topic | Schema | Purpose |
 | --- | --- | --- |
-| `/neupan_controller_status` | `r1_neupan_execution_status_v1` | 判断插件/执行状态、执行身份及故障锁存；约 50 ms 周期，Action 结束后继续发布 |
-| `/neupan_worker_health` | `r1_neupan_worker_health_v1` | 判断 Worker 启动身份、代次、状态及首故障；不能替代结果有效性判断 |
-| `/r1_collision_guard/status` | `r1_collision_guard_status_v1` | 判断最终授权与停止/故障原因 |
-| `/r1_localization_health` | `r1_localization_health_v1` | 判断定位健康，配合 TF、里程计及输入时效检查 |
+| `/neupan_controller_status` | `r1_neupan_execution_status_v1` | Plugin/execution status, identity, and fault latching; approximately 50 ms intervals, continuing after Action completion |
+| `/neupan_worker_health` | `r1_neupan_worker_health_v1` | Worker boot identity, generation, status, and first fault; does not replace result validity checks |
+| `/r1_collision_guard/status` | `r1_collision_guard_status_v1` | Final authorization and stop/fault reasons |
+| `/r1_localization_health` | `r1_localization_health_v1` | Localization health alongside TF, odometry, and input freshness |
 
-Controller 状态关键字段为：
+Key Controller status fields:
 
-| 字段 | 含义 |
+| Field | Meaning |
 | --- | --- |
-| `authority_boot_id` | 当前 ControllerServer 执行权威的启动身份 |
-| `controller_boot_id` | 当前控制插件的启动身份 |
-| `navigation_attempt_id` | 当前实际 FollowPath UUID |
-| `sequence`、`monotonic` | 消息序列与同机单调时钟时间 |
-| `plugin_active`、`execution_active` | 插件是否激活、是否存在活动执行 |
-| `run_armed` | 当前运行是否已启用；UI7 就绪后自动设为 true |
-| `fault_latched`、`fault_reason` | 是否锁存故障及其原因 |
+| `authority_boot_id` | Current ControllerServer execution authority boot identity |
+| `controller_boot_id` | Current control plugin boot identity |
+| `navigation_attempt_id` | Actual current FollowPath UUID |
+| `sequence`, `monotonic` | Message sequence and same-host monotonic timestamp |
+| `plugin_active`, `execution_active` | Whether the plugin is active and an execution exists |
+| `run_armed` | Whether the current run is armed; UI7 sets true automatically after readiness |
+| `fault_latched`, `fault_reason` | Whether a fault is latched and its reason |
 
-状态话题只提供观察信息，不授予运动权限。同一话题可能含其他 schema 的诊断消息；不能将任意消息到达都当作目标状态刷新。组件启动身份或 Worker 代次意外变化时，应中止旧执行关联，重新确认系统状态。
+Status topics provide observation, not motion authority. Other diagnostic schemas may share topics; arbitrary arrivals do not refresh goal state. Unexpected component boot or Worker generation changes require retiring old execution associations and reconfirming state.
 
-### 4.3 执行归属确认：owner 协议
+### 4.3 Execution Ownership Confirmation: Owner Protocol
 
-发布话题：`/neupan_execution_owner`，类型：`std_msgs/msg/String`。
+Publish on `/neupan_execution_owner`, type `std_msgs/msg/String`.
 
-必须先获得 accepted goal handle，再从 `goal_id.uuid` 的 16 字节得到**32 位小写十六进制字符串**，作为 `navigation_attempt_id`。不能使用 CogNav 计划编号或自行生成的替代 UUID。编码示意：`bytes(goal_handle.goal_id.uuid).hex()`。
+After obtaining an accepted goal handle, encode the 16 bytes of `goal_id.uuid` as a **32-character lowercase hexadecimal string** for `navigation_attempt_id`. Do not substitute CogNav plan IDs or generated UUIDs. Example: `bytes(goal_handle.goal_id.uuid).hex()`.
 
-bridge 从新鲜 Controller 状态取得与该 UUID 对应的两个 boot ID 后，发送：
+After obtaining both boot IDs for that UUID from fresh Controller status, the bridge sends:
 
 ```json
 {
   "schema": "r1_neupan_execution_owner_v1",
-  "authority_boot_id": "当前 ControllerServer 的启动身份",
-  "controller_boot_id": "当前控制插件的启动身份",
+  "authority_boot_id": "current ControllerServer boot identity",
+  "controller_boot_id": "current control plugin boot identity",
   "navigation_attempt_id": "00112233445566778899aabbccddeeff00",
-  "owner_id": "当前 bridge 实例的唯一标识",
+  "owner_id": "unique identifier of the current bridge instance",
   "sequence": 1,
   "monotonic": 123456.789
 }
 ```
 
-以上为结构示例，运行值必须来自实际目标和当前进程。
+This illustrates structure only; runtime values must come from the actual goal and current processes.
 
-| 约束 | 当前实现 |
+| Constraint | Current Implementation |
 | --- | --- |
-| 首次确认期限 | 执行 begin 后 1 秒内；不是客户端收到响应后重新计时 |
-| 持续确认时效 | 确认后来源时间年龄不得超过 0.5 秒 |
-| 参考发送周期 | 0.1 秒；每次发送前均重新检查准入条件 |
-| 序列 | 正整数，严格递增；相同消息重放不能续租 |
-| 时间 | 有限数值且递增；不能用接收时间替换原时间以延长有效期 |
-| 身份 | 必须匹配当前 boot 和实际 Action；同一执行中 owner 身份不可随意更换 |
-| 协议错误 | 同序列内容冲突、owner 身份冲突等可能触发故障；晚到确认不能清除已锁存故障 |
+| Initial confirmation deadline | Within 1 second of execution begin; not restarted when the client receives a response |
+| Renewal freshness | Source timestamp age at most 0.5 seconds after confirmation |
+| Suggested send interval | 0.1 seconds; recheck admission conditions before every send |
+| Sequence | Strictly increasing positive integers; replay cannot renew a lease |
+| Time | Finite and increasing; reception time cannot replace source time to extend validity |
+| Identity | Must match current boot and actual Action; owner cannot change arbitrarily within an execution |
+| Protocol errors | Conflicting contents at one sequence or conflicting owners may fault; late confirmation cannot clear a latched fault |
 
-此协议依赖**同一操作系统的 monotonic/steady clock**。不能使用 ROS time、UTC 时间或另一台主机的 monotonic 数值。若 CogNav 决策在远端运行，应由机器人本机 bridge 在核实远端父任务有效性后生成 owner。
+This protocol requires **the same operating system's monotonic/steady clock**. Do not use ROS time, UTC, or another host's monotonic values. If CogNav decisions run remotely, an on-robot bridge must verify parent-task validity before generating owner messages.
 
-每次续租至少检查：目标已接受且仍执行、没有取消/退出请求、组件状态当前且身份匹配、父决策程序租约有效、定位及所需观测输入有效。不能通过无条件独立心跳维持续租，否则父程序卡死时可能错误保留执行权限。
+Before every renewal, check acceptance and active execution, absence of cancellation/exit, fresh matching component identities, valid parent-task lease, localization, and required observations. An unconditional independent heartbeat could retain execution authority after parent failure.
 
-### 4.4 管理服务
+### 4.4 Management Services
 
-| 服务 | 类型 | 语义与调用边界 |
+| Service | Type | Semantics and Calling Boundaries |
 | --- | --- | --- |
-| `/neupan_controller/arm` | `std_srvs/srv/Trigger` | 启用当前运行周期；UI7 在空闲、停止证据及定位/Guard 状态有效且无致命故障时自动完成，无需单独操作。此服务保留供诊断使用，CogNav 不重复调用 |
-| `/neupan_controller/can_retry` | `std_srvs/srv/Trigger` | 只查询当前重试许可；不是启用命令，也不是永久许可 |
-| `/neupan_controller/revoke_uncertain_execution` | `std_srvs/srv/Trigger` | 执行归属不确定时撤销当前运行周期。具有 run-wide 锁存效应，可能终止更新的目标；不能替代日常 cancel |
+| `/neupan_controller/arm` | `std_srvs/srv/Trigger` | Arms the current run; UI7 does this automatically when idle, stopped, localization/Guard valid, and free of fatal faults. Retained for diagnostics; CogNav must not call redundantly |
+| `/neupan_controller/can_retry` | `std_srvs/srv/Trigger` | Queries current retry permission; neither an arming command nor permanent permission |
+| `/neupan_controller/revoke_uncertain_execution` | `std_srvs/srv/Trigger` | Revokes the current run when ownership is uncertain; run-wide latching may terminate newer goals, so it cannot replace ordinary cancellation |
 
-正常取消应针对精确 goal handle 请求取消，并跟踪最终结果。取消开始后停止 owner 续租；若取消与续租超时发生竞争，系统可能进入故障终态，不能预设一定返回 CANCELED。执行状态无法确认时，按双方约定采取撤销和停止接入流程，不能假设旧目标已消失。
+Cancel the exact goal handle and track the final result. Stop owner renewal when cancellation starts; racing lease expiry may produce a fault terminal state rather than CANCELED. When execution is uncertain, follow agreed revocation/disconnection procedures instead of assuming the old goal disappeared.
 
-## 5. CogNav 侧需完成的适配
+## 5. Required CogNav Adaptation
 
-当前生产入口位于 `/home/rpp/cognav_ws/objnav_live_round3/robot_live`，由 CogNav 负责人维护。需要完成以下功能后，才能将其视为新版导航的兼容客户端：
+The production entry `/home/rpp/cognav_ws/objnav_live_round3/robot_live` is maintained by CogNav owners. Compatibility with new navigation requires:
 
-1. **状态准入**：订阅并解析 Worker、Controller、Guard 与定位状态；缺失、过期、故障或身份不一致时禁止提交运动计划，保留首次有效故障原因。
-2. **Action 身份关联**：取得 accepted handle 后绑定实际 UUID，与 Controller 当前状态匹配；新目标重新建立关联，取消或结束后及时退役旧关联。
-3. **有条件 owner 续租**：实现第 4.3 节协议，并将续租条件绑定到父决策任务及机器人输入。父程序、观测或任务失效时停止续租。
-4. **取消与不确定状态处理**：覆盖未收到发送响应、取消等待、bridge 退出等情况；不得在旧执行未解决时盲目提交下一份路径。
-5. **故障与重试区分**：FATAL 后停止新计划；普通失败采用有限重试并查询当前许可。重启 CogNav 本身不能清除底层故障。
-6. **诊断输出**：向上层记录计划编号、实际 Action UUID、组件启动身份、Action 状态、首故障和最后状态时间，便于区分决策未提交、授权未成立和底层执行失败。
+1. **Status admission**: Parse Worker, Controller, Guard, and localization status. Reject motion plans for missing, expired, faulted, or mismatched status and retain the first valid fault reason.
+2. **Action identity association**: Bind actual accepted UUIDs to current Controller status; create new associations for new goals and retire old ones promptly after cancellation/completion.
+3. **Conditional owner renewal**: Implement Section 4.3, conditioning renewal on parent-task and robot input validity; stop on parent, observation, or task failure.
+4. **Cancellation/uncertainty handling**: Cover pending send responses, cancel waits, and bridge shutdown; do not blindly submit another path while old execution is unresolved.
+5. **Separate faults and retries**: Stop new plans after FATAL. Use bounded retries with permission checks for ordinary failures; restarting CogNav alone cannot clear underlying faults.
+6. **Diagnostics**: Record plan IDs, actual Action UUIDs, component boot identities, Action state, first faults, and latest status times to distinguish missing decisions, failed authorization, and execution failure.
 
-仓库 `integrations/cognav/` 提供隔离参考实现，包含状态观察、owner 续租与取消处理，但**不是可直接覆盖生产目录的发布包**。应由 CogNav 负责人审查与现有程序的差异后选择性适配；完整生产 driver 的兼容性尚未验证。
+`integrations/cognav/` provides an isolated reference for status observation, owner renewal, and cancellation, but **is not a release for direct replacement of production files**. CogNav maintainers must review differences and selectively adapt; full production driver compatibility remains unverified.
 
-## 6. 修改权限与协作边界
+## 6. Change Authority and Collaboration Boundaries
 
-| 范围 | 维护责任与限制 |
+| Scope | Maintenance Responsibility and Restrictions |
 | --- | --- |
-| CogNav 决策、父任务租约、spool、ROS bridge | CogNav 侧维护，可按接口契约修改；接口语义变更须双方确认 |
-| Worker/IPC、求解结果身份与时间、故障锁存 | 导航侧维护；CogNav 不屏蔽故障、不修改结果时间、不清除运行状态以恢复运动 |
-| ControllerServer、NeuPANController、Nav2 BT、owner/授权协议 | 导航侧维护；不得换回旧组件绕过新版检查，不得用无限重试掩盖失败 |
-| Guard 与速度链 | 导航侧维护；不得删除 Guard、绕过平滑/授权链或新增 `/cmd_vel` 发布者 |
-| UI7、发布目录、ROS 环境加载、Python/求解器依赖 | 导航侧统一维护；不得原地修改 release/install、全局环境或共享虚拟环境以试配 |
-| 地图、定位、TF、标定、模型、mesh 自过滤、限速和超时 | 由对应负责人确认后调整；不得为使机器人运动而临时关闭检查或放宽时限 |
-| arm、故障恢复、底盘运动及实机验收 | 现场人员与导航负责人协调；CogNav 不自动解除故障或执行整套重启 |
+| CogNav decisions, parent leases, spool, ROS bridge | CogNav maintains these under the interface contract; semantic changes require agreement |
+| Worker/IPC, result identity/time, fault latching | Navigation maintains these; CogNav must not mask faults, alter timestamps, or clear runtime state to resume motion |
+| ControllerServer, NeuPANController, Nav2 BT, ownership/authorization | Navigation maintains these; do not bypass checks with old components or hide failures with infinite retries |
+| Guard and velocity chain | Navigation maintains these; do not remove Guard, bypass smoothing/authorization, or add `/cmd_vel` publishers |
+| UI7, releases, ROS setup, Python/solver dependencies | Navigation centrally maintains these; do not modify release/install, global setup, or shared virtual environments in place |
+| Maps, localization, TF, calibration, models, mesh filtering, limits/timeouts | Adjust only with responsible maintainers; do not disable checks or relax deadlines merely to produce motion |
+| Arming, fault recovery, chassis motion, physical acceptance | Coordinate on-site personnel and navigation maintainers; CogNav must not clear faults or restart the whole stack automatically |
 
-CogNav 不应发布导航内部的 `/neupan_execution_context`、`/neupan_planner_result`、`/neupan_motion_grant`、`/neupan_path` 或 `/neupan_goal`。这些接口可以只读观测，不能作为绕开 Action 的控制入口。
+CogNav must not publish internal `/neupan_execution_context`, `/neupan_planner_result`, `/neupan_motion_grant`, `/neupan_path`, or `/neupan_goal` messages. These may be observed read-only, not used to bypass Actions.
 
-当前平滑模式内部速度话题为 `/neupan_nav2_raw_cmd_vel`、`/neupan_nav2_smoothed_cmd_vel`，最终输出为 `/cmd_vel`；其他 profile 以实际映射为准。CogNav 不发布这些速度。RViz/Nav2 BT、CogNav 和 UI8 旧导航之间必须明确任务独占关系，避免同时控制同一底盘。
+Smoothed mode internally uses `/neupan_nav2_raw_cmd_vel` and `/neupan_nav2_smoothed_cmd_vel`, ending at `/cmd_vel`; other profiles follow actual mappings. CogNav must not publish these velocities. Define exclusive task ownership among RViz/Nav2 BT, CogNav, and legacy UI8 to prevent simultaneous chassis control.
 
-UI7 当前不以发布验收批准作为启动前置条件，且启动就绪后自动 arm；owner、授权握手和故障停车仍有效。**允许启动不代表验收通过，也不代表允许旁路运行时检查。**
+UI7 currently starts without release acceptance approval and arms automatically after readiness; ownership, authorization handshakes, and fault stopping remain enforced. **Startup permission neither establishes acceptance nor permits bypassing runtime checks.**
 
-## 7. 联调与实机验证要求
+## 7. Integration and Physical Validation Requirements
 
-已有验证支持部分协议和故障传播行为，但尚未建立完整现场结论。需区分以下证据：
+Existing validation supports some protocol/fault-propagation behaviors, not complete on-site conclusions. Distinguish:
 
-- Action 进入终态：证明软件任务结束。
-- 最终速度输出为零：证明所观测软件输出归零。
-- 实际底盘停止：须通过真实里程计、驱动和现场测量确认；前两项不能代替该结论。
+- Terminal Action state: Software task ended.
+- Final zero velocity: Observed software output reached zero.
+- Physical chassis stop: Requires real odometry, driver data, and on-site measurements; neither preceding item proves it.
 
-建议先进行不接底盘输出的双方联调，至少确认正常提交与完成、父程序失联、输入过期、取消、目标抢占、Worker FATAL、旧目标重发、响应超时及 bridge 重启。每个场景独立记录执行身份、首故障、Action 结果和速度输出，避免仅凭“节点正常”或“有心跳”判断通过。
+First test both sides without chassis output: normal submission/completion, parent disconnection, stale inputs, cancel, preemption, Worker FATAL, old-goal replay, response timeout, and bridge restart. Record execution identity, first fault, Action result, and velocities for each case; node availability or heartbeats alone are insufficient.
 
-完成软件联调并处理导航端已知问题后，再由现场安排实机测试：
+After software integration and resolution of known navigation issues, arrange physical tests on site:
 
-| 待验证项 | 需要确认的实际结果 |
+| Validation Item | Required Physical Outcome |
 | --- | --- |
-| 启动和定位 | 正确加载新版组件，定位与 TF 稳定，无冲突的速度发布者 |
-| 正常导航 | 可接受路径并稳定执行，目标到达、跟踪误差及持续运行表现满足现场要求 |
-| 避障 | 真实障碍、机器人几何和自过滤条件下的行为符合预期 |
-| 取消/抢占 | 旧任务确实停止，新任务不会继承错误权限 |
-| 故障处理 | 求解失效、失源、进程失联等情况下的真实停车时间与距离满足要求 |
-| 恢复与回滚 | 整套恢复后版本、配置和权限一致，不复用旧执行授权 |
+| Startup/localization | Correct components loaded, stable localization/TF, no conflicting velocity publishers |
+| Normal navigation | Accept and stably execute paths; satisfy arrival, tracking error, and sustained-operation requirements |
+| Avoidance | Expected behavior with real obstacles, robot geometry, and self-filtering |
+| Cancel/preemption | Old tasks physically stop; new tasks inherit no incorrect authority |
+| Fault handling | Physical stopping time/distance meet requirements after solver, source, or process failure |
+| Recovery/rollback | Versions, configuration, and authority match after full restoration; no stale execution grants |
 
-**上述实机项目当前均不能视为通过。新版是否改善现场停滞问题、是否具备预期导航效果，需要测试后给出结论。**
+**None of these physical items currently count as passed. Tests must establish whether the new version improves stalls and delivers expected navigation.**
 
-## 8. 版本定位与联调资料
+## 8. Version Identification and Integration Materials
 
-| 项目 | 地址或标识 |
+| Item | Address or Identifier |
 | --- | --- |
-| 主仓库 | `https://github.com/Superandyfre/r1_navigation.git` |
-| 协作分支 | `codex/navigation-environment-snapshots` |
-| 机器人主源码 | `/home/rpp/r1_navigation` |
-| UI7 发布包 | `/home/rpp/neupan_failstop_ws/release_bundles/20261029-unified-02` |
-| 发布包构建源码 | `2787aa3f0ed88890a3bf0a6bddbf1c068512c0b4` |
-| 发布清单 | 发布包内 `releases/a-plus/manifest.json` |
-| 版本定位记录 | `docs/UI7_UNIFIED_VERSION_20261029.json` |
-| 执行归属协议 | `packages/navigation_neupan_bridge/EXECUTION_OWNERSHIP.md` |
-| CogNav 参考适配 | `integrations/cognav/README.md` 及 `integrations/cognav/robot_live/` |
+| Main repository | `https://github.com/Superandyfre/r1_navigation.git` |
+| Collaboration branch | `codex/navigation-environment-snapshots` |
+| Robot main source | `/home/rpp/r1_navigation` |
+| UI7 release | `/home/rpp/neupan_failstop_ws/release_bundles/20261029-unified-02` |
+| Release build source | `2787aa3f0ed88890a3bf0a6bddbf1c068512c0b4` |
+| Release manifest | `releases/a-plus/manifest.json` inside the bundle |
+| Version record | `docs/UI7_UNIFIED_VERSION_20261029.json` |
+| Execution ownership protocol | `packages/navigation_neupan_bridge/EXECUTION_OWNERSHIP.md` |
+| CogNav reference adapter | `integrations/cognav/README.md` and `integrations/cognav/robot_live/` |
 
-分支后续可能前进，联调应记录双方具体 commit 及实际发布清单，不使用“最新版本”作为唯一版本标识。Git 源码不包含全部地图、依赖环境和安装产物；需要恢复机器人环境时由导航端按 `docs/restore.md` 提供对应材料。
+Branches may advance. Record exact commits and actual release manifests on both sides rather than relying on "latest". Git lacks complete maps, environments, and installs; navigation maintainers provide restoration materials under `docs/restore.md`.
 
-联调前 CogNav 侧提供：driver/bridge 版本、启动命令和运行主机、路径坐标系、父任务租约与输入时效、取消/重试策略、Action/topic 映射。导航侧提供：实际发布身份、有效参数、运行组件来源、定位与状态样本、已知问题及现场条件。双方先确认任务独占、失联处理和故障恢复边界，再开始接入测试。
+Before integration, CogNav provides driver/bridge versions, launch command/host, path frame, parent/input leases, cancel/retry policy, and Action/topic mappings. Navigation provides actual release identity, effective parameters, loaded component origins, localization/status samples, known issues, and site conditions. Agree on task exclusivity, disconnection, and recovery boundaries first.
 
-## 路径更新与绕障恢复补充
+## Path Update and Bypass Recovery Addendum
 
-UI7 BT 的常规重规划现在使用绑定当前 FollowPath 身份的可选
-`/update_follow_path`（`r1_neupan_runtime/srv/UpdatePath`）接口，避免每秒终止执行。
-服务接收回执只表示排队；实际路径版本更新、Worker 结果匹配及 Guard 握手继续生效。
-终点变化、取消和故障仍按原流程处理。CogNav 当前实现未修改，不要求立即使用该接口。
+UI7 BT regular replanning now uses the optional `/update_follow_path` interface bound to the current FollowPath identity
+(`r1_neupan_runtime/srv/UpdatePath`), avoiding execution termination every second.
+Service acknowledgement only confirms queuing; actual path revision, matching Worker results, and Guard handshake remain required.
+Endpoint changes, cancellation, and faults follow the existing flow. CogNav is unchanged and need not adopt this interface immediately.
 
-绕障增加接回全局路径、候选拒绝诊断和有限引导重建；候选持续无效时报告受阻，
-不通过降低碰撞距离或放大故障超时强制运动。修改细节与验收范围见
-[UI7 路径连续性与绕障恢复修复](UI7_ROUTE_AND_BYPASS_FIX_20261029.md)。
+Bypass recovery adds global-path rejoining, candidate rejection diagnostics, and bounded guide rebuilding; persistently invalid candidates report blockage
+without reducing collision distances or increasing fault timeouts to force motion. See changes and acceptance scope in
+[UI7 Path Continuity and Bypass Recovery Fixes](UI7_ROUTE_AND_BYPASS_FIX_20261029.md).
 
-新增接口的字段、执行归属及重复相同父请求的限制见
-[执行归属协议](../packages/navigation_neupan_bridge/EXECUTION_OWNERSHIP.md)。
+Fields, execution ownership, and restrictions on repeated identical parent requests are documented in
+[Execution Ownership Protocol](../packages/navigation_neupan_bridge/EXECUTION_OWNERSHIP.md).
