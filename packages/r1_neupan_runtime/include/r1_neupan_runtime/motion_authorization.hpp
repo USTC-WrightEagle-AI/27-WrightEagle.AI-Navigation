@@ -202,11 +202,17 @@ public:
       const double at_start=(started-plan_start)/step_, at_end=(done-plan_start)/step_,
         at_now=(now-plan_start)/step_;
       if (at_start<0. || at_end<0. || at_now<0. || at_start>=controls_.size() ||
-          at_end>=controls_.size() || at_now>=controls_.size()) {return false;}
+          ((at_end>=controls_.size() || at_now>=controls_.size()) && !j.contains("phase_valid_until"))) {return false;}
       const auto & expected=controls_[static_cast<std::size_t>(at_start)];
       const auto & command=j.at("command");
       const double linear=requiredNumber(command,"linear_x",false), angular=requiredNumber(command,"angular_z",false);
       if (std::abs(linear-expected[0])>1e-7 || std::abs(angular-expected[1])>1e-7) {return false;}
+      if (j.contains("phase_valid_until")) {
+        const double until = requiredNumber(j, "phase_valid_until");
+        // Delayed delivery after the cutoff still carries a newer observation.
+        // Record it so an older, longer authorization cannot outlive it.
+        if (until <= started || until > plan_start + step_ * controls_.size()) {return false;}
+      }
       sequence_=sequence;scan_=scan;observation_time_=scan_time;last_=j;proofs_.push_back(j);
       while (proofs_.size()>32) {proofs_.pop_front();}
       return true;
@@ -214,6 +220,11 @@ public:
   }
   const std::optional<Json> & latest() const {return last_;}
   double observationTime() const {return observation_time_;}
+  bool phaseExpired(double now) const
+  {
+    return last_ && last_->contains("phase_valid_until") &&
+           now >= last_->at("phase_valid_until").get<double>();
+  }
   std::int64_t observationScan() const {return scan_;}
   std::optional<std::array<double,2>> action(double now, double input_timeout) const
   {return last_ ? actionFrom(*last_,now,input_timeout) : std::nullopt;}
@@ -223,6 +234,7 @@ public:
     // Guard and Controller receive the same proof on different callbacks.
     // Reuse an earlier, still-fresh proof that Guard has actually acknowledged
     // while a newer proof is in flight; never extend its original timestamps.
+    if (phaseExpired(now)) {return std::nullopt;}
     for (auto it=proofs_.rbegin();it!=proofs_.rend();++it) {
       if (it->at("scan_counter").get<std::int64_t>() <= acknowledged_scan) {
         const auto value=actionFrom(*it,now,input_timeout);
@@ -248,7 +260,8 @@ private:
     const double scan=proof.at("scan_receive_monotonic").get<double>();
     const double pose=proof.at("pose_receive_monotonic").get<double>();
     const double issued=proof.at("published_monotonic").get<double>();
-    if (now<issued || now-scan>input_timeout || now-pose>input_timeout || now-issued>input_timeout) {
+    if (now<issued || now-scan>input_timeout || now-pose>input_timeout || now-issued>input_timeout ||
+      (proof.contains("phase_valid_until") && now >= proof.at("phase_valid_until").get<double>())) {
       return std::nullopt;
     }
     const double knot=(now-source_->published)/step_;
@@ -438,7 +451,7 @@ public:
         handover_pending_continuation_.accept(j,now,config_.input_timeout)) {
       validated_scan_=handover_pending_continuation_.observationScan();
       validated_input_=handover_pending_continuation_.observationTime();
-      if (j.at("valid").get<bool>()) {
+      if (handover_pending_continuation_.action(now,config_.input_timeout)) {
         // Guard may receive this proof just before Controller. Retain the
         // previously certified command only for its unextended validity.
         handover_previous_source_=handover_source_;
@@ -503,7 +516,7 @@ public:
         pending_continuation_.accept(j,now,config_.input_timeout)) {
       validated_scan_=pending_continuation_.observationScan();
       validated_input_=pending_continuation_.observationTime();
-      if (j.at("valid").get<bool>()) {
+      if (pending_continuation_.action(now,config_.input_timeout)) {
         source_=*pending_source_;
         continuation_=std::move(pending_continuation_);
         continuation_rejected_=false;
@@ -620,6 +633,9 @@ public:
     }
     const auto & active = !committed_ && handover_source_ ? handover_source_ : source_;
     if (!active) {return "awaiting_planner_result";}
+    if ((!committed_ && handover_source_ ? handover_continuation_ : continuation_).phaseExpired(now)) {
+      return "trajectory_phase_expired";
+    }
     if (sourceFresh(*active, now)) {return "planner_result_fresh";}
     if (!active->trajectory.empty() &&
       now - active->published >= active->trajectory_step * active->trajectory.size())
@@ -855,6 +871,13 @@ private:
   }
   bool sourceFresh(const Source & source, double now) const
   {
+    // Freshness of the original source cannot extend a newer proof cutoff
+    // for the same trajectory, including during a route handover.
+    if ((source_ && source_->sameIdentity(source) && continuation_.phaseExpired(now)) ||
+      (handover_source_ && handover_source_->sameIdentity(source) && handover_continuation_.phaseExpired(now)) ||
+      (handover_previous_source_ && handover_previous_source_->sameIdentity(source) &&
+      handover_previous_continuation_.phaseExpired(now)))
+    {return false;}
     return now >= source.published && now - source.published <= config_.source_timeout &&
            now >= source.solved && now - source.solved <= config_.source_timeout &&
            now >= source.input && now - source.input <= config_.input_timeout;

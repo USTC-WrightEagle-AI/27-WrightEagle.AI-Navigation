@@ -75,6 +75,7 @@ class ProcessedScanIdentity:
     stamp_ns: int
     received_monotonic: float
     ranges: np.ndarray
+    angle_increment: float = 0.
 
     @property
     def stamp_sec(self) -> float:
@@ -730,7 +731,7 @@ class N115Node(Node):
             self.latest_scan_beam_indices = source_beam_indices
             self.processed_scan_counter = accepted_counter
             self._processed_scan_identity = ProcessedScanIdentity(
-                accepted_counter, stamp_ns, receive, self.latest_scan_ranges)
+                accepted_counter, stamp_ns, receive, self.latest_scan_ranges, abs(float(message.angle_increment)))
             self.latest_scan_update_monotonic = time.monotonic()
             self.latest_scan_metrics = {
                 "scan_processing_ms": (time.perf_counter() - started) * 1000.0,

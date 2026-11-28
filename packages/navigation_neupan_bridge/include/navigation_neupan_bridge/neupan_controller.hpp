@@ -102,6 +102,7 @@ private:
     int path_version{0};
     int goal_version{0};
     bool valid{false};
+    std::string local_recovery_reason;
     std::chrono::steady_clock::time_point received_at{};
   };
 
@@ -212,6 +213,8 @@ private:
   std::int64_t route_preview_id_{0};
   bool observed_route_source_{false};
   double last_route_progress_{0.0};
+  r1_neupan_runtime::LocalRouteRecovery local_recovery_;
+  bool requested_goal_blocked_{false};
   double best_route_remaining_{std::numeric_limits<double>::infinity()};
   double best_route_turn_error_{std::numeric_limits<double>::infinity()};
   double route_turn_remaining_{std::numeric_limits<double>::infinity()};

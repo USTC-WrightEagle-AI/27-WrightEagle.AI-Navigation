@@ -9,6 +9,13 @@ import time
 import threading
 import numpy as np
 
+def motion_reversal_knots(linear_controls):
+    """Control knots marking a change between meaningful travel directions."""
+    linear = np.asarray(linear_controls)
+    moving = np.flatnonzero(np.abs(linear) > .02)
+    return moving[1:][linear[moving[1:]] * linear[moving[:-1]] < 0.]
+
+
 @dataclass(frozen=True)
 class Continuation:
     context: tuple
@@ -22,6 +29,7 @@ class Continuation:
     linear_x: float
     angular_z: float
     minimum_distance_m: float | None
+    phase_valid_until: float | None = None
 
 class TrajectoryContinuation:
     """Keep original plan time fixed and demand a strictly newer scan."""
@@ -36,7 +44,7 @@ class TrajectoryContinuation:
             self._plan = None
             self._last_scan = -1
 
-    def install(self, *, context, request_id, scan_counter, started_monotonic, controls):
+    def install(self, *, context, request_id, scan_counter, started_monotonic, controls, reference_states=None):
         a = np.asarray(controls, dtype=np.float64)
         if (not isinstance(context, tuple) or not context or
                 type(request_id) is not int or request_id < 1 or
@@ -45,8 +53,13 @@ class TrajectoryContinuation:
                 a.ndim != 2 or a.shape[0] != 2 or a.shape[1] < 1 or
                 not np.isfinite(a).all()):
             raise ValueError("invalid_continuation_plan")
+        ref = None if reference_states is None else np.asarray(reference_states, dtype=np.float64)
+        if ref is not None and (ref.shape != (3, a.shape[1] + 1) or not np.isfinite(ref).all()):
+            raise ValueError("invalid_continuation_reference_states")
+        switches = motion_reversal_knots(a[0])
         with self._lock:
-            self._plan = (context, request_id, float(started_monotonic), a.copy())
+            self._plan = (context, request_id, float(started_monotonic), a.copy(),
+                          None if ref is None else ref.copy(), switches)
             self._last_scan = scan_counter
 
     def validate(self, **kwargs):
@@ -54,7 +67,8 @@ class TrajectoryContinuation:
 
     def validate_detailed(self, *, context, scan_counter, scan_received_monotonic,
                           pose_received_monotonic, now, input_timeout, state, points,
-                          point_heights=None, point_scope=None, witness_out=None):
+                          point_heights=None, point_scope=None, witness_out=None, measured_velocity=None, point_error=None,
+                          terminal=False):
         with self._lock:
             plan = self._plan
             if plan is None or context != plan[0]:
@@ -76,12 +90,50 @@ class TrajectoryContinuation:
         duration = min(scan_received_monotonic, pose_received_monotonic) + input_timeout - now
         if duration <= 0.:
             return None, "unavailable"
+        elapsed = now - plan[2]
+        step = self.planner.dt
+        knot = int(elapsed / step)
+        switches = plan[5]
+        phase_valid_until = None
+        if switches.size and knot < plan[3].shape[1]:
+            upcoming = switches[switches > knot]
+            if upcoming.size:
+                phase_valid_until = plan[2] + float(upcoming[0]) * step
+                duration = min(duration, phase_valid_until - now)
+        after_reversal = bool(np.any(switches <= knot))
+        if knot < plan[3].shape[1] and (terminal or after_reversal):
+            reference = plan[4]
+            if reference is None or measured_velocity is None:
+                return None, "motion_phase_unverified"
+            pose = np.asarray(state, dtype=float).reshape(3)
+            velocity = np.asarray(measured_velocity, dtype=float).reshape(2)
+            fraction = elapsed / step - knot
+            heading_step = reference[2, knot + 1] - reference[2, knot]
+            expected = reference[:, knot] + fraction * (reference[:, knot + 1] - reference[:, knot])
+            expected[2] = reference[2, knot] + fraction * math.atan2(math.sin(heading_step), math.cos(heading_step))
+            heading_error = float(pose[2] - expected[2])
+            axes = slice(None) if terminal else slice(0, 1)
+            if (not np.isfinite(velocity).all()
+                    or np.linalg.norm(pose[:2] - expected[:2]) > self.planner.ipath.close_threshold
+                    or abs(math.atan2(math.sin(heading_error), math.cos(heading_error))) >
+                    self.planner.ipath.terminal_bearing_tolerance
+                    or np.any(np.abs(velocity[axes] - plan[3][axes, knot]) >
+                              self.planner.robot.acce_bound.ravel()[axes] + 1.e-6)):
+                return None, "motion_phase_unverified"
+        if duration <= 0.:
+            return None, "motion_phase_unverified"
         witness = {} if witness_out is not None else None
+        certified = {}
         result, reason = self.planner.validate_remaining_trajectory(
-            state, plan[3], now - plan[2], points, with_reason=True, duration_sec=duration,
+            state, plan[3], elapsed, points, with_reason=True, duration_sec=duration,
             **({"point_heights": point_heights} if point_heights is not None else {}),
             **({"point_scope": point_scope} if point_scope is not None else {}),
+            **({"point_error": point_error} if point_error is not None else {}),
+            **({"terminal": True, "certified_duration": certified} if terminal else {}),
             **({"witness_out": witness} if witness is not None else {}))
+        if "seconds" in certified:
+            cutoff = now + certified["seconds"]
+            phase_valid_until = cutoff if phase_valid_until is None else min(phase_valid_until, cutoff)
         finished = now + max(0.0, self.clock() - started)
         with self._lock:
             # Cancellation, replacement or a newer scan invalidates in-flight
@@ -96,7 +148,7 @@ class TrajectoryContinuation:
             return None, reason
         if (finished - scan_received_monotonic > input_timeout or
                 finished - pose_received_monotonic > input_timeout or
-                finished - plan[2] >= plan[3].shape[1] * self.planner.dt):
+                (phase_valid_until is None and finished - plan[2] >= plan[3].shape[1] * step)):
             return None, "unavailable"
         action, minimum = result
         action = np.asarray(action, dtype=np.float64).reshape(-1)
@@ -106,7 +158,8 @@ class TrajectoryContinuation:
             raise ValueError("invalid_continuation_distance")
         return (Continuation(context, plan[1], scan_counter, plan[2],
                             float(scan_received_monotonic), float(pose_received_monotonic),
-                            float(now), float(finished), float(action[0]), float(action[1]), minimum), "validated")
+                            float(now), float(finished), float(action[0]), float(action[1]), minimum,
+                            phase_valid_until), "validated")
 
 
 def make_trajectory_proof(parent_source, continuation, sequence, published_monotonic):
@@ -138,6 +191,13 @@ def make_trajectory_proof(parent_source, continuation, sequence, published_monot
         validated_monotonic=continuation.validated_monotonic,
         published_monotonic=float(published_monotonic), valid=True,
         command=dict(linear_x=continuation.linear_x, angular_z=continuation.angular_z))
+    if continuation.phase_valid_until is not None:
+        # A delayed cutoff still revokes any older, longer proof. The receiver
+        # may record the newer scan but can only execute before this cutoff.
+        if (not math.isfinite(continuation.phase_valid_until) or
+                continuation.phase_valid_until <= continuation.validation_started_monotonic):
+            raise ValueError("invalid_continuation_phase")
+        proof["phase_valid_until"] = continuation.phase_valid_until
     return proof
 
 

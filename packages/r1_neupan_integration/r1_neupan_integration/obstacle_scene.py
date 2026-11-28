@@ -17,6 +17,67 @@ def paired_beam_origins(data, scan_stamp_ns, ranges, indices):
     return (int(words[1]), int(words[2])), encoded
 
 
+def beam_edge_uncertainty(points, heights, beam_indices, origins, ranges, angle_increment):
+    """Per-return radial error and along-surface support in map XY."""
+    points = np.asarray(points)
+    result = np.zeros((3, points.shape[1]))
+    if points.shape[1] == 0 or not np.isfinite(angle_increment) or angle_increment <= 0.:
+        return result
+    valid = origins >= 2
+    width = np.where(valid, ranges * np.sin(angle_increment * .5), 0.)
+    edges = np.diff(points, axis=1)
+    gap = np.linalg.norm(edges, axis=0)
+    pair_width = width[:-1] + width[1:]
+    height_step = np.abs(np.diff(heights))
+    compatible_height = ((np.isfinite(height_step) & (height_step <= pair_width)) |
+                         (np.isnan(heights[:-1]) & np.isnan(heights[1:])))
+    same_surface = (valid[:-1] & valid[1:] & ((origins[:-1] & 1) == (origins[1:] & 1)) &
+                    (np.diff(beam_indices) == 1) & compatible_height &
+                    (np.abs(np.diff(ranges)) <= pair_width) & (gap <= 1.25 * pair_width) & (gap > 1.e-6))
+    left = np.r_[False, same_surface]
+    right = np.r_[same_surface, False]
+    direction = np.divide(edges, gap, out=np.zeros_like(edges), where=same_surface)
+    tangent = np.column_stack((np.zeros(2), direction)) + np.column_stack((direction, np.zeros(2)))
+    norm = np.linalg.norm(tangent, axis=0)
+    # A run's end can lie up to the next beam along its observed surface.
+    # Isolated or ambiguous returns retain a disk instead of joining space.
+    # A sharp corner does not define a common tangent.
+    both = left & right
+    usable = (norm > .5) & (~both | (norm >= 2. * np.cos(np.pi / 12.)))
+    extent = np.where(both, width, 2. * width)
+    result[0] = np.where(usable, 0., np.where(both, 2. * width, width))
+    result[1:] = np.divide(tangent * extent, norm, out=np.zeros_like(tangent), where=usable)
+    return result
+
+
+def extend_beam_edges(points, heights, origins, error, observations, maximum_age):
+    """A recent, matching observation may extend the observed surface interval."""
+    from scipy.spatial import cKDTree
+
+    result = error.copy()
+    reach = np.linalg.norm(error[1:], axis=0)
+    for source in (0, 1):
+        current = np.flatnonzero((reach > 0.) & np.isfinite(heights) & ((origins & 1) == source))
+        recent = observations[:, (observations[7] == source) & (observations[6] < 0.) &
+                              (observations[6] >= -maximum_age)]
+        if not current.size or not recent.shape[1]:
+            continue
+        tree = cKDTree(recent[3:5].T)
+        neighbors = tree.query_ball_point(points[:, current].T, reach[current] * 2.)
+        for index, candidates in zip(current, neighbors):
+            if not candidates:
+                continue
+            offset = recent[3:5, candidates] - points[:, index:index + 1]
+            unit = error[1:, index] / reach[index]
+            projection = np.abs(unit @ offset)
+            cross_track = np.abs(unit[0] * offset[1] - unit[1] * offset[0])
+            same_surface = ((cross_track <= reach[index] / 2.) &
+                            (np.abs(recent[5, candidates] - heights[index]) <= reach[index]))
+            extension = max(reach[index], float(projection[same_surface].max(initial=0.)))
+            result[1:, index] = unit * extension
+    return result
+
+
 def fused_beam_heights(origins, front, rear, base_z, base_pose):
     """Resolve winners to the same stamped observations supplied to arm geometry."""
     if origins is None:

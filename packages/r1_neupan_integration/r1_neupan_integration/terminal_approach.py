@@ -409,6 +409,41 @@ def _component_cells(polygon, heights, poses, resolution):
     return {(x, y, z) for x, y in footprint for z in range(bottom, top + 1)}
 
 
+def observed_terminal_prefix(geometry, state, dense, fused_points, component_rays, resolution):
+    """Check coverage of the newly swept chassis and projecting components.
+
+    The fresh planar scan provides chassis coverage only. The full-height
+    obstacle sweep still includes unpaired returns with unknown height.
+    """
+    if geometry is None or fused_points.shape[1] < 3:
+        return False
+    poses = np.column_stack((state, dense))
+    base = geometry.components[0]
+    occupied = _component_cells(base, (0., 0.), state, resolution)
+    entering = _component_cells(base, (0., 0.), poses, resolution) - occupied
+    if entering:
+        centers = (np.asarray(sorted(entering), dtype=float)[:, :2] + .5) * resolution - state[:2, 0]
+        ranges = np.linalg.norm(centers, axis=1)
+        # Use the two rays bracketing each cell. A large angular gap or a
+        # closer return on either side cannot establish chassis coverage.
+        angles = np.arctan2(centers[:, 1], centers[:, 0])
+        scan = fused_points - state[:2]
+        scan_angles = np.arctan2(scan[1], scan[0])
+        order = np.argsort(scan_angles)
+        bearings, starts = np.unique(scan_angles[order], return_index=True)
+        depth = np.minimum.reduceat(np.linalg.norm(scan[:, order], axis=0), starts)
+        bearings = np.r_[bearings[-1] - 2. * np.pi, bearings, bearings[0] + 2. * np.pi]
+        depth = np.r_[depth[-1], depth, depth[0]]
+        upper = np.searchsorted(bearings, angles, side="right")
+        lower = upper - 1
+        padding = resolution * .5
+        if np.any(np.minimum(depth[lower], depth[upper]) < ranges - padding):
+            return False
+        if np.any((bearings[upper] - bearings[lower]) * ranges > resolution):
+            return False
+    return observed_component_sweeps(geometry, poses, component_rays, resolution)
+
+
 def observed_component_sweeps(geometry, dense, rays, resolution, *, diagnostic=None):
     """Require measured visibility where the current motion enters new space."""
     if diagnostic is None:

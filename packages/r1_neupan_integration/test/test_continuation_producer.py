@@ -6,7 +6,7 @@ import time
 from types import SimpleNamespace
 import unittest
 import numpy as np
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from r1_neupan_integration.n1_15_node import ProcessedScanIdentity
 from r1_neupan_integration.n1_16_node import ContinuationPlan, N116Node
@@ -24,6 +24,8 @@ class Producer(unittest.TestCase):
         node._trace_wait_state = Mock()
         node._continuation_worker = Mock()
         node._continuation_guard_status = None
+        node.observed_odom_received_monotonic = -1.0
+        node.auto_gear_odom_timeout_sec = .25
         node.scan_counter = 4
         node._processed_scan_identity = None
         self.now = now = time.monotonic()
@@ -68,6 +70,91 @@ class Producer(unittest.TestCase):
         newer = SimpleNamespace(counter=11, stamp_sec=42.1, received_monotonic=self.now + .1)
         node._processed_scan_identity = newer
         self.assertIs(node._next_processed_scan(), newer)
+
+    def test_newest_fully_paired_frame_wins_without_mixing_scan_arrays(self):
+        node = self.node
+        header = 800_000_000_000
+        node.get_clock = Mock()
+        node.get_clock().now().nanoseconds = header + 100_000_000
+        node._dynamic_neupan_geometry_enabled = True
+        node._uses_fused_origins = True
+        node._bound_fused_origins = (-1, None)
+        node._arm_obstacle_scenes = Mock()
+        node._arm_obstacle_scenes.snapshot.return_value = {
+            "front": {"stamp_ns": header}, "rear": {"stamp_ns": header}}
+        ranges = np.array([.7], dtype=np.float32)
+        word = (int(ranges.view(np.uint32)[0]) << 32) | 3
+        old = ProcessedScanIdentity(4, header, self.now - .1, ranges)
+        newer = ProcessedScanIdentity(5, header + 50_000_000, self.now - .05, ranges)
+        node._fused_origins = {header: [header, header, header, word]}
+        node.latest_scan_beam_indices = np.array([0])
+        node.latest_local_scan_points = node.obstacle_points = np.array([[.7], [.1]])
+        node._processed_scene_history = [node._capture_processed_scene(old)]
+        node.latest_local_scan_points = node.obstacle_points = np.array([[.5], [.2]])
+        picked, sources = node._select_processed_scene(newer, 3, self.now)
+        self.assertIs(picked.scan, old)
+        np.testing.assert_array_equal(picked.world, [[.7], [.1]])
+        self.assertEqual(sources[0][0], (header, header))
+        self.assertEqual(node._scene_waiting_scan, newer.counter)
+        picked, _ = node._select_processed_scene(newer, 4, self.now)
+        self.assertIs(picked.scan, newer)
+        np.testing.assert_array_equal(picked.world, [[.5], [.2]])
+
+    def test_pairing_wait_does_not_replace_a_mature_latest_scan_with_history(self):
+        node = self.node
+        node._dynamic_neupan_geometry_enabled = True
+        node._uses_fused_origins = True
+        node._bound_fused_origins = (-1, None)
+        node._arm_obstacle_scenes = Mock()
+        stamp = 42_000_000_000
+        node.get_clock = Mock()
+        node.get_clock().now().nanoseconds = stamp + 260_000_000
+        old = ProcessedScanIdentity(4, stamp, self.now - .25, np.ones(1, dtype=np.float32))
+        latest = ProcessedScanIdentity(5, stamp + 140_000_000, self.now - .10, old.ranges)
+        word = (int(old.ranges.view(np.uint32)[0]) << 32) | 3
+        node._fused_origins = {stamp: [stamp, stamp, stamp, word]}
+        node._arm_obstacle_scenes.snapshot.return_value = {
+            "front": {"stamp_ns": stamp}, "rear": {"stamp_ns": stamp}}
+        node.latest_scan_beam_indices = np.array([0])
+        node.obstacle_points = node.latest_local_scan_points = np.array([[.4], [.1]])
+        node._processed_scene_history = [node._capture_processed_scene(old)]
+        node.obstacle_points = node.latest_local_scan_points = np.array([[.8], [.0]])
+        with patch("r1_neupan_integration.n1_16_node.time.monotonic", return_value=self.now):
+            frame, bound = node._select_processed_scene(latest, 3, self.now)
+        self.assertIs(frame.scan, latest)
+        self.assertIsNone(bound)
+        np.testing.assert_array_equal(frame.world, [[.8], [.0]])
+
+    def test_observation_age_preserves_the_fused_sources_original_stamp(self):
+        node = self.node
+        node.get_clock = Mock()
+        node.get_clock().now().nanoseconds = 42_750_000_000
+        scan = ProcessedScanIdentity(9, 42_700_000_000, self.now - .02, np.ones(2))
+        frame = SimpleNamespace(scan=scan)
+        bound = ((42_100_000_000, 42_690_000_000), np.array([2, 3], dtype=np.uint32)), {}
+        self.assertAlmostEqual(node._processed_observation_start(frame, bound, self.now), self.now - .65)
+
+    def test_terminal_beam_errors_keep_the_side_with_exact_height(self):
+        node = self.node
+        node._chassis_height = (-.08, .25)
+        node._terminal_visibility_rays = Mock(return_value=None)
+        identity = ProcessedScanIdentity(5, 100, self.now, np.ones(4), .02)
+        frame = SimpleNamespace(scan=identity, beam_indices=np.arange(4), base_z=0., base_pose=None)
+        points = np.array([[1., 1., -1., -1.], [0., .019, 0., .019]])
+        bound = ((100, 101), np.array([2, 4, 3, 5], dtype=np.uint32)), {"front": {"stamp_ns": 100}}
+        for known, heights, sources in (
+            (slice(0, 2), [.20, .20, np.nan, np.nan], (("fused", 100, 4), ("front", 100, 2), ("rear", 99, 2))),
+            (slice(2, 4), [np.nan, np.nan, .20, .20], (("fused", 100, 4), ("front", 99, 2), ("rear", 101, 2))),
+        ):
+            heights = np.array(heights)
+            scope = np.zeros(4, dtype=np.uint8)
+            origins, rays = node._terminal_beams(bound, heights, scope, sources)
+            np.testing.assert_array_equal(rays, np.arange(4)[known])
+            errors = node._terminal_obstacle_error(frame, bound, points, heights, scope, sources)
+            assert np.all(errors[2, known] > .019)
+            missing = origins == 0
+            assert np.all(errors[0, missing] > .009)
+            assert not np.any(errors[1:, missing])
 
     def test_visualization_is_scheduled_after_authorized_source(self):
         # Prevent a slow path serializer or DDS publisher from delaying the
@@ -257,6 +344,25 @@ class Producer(unittest.TestCase):
         scheduled = [p.source["request_id"] for p in node._continuation_sources(node._execution_store.active, self.now + .02)]
         self.assertEqual(scheduled, [1, 3])
         self.assertEqual(node._replacement_to_validate_first(node._execution_store.active, self.now + .02), 3)
+
+
+    def test_queued_replacement_gets_priority_around_active_reversal(self):
+        node = self.node
+        parent = dict(
+            self.parent, planner_result_monotonic=self.now - .05,
+            trajectory=dict(step_sec=.2, controls=[[.2, 0.], [.1, 0.], [0., 0.], [-.1, 0.], [-.2, 0.]]))
+        node._continuation_plans[1] = ContinuationPlan(parent, 1)
+        replacement = dict(self.parent, request_id=2, cycle_id=2, scan_counter=2,
+                           planner_result_monotonic=self.now + .3)
+        node._remember_continuation(replacement, node._execution_store.active)
+        for offset, deadline, expected in ((.3, None, 0), (.3, .4, 2), (.4, None, 2), (.57, None, 2)):
+            node._continuation_plans[1].evidence_deadline = None if deadline is None else self.now + deadline
+            now = self.now + offset
+            node._continuation_status_callback(SimpleNamespace(data=json.dumps(dict(
+                self.fields, schema="r1_collision_guard_status_v1", monotonic=now,
+                trajectory_active_request_id=1, trajectory_pending_request_id=2,
+                continuation_parent_request_id=1, output_linear_x=.10, output_angular_z=0.))))
+            self.assertEqual(node._replacement_to_validate_first(node._execution_store.active, now), expected)
 
 
 if __name__ == "__main__":

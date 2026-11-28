@@ -242,7 +242,7 @@ def _planner_exact_state(planner: Any) -> dict[str, Any]:
         "planner": _state_attrs(
             planner,
             ("T", "dt", "ref_speed", "collision_threshold", "cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode", "candidate_search_cursor", "last_valid_avoidance_seed",
-             "motion_intent", "_explicit_escape_preference", "_goal_stop", "_route_rejoin", "_blocked_route"),
+             "motion_intent", "_explicit_escape_preference", "_goal_stop", "_goal_recovery_cursor", "_route_rejoin", "_blocked_route"),
         ),
         "ipath": _state_attrs(
             ipath,
@@ -262,7 +262,7 @@ def _planner_exact_state(planner: Any) -> dict[str, Any]:
         "state_contract": {
             "planner": ["cur_vel_array", "info", "preferred_avoidance_side", "preferred_avoidance_mode",
                         "candidate_search_cursor", "last_valid_avoidance_seed", "motion_intent",
-                        "_explicit_escape_preference", "_goal_stop", "_route_rejoin", "_blocked_route"],
+                        "_explicit_escape_preference", "_goal_stop", "_goal_recovery_cursor", "_route_rejoin", "_blocked_route"],
             "initial_path": [
                 "initial_path", "curve_list", "curve_index", "point_index",
                 "waypoints", "interval", "loop", "arrive_flag",
@@ -318,7 +318,7 @@ def _restore_planner_state(planner: Any, snapshot: dict[str, Any]) -> None:
         planner.candidate_search_cursor = planner_state["candidate_search_cursor"]
 
     for name in ("last_valid_avoidance_seed", "motion_intent", "_explicit_escape_preference",
-                 "_goal_stop", "_route_rejoin", "_blocked_route"):
+                 "_goal_stop", "_goal_recovery_cursor", "_route_rejoin", "_blocked_route"):
         if name in planner_state:
             setattr(planner, name, _as_numpy_tree(planner_state[name]))
 
@@ -1312,11 +1312,15 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
             completion_tolerances = request.get("completion_tolerances")
             completion_goal = active_goal_pose if completion_tolerances is not None else None
             completion_observed = False
+            goal_pose_observed = None
+            terminal_prefix_observed = None
+            packed_point_error = request.get("terminal_point_error")
+            terminal_point_error = None if packed_point_error is None else _unpack_array(packed_point_error)
             try:
                 if terminal_observed is not None:
                     from .terminal_approach import (
                         TerminalProgress, admissible_result, follows_current_route, goal_only,
-                        observed_approach, observed_translation,
+                        observed_approach, observed_terminal_prefix, observed_translation,
                         reference_is_clear, selected_turn_is_clear, terminal_controls, terminal_references,
                     )
 
@@ -1333,10 +1337,25 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     if completion_goal is not None and terminal_observed and points is not None:
                         if ray_indices is not None and extents is not None:
                             rays = _unpack_array(ray_indices)
-                            completion_observed = observed_approach(
-                                observed_state, completion_goal, points[:, rays],
-                                np.ones(rays.size, dtype=bool), extents[0],
-                                planner.ipath.yaw_arrive_threshold, longitudinal_extent=extents[1])
+
+                            def goal_pose_observed(pose):
+                                return observed_approach(
+                                    observed_state, pose, points[:, rays],
+                                    np.ones(rays.size, dtype=bool), extents[0],
+                                    planner.ipath.yaw_arrive_threshold, longitudinal_extent=extents[1])
+
+                            completion_observed = goal_pose_observed(completion_goal)
+                    fused_count = request.get("terminal_fused_count", 0)
+                    if (completion_goal is not None and points is not None and
+                            isinstance(fused_count, int) and 0 < fused_count <= points.shape[1]):
+                        packed_rays = request.get("component_rays")
+                        footprint_rays = None if packed_rays is None else _unpack_array(packed_rays)
+                        fused_points = points[:, :fused_count]
+
+                        def terminal_prefix_observed(dense):
+                            return observed_terminal_prefix(
+                                planner.pan.dynamic_geometry, observed_state, dense, fused_points, footprint_rays,
+                                planner.ipath.close_threshold)
                     terminal_distance = np.linalg.norm(observed_state[:2] - active_goal_pose[:2])
                     terminal_expired = terminal_committed and terminal_progress.exhausted(
                         observed_state, active_goal_pose, core_started_monotonic,
@@ -1452,7 +1471,12 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                             observation_id=int(request["scan_counter"]),
                             completion_goal=completion_goal, completion_tolerances=completion_tolerances,
                             completion_observed=completion_observed,
-                            translation_observed=translation_observed,
+                            translation_observed=translation_observed, goal_pose_observed=goal_pose_observed,
+                            terminal_point_error=terminal_point_error,
+                            terminal_prefix_observed=terminal_prefix_observed,
+                            terminal_stop_latency=request.get("terminal_stop_latency", 0.),
+                            terminal_handoff=request.get("terminal_handoff"),
+                            terminal_observed_at=request.get("terminal_observed_at"),
                         )
                     if observed_route_only and info.get("stop"):
                         _restore_planner_state(planner, previous_tracking)
@@ -1479,7 +1503,8 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                                     observed_state=observed_state, route_goal=route_goal,
                                     observation_id=int(request["scan_counter"]),
                                     completion_goal=completion_goal, completion_tolerances=completion_tolerances,
-                                    completion_observed=completion_observed)
+                                    completion_observed=completion_observed, goal_pose_observed=goal_pose_observed,
+                                    terminal_point_error=terminal_point_error)
                             else:
                                 terminal_deferred = True
                                 action = np.zeros((2, 1))
@@ -1541,6 +1566,7 @@ def _worker_main(conn: Any, spec: dict[str, Any]) -> None:
                     "terminal_fallback": terminal_abandoned,
                     "route_tracking": info.get("route_tracking"),
                     "passed_turn_status": info.get("passed_turn_status"),
+                    "goal_region_witness": info.get("goal_region_witness"),
                     "requested_goal_error": info.get("requested_goal_error"),
                     "goal_stop_rejection": info.get("goal_stop_rejection"),
                     "dynamic_input_points": int(getattr(planner, "info", {}).get("dynamic_input_points", 0)),

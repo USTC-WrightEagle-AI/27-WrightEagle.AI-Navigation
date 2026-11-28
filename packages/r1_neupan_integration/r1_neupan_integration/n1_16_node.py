@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from collections import deque
 from dataclasses import dataclass
 import json
 import math
@@ -45,9 +46,11 @@ from r1_neupan_integration.n2_3_contract import make_context, make_planner_envel
 from r1_neupan_integration.forward_only import ForwardOnlyConfig, ForwardOnlyController
 from r1_neupan_integration.latest_input_scheduler import LatestInputScheduler
 from r1_neupan_integration.latency_compensation import SolveLatency, predict_pose
+from r1_neupan_integration.trajectory_continuation import motion_reversal_knots
 
 
 _FUSED_SCENE_PENDING = object()
+_FUSED_PAIRING_WAIT_SEC = .065
 
 def encode_semantic(payload: dict[str, Any]) -> str:
     """Normalize NumPy values without changing finite-value validation."""
@@ -113,12 +116,27 @@ N116_TIMING_FIELDS = [
 ]
 
 
+@dataclass(frozen=True)
+class ProcessedScene:
+    scan: Any
+    local: np.ndarray | None
+    world: np.ndarray | None
+    beam_indices: np.ndarray | None
+    base_pose: np.ndarray | None
+    base_z: float
+    updated: float
+    metrics: dict
+    filters: dict
+
+
 @dataclass
 class ContinuationPlan:
     source: dict
     last_scan: int
     handled: int = 0
     proof_sequence: int = 0
+    evidence_deadline: float | None = None
+    terminal_witness: bool = False
 
     @property
     def end_monotonic(self):
@@ -362,6 +380,7 @@ class N116Node(N115Node):
         self._fused_origins = {}
         self._bound_fused_origins = (None, None)
         self._scene_waiting_scan = None
+        self._processed_scene_history = deque(maxlen=4)
         self._uses_fused_origins = False
         if getattr(self, "_dynamic_neupan_geometry_enabled", False):
             import yaml
@@ -369,7 +388,9 @@ class N116Node(N115Node):
                 config = yaml.safe_load(config_file)
             receding = int(self.get_parameter("planner_receding_override").value) or int(config["receding"])
             self._dynamic_horizon_sec = receding * float(config["step_time"])
-            self._terminal_yaw_tolerance = float(config.get("ipath", {}).get("yaw_arrive_threshold", .05))
+            path_config = config.get("ipath", {})
+            self._terminal_yaw_tolerance = float(path_config.get("yaw_arrive_threshold", .05))
+            self._terminal_handover_distance = float(path_config.get("terminal_handover_distance", .50))
             if not math.isfinite(self._dynamic_horizon_sec) or self._dynamic_horizon_sec <= 0.:
                 raise ValueError("invalid dynamic geometry horizon")
             from .arm_obstacle_scenes import LatestArmObstacleScenes
@@ -517,7 +538,7 @@ class N116Node(N115Node):
         exact = ({} if origins is None else
                  self._arm_obstacle_scenes.snapshot(origins[0], exact=True, share_points=True))
         if (not same_scan and len(exact) != 2 and
-                time.monotonic() - scan.received_monotonic < .065):
+                time.monotonic() - scan.received_monotonic < _FUSED_PAIRING_WAIT_SEC):
             self._scene_waiting_scan = scan.counter
             return _FUSED_SCENE_PENDING
         self._scene_waiting_scan = None
@@ -539,6 +560,79 @@ class N116Node(N115Node):
             bound_scene = (origins, self._arm_obstacle_scenes.snapshot(origins[0], share_points=True))
         self._bound_fused_origins = (scan.counter, bound_scene)
         return bound_scene
+
+    def _capture_processed_scene(self, scan):
+        base_pose = getattr(self, "latest_scan_base_pose", None)
+        if base_pose is None:
+            base_pose = getattr(self, "base_pose_world", None)
+        base_z = float(base_pose[2, 3]) if base_pose is not None else float(getattr(self, "base_height_map", 0.))
+        return ProcessedScene(
+            scan, getattr(self, "latest_local_scan_points", None), getattr(self, "obstacle_points", None),
+            getattr(self, "latest_scan_beam_indices", None), base_pose, base_z,
+            float(getattr(self, "latest_scan_update_monotonic", -1.)),
+            dict(getattr(self, "latest_scan_metrics", {})), dict(getattr(self, "latest_scan_filter", {})))
+
+    def _select_processed_scene(self, scan, last_used, now):
+        """Select the newest usable scan and its immutable source records."""
+        latest = self._capture_processed_scene(scan)
+        if not getattr(self, "_dynamic_neupan_geometry_enabled", False):
+            return latest, None
+        if getattr(self, "_uses_fused_origins", False):
+            from .obstacle_scene import paired_beam_origins
+            ros_now = self.get_clock().now().nanoseconds
+            history = getattr(self, "_processed_scene_history", ())
+            waiting_for_latest = now - scan.received_monotonic < _FUSED_PAIRING_WAIT_SEC
+            frames = [latest]
+            if waiting_for_latest:
+                frames.extend(old for old in reversed(history) if old.scan.counter < scan.counter)
+            latency = getattr(self, "_solve_latency", None)
+            solve_latency = latency.estimate() if latency is not None else 0.
+            for frame in frames:
+                stamp = frame.scan.stamp_ns
+                data = self._fused_origins.get(stamp)
+                if (frame.scan.counter <= last_used or data is None or frame.beam_indices is None
+                        or frame.world is None or now - frame.scan.received_monotonic >= self._continuation_timeout):
+                    continue
+                origins = paired_beam_origins(data, stamp, frame.scan.ranges, frame.beam_indices)
+                if origins is None:
+                    continue
+                stamps = (stamp, *origins[0])
+                origin_age = (ros_now - min(stamps)) * 1.e-9
+                if max(stamps) > ros_now or origin_age >= self._continuation_timeout:
+                    continue
+                if (frame is not latest and max(origin_age, now - frame.scan.received_monotonic)
+                        + solve_latency + _FUSED_PAIRING_WAIT_SEC >= self._continuation_timeout):
+                    continue
+                records = self._arm_obstacle_scenes.snapshot(origins[0], exact=True, share_points=True)
+                if not records:
+                    continue
+                if len(records) != 2:
+                    # Nearby unpaired records still contribute obstacles.
+                    # Only exact records may annotate the fused beams.
+                    records = {**self._arm_obstacle_scenes.snapshot(origins[0], share_points=True), **records}
+                bound_counter, cached = self._bound_fused_origins
+                if (bound_counter == frame.scan.counter and cached is not None and len(cached[1]) == len(records) and
+                        all(cached[1].get(kind) is record for kind, record in records.items())):
+                    bound = cached
+                else:
+                    bound = origins, records
+                    self._bound_fused_origins = frame.scan.counter, bound
+                self._scene_waiting_scan = scan.counter if frame.scan.counter < scan.counter else None
+                return frame, bound
+        return latest, self._origins_for_processed_scan(scan)
+
+    def _processed_observation_start(self, frame, bound_scene, now):
+        """Keep the original capture time of every source represented in the scan."""
+        stamps = [frame.scan.stamp_ns]
+        if bound_scene is not None:
+            sources, encoded = bound_scene[0]
+            stamps.extend(stamp for index, stamp in enumerate(sources)
+                          if np.any((encoded >= 2) & ((encoded & 1) == index)))
+        ros_now = self.get_clock().now().nanoseconds
+        oldest = min(stamps)
+        if 0 < oldest <= ros_now:
+            return min(frame.scan.received_monotonic, now - (ros_now - oldest) * 1.e-9)
+        return frame.scan.received_monotonic
 
     def _make_arm_obstacle_scene(self, points, scan_stamp, snapshot, base_z, base_pose=None,
                                  bound_scene=None):
@@ -606,6 +700,46 @@ class N116Node(N115Node):
                 sensor = np.full(hits.shape[1], sensor_index)
                 segments.append(np.vstack((start, end, sampled, sensor)).astype(np.float32))
         return np.hstack(segments) if segments else None
+
+    def _terminal_beams(self, bound_scene, heights, scope, sources):
+        """Keep exact source evidence independently for each fused return."""
+        count = sources[0][2]
+        stamps, origins = (None, np.zeros(count, dtype=np.uint32)) if bound_scene is None else bound_scene[0]
+        if stamps is not None:
+            origins = origins.copy()
+            for source, stamp in enumerate(stamps):
+                if source + 1 >= len(sources) or sources[source + 1][1] != stamp:
+                    origins[(origins & 1) == source] = 0
+        top = self._chassis_height[1] if self._chassis_height else np.inf
+        low = (np.isfinite(heights[:count]) & (heights[:count] <= top)) | (
+            (origins >= 2) & ((origins & 1) == 1) & (scope[:count] == 1))
+        return origins, np.flatnonzero(low)
+
+    def _terminal_obstacle_error(self, frame, bound_scene, points, heights, scope, sources):
+        if frame.beam_indices is None:
+            return None
+        from .obstacle_scene import beam_edge_uncertainty, extend_beam_edges
+        count = sources[0][2]
+        if frame.beam_indices.size != count:
+            return None
+        origins, low_rays = self._terminal_beams(bound_scene, heights, scope, sources)
+        ranges = frame.scan.ranges[frame.beam_indices]
+        spacing = frame.scan.angle_increment
+        beam_error = beam_edge_uncertainty(points[:, :count], heights[:count], frame.beam_indices, origins,
+                                          ranges, spacing)
+        recent = (None if bound_scene is None or not np.any(origins >= 2) else
+                  self._terminal_visibility_rays(bound_scene[0][0], frame.base_z, frame.base_pose))
+        if recent is not None:
+            max_age = min(float(self.get_parameter("dynamic_scene_max_skew_sec").value), self._continuation_timeout)
+            beam_error = extend_beam_edges(points[:, :count], heights[:count], origins, beam_error, recent, max_age)
+        error = np.zeros((3, points.shape[1]))
+        error[:, low_rays] = beam_error[:, low_rays]
+        # A raw unpaired return still has angular resolution, but supplies
+        # neither a surface tangent nor a known height.
+        unpaired = np.flatnonzero(origins < 2)
+        if np.isfinite(spacing) and spacing > 0.:
+            error[0, unpaired] = ranges[unpaired] * np.sin(spacing / 2.)
+        return error
 
     def _shared_arm_obstacle_scene(self, points, scan_stamp, snapshot, base_z, base_pose, bound_scene):
         # All of these objects are immutable snapshots. Never reuse a scene
@@ -723,7 +857,20 @@ class N116Node(N115Node):
         if not target:
             return 0
         lane = plans.get(current)
-        if lane is None or now >= lane.end_monotonic - lane.source["trajectory"]["step_sec"]:
+        if lane is None:
+            return target
+        trajectory = lane.source["trajectory"]
+        step_sec = trajectory["step_sec"]
+        controls = trajectory["controls"]
+        proof_end = lane.evidence_deadline
+        if (now >= lane.end_monotonic - step_sec or
+                (proof_end is not None and 0. <= proof_end - now <= step_sec)):
+            return target
+        # Prioritize the replacement around an active gear change, including
+        # a scan that arrives just after the old phase proof expires.
+        elapsed = now - lane.source["planner_result_monotonic"]
+        switches = motion_reversal_knots([linear for linear, _ in controls]) * step_sec
+        if np.any(np.abs(switches - elapsed) <= step_sec):
             return target
         status = self._continuation_guard_status
         parent_id = status.get("continuation_parent_request_id")
@@ -731,11 +878,7 @@ class N116Node(N115Node):
                 abs(status.get("output_linear_x", 1.)) > .005 or
                 abs(status.get("output_angular_z", 1.)) > .005):
             return 0
-        trajectory = lane.source["trajectory"]
-        step_sec = trajectory["step_sec"]
-        elapsed = now - lane.source["planner_result_monotonic"]
         knot = max(0, int(elapsed / step_sec))
-        controls = trajectory["controls"]
         stationary_tail = all(abs(v) <= .005 and abs(w) <= .005
                               for v, w in controls[knot:])
         horizon_finishing = (now >= lane.end_monotonic - step_sec or
@@ -744,7 +887,7 @@ class N116Node(N115Node):
                              abs(status.get("actual_angular_z", 1.)) <= .04)
         return target if stationary_tail and (stationary_actual or horizon_finishing) else 0
 
-    def _remember_continuation(self, planner_result, active):
+    def _remember_continuation(self, planner_result, active, *, reference_states=None, terminal_witness=False):
         worker = self._continuation_worker
         request_id = planner_result["request_id"]
         trajectory = planner_result["trajectory"]
@@ -760,9 +903,10 @@ class N116Node(N115Node):
         worker.install(context=self._continuation_context(planner_result), request_id=request_id,
                        scan_counter=planner_result["scan_counter"],
                        started_monotonic=planner_result["planner_result_monotonic"],
-                       controls=np.asarray(trajectory["controls"], dtype=np.float64).T, retain=retain)
+                       controls=np.asarray(trajectory["controls"], dtype=np.float64).T, retain=retain,
+                       reference_states=reference_states)
         self._continuation_plans[request_id] = ContinuationPlan(
-            planner_result, planner_result["scan_counter"])
+            planner_result, planner_result["scan_counter"], terminal_witness=terminal_witness)
         self._wake_continuation()
 
     def _publish_continuation_event(self, lane, event, now):
@@ -774,6 +918,8 @@ class N116Node(N115Node):
         outcome = event["outcome"]
         if outcome not in ("validated", "obstacle_conflict"):
             self._trace_wait_state("continuation_validation", outcome=outcome, request_id=parent["request_id"])
+            if outcome == "motion_phase_unverified":
+                self._planner_input_updated()
             return
         if (now - min(event["scan_receive_monotonic"], event["pose_receive_monotonic"]) >
                 self._continuation_timeout or now >= lane.end_monotonic):
@@ -787,6 +933,11 @@ class N116Node(N115Node):
         message.data = json.dumps(proof, allow_nan=False, sort_keys=True)
         self._continuation_pub.publish(message)
         lane.proof_sequence = sequence
+        if outcome == "obstacle_conflict" or proof.get("phase_valid_until") is not None:
+            self._planner_input_updated()
+        lane.evidence_deadline = (min(lane.end_monotonic,
+            min(event["scan_receive_monotonic"], event["pose_receive_monotonic"]) + self._continuation_timeout,
+            proof.get("phase_valid_until", math.inf)) if outcome == "validated" else None)
         # Opt-in, sampled diagnostic; never alters proof timestamps or schema.
         trace = event.get("latency_trace")
         if getattr(self, "_continuation_latency_trace", False) and trace:
@@ -853,10 +1004,13 @@ class N116Node(N115Node):
             identity = self._processed_scan_identity
             if identity is None or self.latest_local_scan_points is None:
                 return
-            scan = identity.counter
-            lanes = [lane for lane in lanes if scan > lane.last_scan]
+            lanes = [lane for lane in lanes if identity.counter > lane.last_scan]
             if not lanes:
                 return
+            frame, bound_scene = self._select_processed_scene(identity, min(lane.last_scan for lane in lanes), now)
+            if bound_scene is _FUSED_SCENE_PENDING:
+                return
+            scan = frame.scan.counter
             geometry = None
             if getattr(self, "_dynamic_neupan_geometry_enabled", False):
                 snapshot = self._arm_geometry_snapshot
@@ -869,17 +1023,12 @@ class N116Node(N115Node):
                             "chassis_height": self._chassis_height,
                             "created_monotonic": time.monotonic(),
                             "received_monotonic": snapshot.received_monotonic}
-            local = self.latest_local_scan_points
-            world = self.obstacle_points
-            stamp = identity.stamp_sec
-            bound_scene = None if geometry is None else self._origins_for_processed_scan(identity)
-            if bound_scene is _FUSED_SCENE_PENDING:
-                return
-            received = identity.received_monotonic
-            base_pose = getattr(self, "latest_scan_base_pose", None)
-            if base_pose is None:
-                base_pose = getattr(self, "base_pose_world", None)
-            base_z = float(base_pose[2, 3]) if base_pose is not None else float(getattr(self, "base_height_map", 0.0))
+            local, world = frame.local, frame.world
+            measured = ((self.observed_linear_x, self.observed_angular_z)
+                        if 0.0 <= now - self.observed_odom_received_monotonic <= self.auto_gear_odom_timeout_sec else None)
+            stamp = frame.scan.stamp_sec
+            received = frame.scan.received_monotonic
+            base_pose, base_z = frame.base_pose, frame.base_z
         def lookup_pose(stamp_sec):
             when = (rclpy.time.Time() if stamp_sec is None else
                     rclpy.time.Time(nanoseconds=int(round(stamp_sec * 1e9))))
@@ -895,13 +1044,18 @@ class N116Node(N115Node):
             self._trace_wait_state("continuation_scene_tf")
             return
         scene_extras = {}
+        terminal_error = None
         if geometry is not None:
             combined, heights, scope, _, oldest, sources = self._shared_arm_obstacle_scene(
                 scene["points"], stamp, snapshot, base_z, base_pose, bound_scene)
             scene["points"] = combined
-            scene["scan_received_monotonic"] = min(scene["scan_received_monotonic"],oldest)
+            scene["scan_received_monotonic"] = min(
+                scene["scan_received_monotonic"], oldest,
+                self._processed_observation_start(frame, bound_scene, time.monotonic()))
             scene_extras = {"geometry": geometry, "point_heights": heights, "point_scope": scope,
                             "point_sources": sources}
+            if any(lane.terminal_witness for lane in lanes):
+                terminal_error = self._terminal_obstacle_error(frame, bound_scene, combined, heights, scope, sources)
         with self.state_lock:
             current = self._execution_store.active
             now = time.monotonic()
@@ -920,7 +1074,8 @@ class N116Node(N115Node):
                         pose_received_monotonic=scene["pose_received_monotonic"],
                         input_timeout=self._continuation_timeout, state=scene["state"], points=scene["points"],
                         retain_pending=scheduled_ids, priority=parent["request_id"] == priority,
-                        **scene_extras):
+                        measured_velocity=measured, terminal=lane.terminal_witness, **scene_extras,
+                        **({"point_error": terminal_error} if lane.terminal_witness and terminal_error is not None else {})):
                     lane.last_scan = scan
 
     def _wake_continuation(self) -> None:
@@ -929,6 +1084,12 @@ class N116Node(N115Node):
             ready.trigger()
 
     def _processed_scan_updated(self) -> None:
+        history = getattr(self, "_processed_scene_history", None)
+        if history is not None and self._uses_fused_origins:
+            with self.state_lock:
+                scan = self._processed_scan_identity
+                if scan is not None and (not history or scan.counter > history[-1].scan.counter):
+                    history.append(self._capture_processed_scene(scan))
         self._wake_continuation()
         self._planner_input_updated()
 
@@ -1453,15 +1614,17 @@ class N116Node(N115Node):
                     self._trace_wait_state(stage, scan_counter=self.scan_counter,
                                            last_processed_scan=self.last_processed_scan)
                     return
+                frame, bound_scene = self._select_processed_scene(
+                    scan_identity, self.last_processed_scan if self.latest_scan_only else -1, time.monotonic())
+                scan_identity = frame.scan
                 # World points, beam indices and diagnostics share this identity.
                 scan_counter = scan_identity.counter
-                if self.obstacle_points is None:
+                if frame.world is None:
                     self._trace_wait_state("scan_transform", scan_counter=scan_counter)
                     self._publish_failsafe_stop()
                     return
                 state = self.robot_state.copy()
-                points = (np.empty((2, 0), dtype=np.float64)
-                          if self.obstacle_points is None else self.obstacle_points)
+                points = frame.world
                 path = self.path_matrix.copy()
                 route_preview = self._route_preview if execution_context is not None else None
                 path_version = int(self.path_version)
@@ -1471,24 +1634,20 @@ class N116Node(N115Node):
                 scan_stamp = scan_identity.stamp_sec
                 scan_callback_receive = scan_identity.received_monotonic
                 scan_receive = scan_callback_receive
-                scan_update = float(getattr(self, "latest_scan_update_monotonic", -1.0))
-                scan_metrics = dict(self.latest_scan_metrics)
-                scan_filter = dict(self.latest_scan_filter)
+                scan_update = frame.updated
+                scan_metrics = dict(frame.metrics)
+                scan_filter = dict(frame.filters)
+                odom_received = self.observed_odom_received_monotonic
                 measured_velocity = (
                     np.asarray([[self.observed_linear_x], [self.observed_angular_z]], dtype=np.float64)
-                    if 0.0 <= time.monotonic() - self.observed_odom_received_monotonic
-                    <= self.auto_gear_odom_timeout_sec else None
+                    if 0.0 <= time.monotonic() - odom_received <= self.auto_gear_odom_timeout_sec else None
                 )
                 tf_stamp = float(getattr(self, "tf_stamp_sec", -1.0))
-                base_pose = getattr(self, "latest_scan_base_pose", None)
-                if base_pose is None:
-                    base_pose = getattr(self, "base_pose_world", None)
-                base_z = float(base_pose[2, 3]) if base_pose is not None else float(getattr(self, "base_height_map", 0.0))
+                guard_status = self._continuation_guard_status
+                base_pose, base_z = frame.base_pose, frame.base_z
                 active_gear = int(self.active_gear)
                 requested_gear = int(self.requested_gear)
                 gear_transition_pending = self.pending_gear is not None
-                bound_scene = (self._origins_for_processed_scan(scan_identity)
-                               if getattr(self, "_dynamic_neupan_geometry_enabled", False) else None)
                 if bound_scene is _FUSED_SCENE_PENDING:
                     self._trace_wait_state("fused_scan_sources", scan_counter=scan_counter)
                     return
@@ -1503,7 +1662,8 @@ class N116Node(N115Node):
                 (points, point_heights, point_scope, dynamic_scene_complete,
                  oldest_sensor, point_sources) = self._shared_arm_obstacle_scene(
                     points, scan_stamp, geometry_snapshot, base_z, base_pose, bound_scene)
-                scan_receive = min(scan_receive, oldest_sensor)
+                scan_receive = min(scan_receive, oldest_sensor,
+                                   self._processed_observation_start(frame, bound_scene, time.monotonic()))
                 fused_count = point_sources[0][2]
                 scan_filter["fused_height_points"] = int(np.isfinite(point_heights[:fused_count]).sum())
                 scan_filter["fused_height_total"] = int(fused_count)
@@ -1522,6 +1682,22 @@ class N116Node(N115Node):
             state, prediction_sec = predict_pose(
                 state, measured_velocity, tf_age, estimated_solve,
                 self._continuation_timeout)
+            terminal_handoff = None
+            if (prediction_sec > 0. and estimated_solve > 0. and execution_context is not None
+                    and guard_status is not None and guard_status.get("authorization_state") == "ARMED"
+                    and guard_status.get("physical_safety_state") == "PASS"
+                    and guard_status.get("worker_boot_id") == self.client.health.boot_id
+                    and guard_status.get("worker_generation") == self.client.worker_generation
+                    and all(guard_status.get(key) == value for key, value in execution_context.fields().items())):
+                status_age = time.monotonic() - guard_status["monotonic"]
+                command_age = guard_status.get("command_age_sec")
+                applied = (guard_status.get("output_linear_x"), guard_status.get("output_angular_z"))
+                if (isinstance(command_age, (int, float)) and 0. <= command_age
+                        and 0. <= status_age <= self.auto_gear_odom_timeout_sec
+                        and status_age + command_age + estimated_solve <= self._continuation_timeout
+                        and all(isinstance(value, (int, float)) and math.isfinite(value) for value in applied)):
+                    hold = max(0., prediction_sec - tf_age)
+                    terminal_handoff = (*map(float, applied), tf_age, hold)
             # Cache the exact task a rebuilt worker must resume. These arrays
             # are rebuilt every cycle and never mutated in place, so keeping
             # references is safe and costs nothing per cycle.
@@ -1552,30 +1728,32 @@ class N116Node(N115Node):
             terminal_observed = None
             terminal_rays = None
             terminal_extents = None
+            terminal_point_error = None
             component_rays = None
+            terminal_fused_count = 0
             if self.get_parameter("terminal_approach_enabled").value and goal is not None:
                 terminal_observed = False
-                if (self._dynamic_neupan_geometry_enabled and measured_velocity is not None
-                        and bound_scene is not None and bound_scene[0] is not None):
-                    count = point_sources[0][2]
-                    origins = bound_scene[0][1]
-                    chassis_top = self._chassis_height[1] if self._chassis_height else np.inf
-                    heights = point_heights[:count]
-                    low_rays = (np.isfinite(heights) & (heights <= chassis_top))
-                    # Rear scope 1 with unknown height represents an exact
-                    # paired, observed rear return with a planar projection.
-                    low_rays |= ((origins >= 2) & ((origins & 1) == 1)
-                                 & (point_scope[:count] == 1))
-                    terminal_rays = np.flatnonzero(low_rays)
+                if self._dynamic_neupan_geometry_enabled and measured_velocity is not None:
+                    _, terminal_rays = self._terminal_beams(bound_scene, point_heights, point_scope, point_sources)
                     terminal_extents = (
                         max(self.planner_base_extents["base_left_m"], self.planner_base_extents["base_right_m"]),
                         max(self.planner_base_extents["base_front_m"], self.planner_base_extents["base_rear_m"]),
                     )
-                    paired_stamps = bound_scene[0][0]
-                    terminal_observed = (bool(terminal_rays.size) and all(
-                        source[1] == stamp for source, stamp in zip(point_sources[1:], paired_stamps)))
-                    if not terminal_observed:
-                        component_rays = self._terminal_visibility_rays(paired_stamps, base_z, base_pose)
+                    terminal_observed = bool(terminal_rays.size)
+                    if np.linalg.norm(goal[:2] - measured_state[:2]) <= self._terminal_handover_distance:
+                        terminal_point_error = self._terminal_obstacle_error(
+                            frame, bound_scene, points, point_heights, point_scope, point_sources)
+                    # The geometric observation predicates still check the
+                    # actual corridor and pivot. A source may arrive alone
+                    # without providing visibility on the opposite side.
+                    if bound_scene is not None and (not terminal_observed or tuple(
+                            source[1] for source in point_sources[1:]) != bound_scene[0][0]):
+                        component_rays = self._terminal_visibility_rays(bound_scene[0][0], base_z, base_pose)
+                        # Both source-stamped sets of planar returns are still
+                        # in this fused scan even though some 3-D tags are missing.
+                        encoded = bound_scene[0][1]
+                        if all(np.any((encoded >= 2) & ((encoded & 1) == source)) for source in (0, 1)):
+                            terminal_fused_count = point_sources[0][2]
             scene_finished = time.perf_counter()
             try:
                 self.client.startup(
@@ -1621,7 +1799,11 @@ class N116Node(N115Node):
                     terminal_rays=terminal_rays, terminal_extents=terminal_extents,
                     completion_tolerances=(None if execution_context is None else
                                            execution_context.completion_tolerances),
-                    component_rays=component_rays,
+                    component_rays=component_rays, terminal_point_error=terminal_point_error,
+                    terminal_fused_count=terminal_fused_count,
+                    terminal_stop_latency=estimated_solve,
+                    terminal_handoff=terminal_handoff,
+                    terminal_observed_at=odom_received if measured_velocity is not None else None,
                     search_deadline=(scan_receive + self._continuation_timeout - .05
                                      if self._continuation_worker is not None else None),
                     **geometry_args,
@@ -1668,6 +1850,10 @@ class N116Node(N115Node):
                     0.0,(self.get_clock().now().nanoseconds - geometry_snapshot.stamp_ns) * 1e-9)
             fresh, reason = self._fresh_for_publish(record, scan_counter, path_version, goal_version, execution_context)
             main_validation_complete_monotonic = time.monotonic()
+            if (fresh and self._continuation_worker is not None and
+                    main_validation_complete_monotonic - scan_receive >= self._continuation_timeout):
+                fresh, reason = False, "planner_observation_expired_at_publish"
+                self._wake_continuation()
             if not fresh:
                 self.client.mark_stale_response(reason, record)
                 self._status("stale_response", reason, request_id=record["request_id"],
@@ -1702,8 +1888,13 @@ class N116Node(N115Node):
                 and opt_state.shape[1] >= 1
                 and bool(np.isfinite(opt_state).all())
             )
-            arrived = bool(record.get("info", {}).get("arrive"))
-            if not plan_usable and not arrived:
+            info = record.get("info", {})
+            arrived = bool(info.get("arrive"))
+            recovery_reason = info.get("stop_reason") if info.get("stop") else None
+            if recovery_reason not in ("goal_region_blocked", "passed_turn_rejoin_unverified",
+                                       "route_blocked_no_progress"):
+                recovery_reason = None
+            if not plan_usable and not arrived and recovery_reason is None:
                 # Empty/invalid plan without an arrival is a solve-side fault,
                 # not a stop: hold the fail-safe output and stay alive so the
                 # next valid scan can produce a plan.
@@ -1856,6 +2047,10 @@ class N116Node(N115Node):
                     angular=command.angular.z)
                 if record.get("info", {}).get("terminal_approach"):
                     planner_result["terminal_approach"] = True
+                if recovery_reason is not None:
+                    planner_result["local_recovery_reason"] = recovery_reason
+                    if info.get("goal_region_witness") is not None:
+                        planner_result["goal_region_witness"] = info["goal_region_witness"]
             # Preserve the actual optimized horizon with its original source
             # identity. A downstream revalidator can prove a later control
             # belongs to this immutable plan without forging a new solve time.
@@ -1890,7 +2085,12 @@ class N116Node(N115Node):
                     planner_result_publish_monotonic = time.monotonic()
                     if self._continuation_worker is not None:
                         if "trajectory" in planner_result:
-                            self._remember_continuation(planner_result, execution_context)
+                            reference = (opt_state[:3] if plan_usable and opt_state.shape[1] == horizon.shape[1] + 1
+                                         else None)
+                            tracking = info.get("route_tracking") or {}
+                            terminal_witness = tracking.get("decision") in ("goal_recovery", "goal_recovery_prefix")
+                            self._remember_continuation(planner_result, execution_context, reference_states=reference,
+                                                        terminal_witness=terminal_witness)
                         elif arrived or (stop_requested and record.get("info", {}).get("stop_reason")
                                          == "route_blocked_no_progress"):
                             # A completed stop decision supersedes earlier

@@ -6,6 +6,29 @@
 
 namespace r1_neupan_runtime
 {
+// Per-attempt recovery deadline. Fresh zero results, temporary gaps and
+// candidate path revisions cannot restart it; measured progress can.
+class LocalRouteRecovery
+{
+public:
+  static bool movingContinuation(const std::optional<std::array<double, 2>> & action)
+  {
+    return action && (std::abs(action->at(0)) > 1e-6 || std::abs(action->at(1)) > 1e-6);
+  }
+
+  void progress() {started_.reset();}
+
+  bool expired(bool blocked, double now, double limit)
+  {
+    if (!blocked) {return false;}
+    if (!started_) {started_ = now;}
+    return now - *started_ >= limit;
+  }
+
+private:
+  std::optional<double> started_;
+};
+
 // No ROS/IO/locks. The plugin serializes every call with its output snapshot.
 // Local MotionAuthorization uses its own challenge: it is a second monitor,
 // never a substitute for a matching ACK from the real final Guard.

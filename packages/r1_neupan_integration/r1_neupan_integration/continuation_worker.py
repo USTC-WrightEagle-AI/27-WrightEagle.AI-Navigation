@@ -116,9 +116,10 @@ class ContinuationWorker:
         self._thread = threading.Thread(target=self._io, daemon=True)
         self._thread.start()
 
-    def install(self, *, context, request_id, scan_counter, started_monotonic, controls, retain=()):
+    def install(self, *, context, request_id, scan_counter, started_monotonic, controls, retain=(), reference_states=None):
         plan = dict(context=tuple(context), request_id=request_id, scan_counter=scan_counter,
-                    started_monotonic=started_monotonic, controls=np.asarray(controls, dtype=float).copy())
+                    started_monotonic=started_monotonic, controls=np.asarray(controls, dtype=float).copy(),
+                    reference_states=None if reference_states is None else np.asarray(reference_states, dtype=float).copy())
         with self._lock:
             if self._closed:
                 raise RuntimeError("continuation_worker_closed")
@@ -141,7 +142,8 @@ class ContinuationWorker:
 
     def submit(self, *, context, scan_counter, scan_received_monotonic, pose_received_monotonic,
                input_timeout, state, points, geometry=None, point_heights=None, point_scope=None,
-               request_id=None, retain_pending=None, point_sources=(), priority=False):
+               request_id=None, retain_pending=None, point_sources=(), priority=False, measured_velocity=None,
+               point_error=None, terminal=False):
         with self._lock:
             if self._closed or self._failure or not self._plans:
                 return False
@@ -158,10 +160,15 @@ class ContinuationWorker:
             scene = dict(context=tuple(context), scan_counter=scan_counter,
                 scan_received_monotonic=scan_received_monotonic, pose_received_monotonic=pose_received_monotonic,
                 input_timeout=input_timeout, state=np.asarray(state, dtype=float).copy(),
+                measured_velocity=None if measured_velocity is None else np.asarray(measured_velocity, dtype=float).copy(),
                 points=None if points is None else np.asarray(points, dtype=float).copy(),
                 geometry=copy.deepcopy(geometry), point_sources=tuple(point_sources),
                 point_heights=None if point_heights is None else np.asarray(point_heights, dtype=float).copy(),
                 point_scope=None if point_scope is None else np.asarray(point_scope, dtype=np.uint8).copy())
+            if terminal:
+                scene["terminal"] = True
+            if point_error is not None:
+                scene["point_error"] = np.asarray(point_error, dtype=float).copy()
             self._pending[request_id] = dict(epoch=epoch, sequence=self._sequence,
                                              plan=plan, scene=scene, priority=priority)
             if getattr(self, "_trace_enabled", False):
@@ -219,7 +226,7 @@ class ContinuationWorker:
                                     self._completed[request_id] = message["sequence"]
                                     # An expired or missing scene cannot erase a completed
                                     # conflict before the ROS publisher consumes it.
-                                    if (message.get("outcome") in ("obstacle_conflict", "validated") or
+                                    if (message.get("outcome") in ("obstacle_conflict", "validated", "motion_phase_unverified") or
                                             request_id not in self._events):
                                         self._events[request_id] = message
                                         notify = True

@@ -76,6 +76,31 @@ TEST(ContinuationAuthorization, NewWallRevokesEvenIfOriginalSourceIsStillFresh) 
  gate.continuation(deny,100.35);EXPECT_FALSE(gate.evaluate(100.35).allowed);
  // Only a new source may replace the original; an unrelated proof cannot.
 }
+TEST(ContinuationAuthorization, DelayedShorterProofEndsFreshSourceFallback) {
+ AuthorizationConfig config;config.continuation_enabled=true;config.source_timeout=.70;
+ MotionAuthorization gate("guard-a",config);
+ gate.health(health(),100.);gate.source(trajectorySource(),100.);
+ gate.authorization(grant(),100.);gate.authorization(grant("COMMIT",100.,2),100.);
+ gate.health(health(100.3,2),100.3);gate.authorization(grant("COMMIT",100.3,3),100.3);
+ auto earlier=continuationProof();
+ earlier["scan_receive_monotonic"]=100.31;earlier["pose_receive_monotonic"]=100.31;
+ earlier["validation_started_monotonic"]=100.32;earlier["validated_monotonic"]=100.33;
+ earlier["published_monotonic"]=100.34;
+ earlier["command"]={{"linear_x",.15},{"angular_z",-.1}};
+ gate.continuation(earlier,100.35);
+ auto shorter=earlier;
+ shorter["sequence"]=2;shorter["scan_counter"]=3;
+ shorter["scan_receive_monotonic"]=100.36;shorter["pose_receive_monotonic"]=100.36;
+ shorter["validation_started_monotonic"]=100.37;shorter["validated_monotonic"]=100.38;
+ shorter["published_monotonic"]=100.51;shorter["phase_valid_until"]=100.50;
+ ASSERT_TRUE(gate.evaluate(100.49).allowed);
+ gate.continuation(shorter,100.52);
+ EXPECT_FALSE(gate.evaluate(100.52).allowed);
+ EXPECT_EQ(gate.sourceEvidenceState(100.52),"trajectory_phase_expired");
+ EXPECT_FALSE(gate.continuationAcknowledgedAction(100.52,2));
+ gate.source(source(100.57,4),100.57);
+ EXPECT_TRUE(gate.evaluate(100.57).allowed);
+}
 TEST(ContinuationAuthorization, OlderSolveCannotOverwriteMoreRecentWallObservation) {
  AuthorizationConfig c;c.continuation_enabled=true;MotionAuthorization gate("guard-a",c);
  gate.health(health(),100.);gate.source(trajectorySource(),100.);gate.authorization(grant(),100.);

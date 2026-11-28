@@ -17,6 +17,19 @@ from r1_neupan_integration.terminal_approach import (
 )
 
 
+def test_terminal_prefix_checks_new_sweep_with_the_current_planar_scan():
+    from r1_neupan_integration.terminal_approach import observed_terminal_prefix
+    base = [[-.34, -.26], [.34, -.26], [.34, .26], [-.34, .26]]
+    geometry = DynamicGeometry([base])
+    start = np.zeros((3, 1))
+    dense = np.array([[0., .08], [0., 0.], [0., .08]])
+    angles = np.linspace(-np.pi, np.pi, 240, endpoint=False)
+    scan = 2. * np.array([np.cos(angles), np.sin(angles)])
+    assert observed_terminal_prefix(geometry, start, dense, scan, None, .05)
+    gap = abs(angles) > .40
+    assert not observed_terminal_prefix(geometry, start, dense, scan[:, gap], None, .05)
+
+
 ROOT = Path(__file__).resolve().parents[3]
 CONFIG = ROOT / 'packages/navigation_neupan_bridge/config'
 

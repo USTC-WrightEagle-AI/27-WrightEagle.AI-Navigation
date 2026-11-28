@@ -92,6 +92,12 @@ class neupan(torch.nn.Module):
         self.ipath = InitialPath(
             receding, step_time, ref_speed, self.robot, **ipath_kwargs
         )
+        self.goal_recovery_position_error = float(ipath_kwargs.get("goal_recovery_position_error_m", 0.))
+        self.goal_recovery_yaw_error = float(ipath_kwargs.get("goal_recovery_yaw_error_rad", 0.))
+        self.goal_recovery_timing_error = float(ipath_kwargs.get("goal_recovery_timing_error_sec", 0.))
+        if any(not math.isfinite(value) or value < 0. for value in
+               (self.goal_recovery_position_error, self.goal_recovery_yaw_error, self.goal_recovery_timing_error)):
+            raise ValueError("invalid goal recovery uncertainty")
             
         pan_kwargs["adjust_kwargs"] = adjust_kwargs
         pan_kwargs["train_kwargs"] = train_kwargs
@@ -105,6 +111,7 @@ class neupan(torch.nn.Module):
         self.last_valid_avoidance_seed = None
         self._explicit_escape_preference = None
         self._goal_stop = None
+        self._goal_recovery_cursor = 0
         self._route_rejoin = None
         self._blocked_route = None
         self.motion_intent = [0, 0]
@@ -162,7 +169,8 @@ class neupan(torch.nn.Module):
                 terminal_controls=None, search_deadline=None, observed_state=None,
                 route_goal=None, observed_route_only=False, observation_id=None,
                 completion_goal=None, completion_tolerances=None, completion_observed=False,
-                translation_observed=None):
+                translation_observed=None, goal_pose_observed=None, terminal_point_error=None,
+                terminal_prefix_observed=None, terminal_stop_latency=0., terminal_handoff=None, terminal_observed_at=None):
         """
         state: current state of the robot, matrix (3, 1), x, y, theta
         points: current input obstacle point positions, matrix (2, N), N is the number of obstacle points.
@@ -186,14 +194,25 @@ class neupan(torch.nn.Module):
         self.info.pop("explicit_rotation_candidate", None)
         self.info.pop("route_tracking", None)
         self.info.pop("passed_turn_recovery", None)
+        self.info.pop("passed_turn_checked_angle_rad", None)
         self.info.pop("passed_turn_unverified", None)
         self.info.pop("passed_turn_status", None)
+        self.info.pop("goal_region_witness", None)
         self.info.pop("candidate_search_outcome", None)
         self.info.pop("goal_stop_rejection", None)
         self.info.pop("route_blocked_settled", None)
         observed = state if observed_state is None else observed_state
+        terminal_start, terminal_velocity = state, measured_velocity
+        terminal_motion = (measured_velocity, terminal_observed_at)
+        if (terminal_handoff is not None and measured_velocity is not None and completion_goal is not None
+                and np.linalg.norm(observed[:2] - np.asarray(completion_goal).reshape(3, 1)[:2])
+                <= self.ipath.terminal_handover_distance and self.robot.kinematics == "diff"):
+            terminal_start, terminal_velocity = self._terminal_handoff_prediction(
+                observed, measured_velocity, terminal_handoff)
         path_arrived = self.ipath.check_arrive(observed)
         tail = None
+        goal_region_witness = None
+        continuing_goal_recovery = self._goal_stop is not None and self._goal_stop.get("stalled_turn", False)
         if completion_goal is not None and completion_tolerances is not None and not self.ipath.loop:
             goal = np.asarray(completion_goal).reshape(3, 1)
             distance = float(np.linalg.norm(observed[:2] - goal[:2]))
@@ -202,14 +221,41 @@ class neupan(torch.nn.Module):
             self.info["requested_goal_error"] = [distance, abs(angle)]
             arrive = distance <= xy_tolerance and abs(angle) <= yaw_tolerance
             if not arrive:
+                geometry = getattr(self.pan, "dynamic_geometry", None)
+                if (geometry is not None and velocities is None
+                        and distance <= self.ipath.terminal_handover_distance):
+                    goal_region_witness = geometry.chassis_blocks_goal_region(
+                        goal, xy_tolerance, yaw_tolerance, points, point_heights, point_scope)
+                if goal_region_witness is not None and measured_velocity is not None:
+                    self.info["goal_region_witness"] = goal_region_witness
+                    if np.any(np.abs(measured_velocity) > 1.e-6):
+                        tail = self._swept_braking_candidate(
+                            observed, np.zeros(self.T), measured_velocity,
+                            (points, velocities, point_heights, point_scope), decision="goal_region_braking")
+                    if tail is None:
+                        self.info.update(arrive=False, stop=True, stop_reason="goal_region_blocked")
+                        return np.zeros((2, 1)), self.info
+                    state = observed
                 route_ended = path_arrived or self.ipath.arrive_flag
-                if distance <= xy_tolerance and completion_observed and points is not None and measured_velocity is not None:
+                if (tail is None and continuing_goal_recovery
+                        and (goal_pose_observed is not None or terminal_prefix_observed is not None)
+                        and points is not None and terminal_controls is None
+                        and (not observed_route_only or terminal_prefix_observed is not None)):
+                    tail = self._near_goal_recovery(
+                        terminal_start, goal, terminal_velocity, (points, velocities, point_heights, point_scope),
+                        completion_tolerances, search_deadline, goal_pose_observed, observed_state=observed,
+                        point_error=terminal_point_error, prefix_observed=terminal_prefix_observed,
+                        stop_latency=terminal_stop_latency, observation_motion=terminal_motion)
+                    if tail is not None:
+                        state = terminal_start
+                if (tail is None and distance <= xy_tolerance and completion_observed
+                        and points is not None and measured_velocity is not None):
                     tail = self._requested_goal_turn(
                         observed, goal, measured_velocity, (points, velocities, point_heights, point_scope),
                         xy_tolerance, yaw_tolerance, search_deadline)
-                if tail is not None:
-                    state = observed
-                elif route_ended:
+                    if tail is not None:
+                        state = observed
+                if tail is None and route_ended:
                     reason = ("route_end_outside_requested_goal" if distance > xy_tolerance
                               else "requested_goal_turn_unverified")
                     self.info.update(arrive=False, stop=True, stop_reason=reason)
@@ -297,10 +343,31 @@ class neupan(torch.nn.Module):
                             goal=route_goal, tolerances=completion_tolerances)
                     else:
                         self._route_rejoin = None
+                    if direct is None and self._blocked_route and "reverse_corner" in self._blocked_route:
+                        direct = self._continue_reverse_corner(state, nom_input_np, measured_velocity, scene)
                     if direct is None and route_goal is not None:
                         direct = self._goal_stop_candidate(
                             observed, state, route_goal, measured_velocity, scene, search_deadline)
-                if passed_turn_unverified:
+                if (passed_turn_unverified and not continuing_goal_recovery and goal_pose_observed is not None
+                        and completion_goal is not None and completion_tolerances is not None):
+                    direct = self._near_goal_recovery(
+                        terminal_start, completion_goal, terminal_velocity, scene,
+                        completion_tolerances, search_deadline, goal_pose_observed, observed_state=observed,
+                        point_error=terminal_point_error, prefix_observed=terminal_prefix_observed,
+                        stop_latency=terminal_stop_latency, observation_motion=terminal_motion)
+                    if direct is not None:
+                        state = terminal_start
+                if passed_turn_unverified and direct is None:
+                    checked_angle = self.info.get("passed_turn_checked_angle_rad")
+                    if (checked_angle is not None and self.info.get("passed_turn_status") == "search_budget"
+                            and abs(checked_angle) > self.ipath.yaw_arrive_threshold):
+                        direct = self._explicit_rotation_candidate(
+                            state, checked_angle, full_points, full_velocities,
+                            measured_velocity, full_heights, full_scope)
+                        if direct is not None:
+                            self.info["candidate_search_deferred"] = True
+                            self.info.setdefault("route_tracking", {})["decision"] = "passed_turn_checked_prefix"
+                if passed_turn_unverified and direct is None:
                     motion = np.asarray(measured_velocity, dtype=float).reshape(2)
                     if np.isfinite(motion).all() and np.any(np.abs(motion) > 1.e-6):
                         direct = self._swept_braking_candidate(
@@ -332,6 +399,16 @@ class neupan(torch.nn.Module):
                     and np.linalg.norm(nom_input_np[2][:2, -1] - self.ipath.cur_curve[-1][:2, 0])
                     <= self.ipath.close_threshold
                 )
+                if (direct is None and terminal_in_horizon and not continuing_goal_recovery
+                        and goal_pose_observed is not None and completion_goal is not None
+                        and completion_tolerances is not None and full_points is not None):
+                    direct = self._near_goal_recovery(
+                        terminal_start if terminal_handoff is not None else state, completion_goal,
+                        terminal_velocity, scene, completion_tolerances, search_deadline, goal_pose_observed,
+                        observed_state=observed, point_error=terminal_point_error,
+                        prefix_observed=terminal_prefix_observed, stop_latency=terminal_stop_latency, observation_motion=terminal_motion)
+                    if direct is not None and terminal_handoff is not None:
+                        state = terminal_start
                 if (direct is None and heading_delta is not None and terminal_in_horizon
                         and self.preferred_avoidance_mode in (None, "heading")):
                     direct = self._explicit_rotation_candidate(
@@ -487,7 +564,8 @@ class neupan(torch.nn.Module):
                     states[-1], controls[:, t:t+1], self.robot.L, self.dt / subdivisions))
         return np.hstack(states)
 
-    def validate_remaining_trajectory(self, state, controls, elapsed, points, velocities=None, with_reason=False, duration_sec=None, point_heights=None, point_scope=None, witness_out=None):
+    def validate_remaining_trajectory(self, state, controls, elapsed, points, velocities=None, with_reason=False, duration_sec=None, point_heights=None, point_scope=None, witness_out=None,
+                                      point_error=None, terminal=False, certified_duration=None):
         """Re-evaluate a previously optimized control horizon with current observations.
 
         This is a NeuPAN geometry check, not a separate collision-distance policy.
@@ -526,6 +604,11 @@ class neupan(torch.nn.Module):
         # remaining duration before switching control; a full first knot can
         # trace a different and potentially unsafe path around an obstacle.
         first_duration = self.dt - (elapsed - index * self.dt)
+        if terminal or point_error is not None:
+            scene = points, velocities, point_heights, point_scope
+            value, reason = self._validate_terminal_continuation(
+                state, remaining, scene, first_duration, duration_sec, point_error, certified_duration, witness_out)
+            return outcome(value, reason)
         trajectory = [state.copy()]
         times = [0.0]
         for k in range(remaining.shape[1]):
@@ -567,7 +650,44 @@ class neupan(torch.nn.Module):
         minimum = float(np.min(distances)) if all_points_evaluated else None
         return outcome((remaining[:, 0].copy(), minimum), "validated")
 
-    def _candidate_distances(self, states, points, velocities=None, sample_dt=None, sample_times=None, point_heights=None, point_scope=None):
+    def _validate_terminal_continuation(self, state, controls, scene, first_duration, duration,
+                                        point_error, certified_duration, witness_out):
+        intervals = np.full(controls.shape[1], self.dt)
+        intervals[0] = first_duration
+        if duration is not None:
+            starts = np.r_[0., np.cumsum(intervals[:-1])]
+            intervals = np.minimum(intervals, np.maximum(0., duration - starts))
+        intervals = intervals[intervals > 1.e-12]
+        controls = controls[:, :intervals.size]
+        if not intervals.size:
+            return None, "unavailable"
+        geometry = getattr(self.pan, "dynamic_geometry", None)
+        reach = (max(np.linalg.norm(poly, axis=1).max() for poly in geometry.components)
+                 if geometry is not None else np.linalg.norm(self.robot.vertices, axis=0).max())
+        _, _, margin, _ = self._goal_recovery_sweep(
+            state, controls, scene, reach, point_error=point_error, intervals=intervals, witness_out=witness_out)
+        if margin >= 0.:
+            return (controls[:, 0].copy(), margin if np.isfinite(margin) else None), "validated"
+        if certified_duration is not None and np.all(np.isfinite(self.robot.acce_bound)):
+            # A shorter proof can retain the old command only while a
+            # reachable braking tail fits. The controller may take up to
+            # one planner interval to replace the last certified command.
+            step = self.robot.acce_bound.ravel()
+            for count in range(intervals.size - 1, 0, -1):
+                last = controls[:, count - 1]
+                n = int(np.ceil(np.max(np.abs(last) / step)))
+                tail = np.sign(last[:, None]) * np.maximum(
+                    0., np.abs(last[:, None]) - step[:, None] * np.arange(n + 1))
+                profile = np.column_stack((controls[:, :count], tail))
+                sampled = np.r_[intervals[:count], np.full(tail.shape[1], self.dt)]
+                _, _, safe, _ = self._goal_recovery_sweep(
+                    state, profile, scene, reach, point_error=point_error, intervals=sampled)
+                if safe >= 0.:
+                    certified_duration["seconds"] = float(intervals[:count].sum())
+                    return (controls[:, 0].copy(), safe if np.isfinite(safe) else None), "validated"
+        return None, "obstacle_conflict"
+
+    def _candidate_distances(self, states, points, velocities=None, sample_dt=None, sample_times=None, point_heights=None, point_scope=None, *, with_normals=False):
         """Evaluate DUNE's dual distances along an actual dynamics rollout."""
         from neupan.configuration import to_device
         samples = np.asarray(points, dtype=np.float64)
@@ -590,12 +710,15 @@ class neupan(torch.nn.Module):
                        np.tile(np.asarray(point_heights, dtype=np.float64).reshape(-1), states.shape[1]))
             scopes = (None if point_scope is None else
                       np.tile(np.asarray(point_scope,dtype=np.uint8).reshape(-1),states.shape[1]))
-            distance, _, _ = self.pan.dynamic_geometry.distance_and_normal(
+            distance, normals, _ = self.pan.dynamic_geometry.distance_and_normal(
                 local.detach().cpu().numpy(), heights, scopes,
                 np.repeat(times, samples.shape[1]))
             inactive=float(self.pan.nrmp_layer.d_max.detach().cpu().item())+1.
             distance[np.isposinf(distance)]=inactive
-            return distance.reshape(states.shape[1], -1)
+            distance = distance.reshape(states.shape[1], -1)
+            if with_normals:
+                return distance, normals.reshape(2, states.shape[1], -1)
+            return distance
         with torch.no_grad():
             mu = dune.model(local.T).T
             mu = dune.project_dual_feasible(mu)
@@ -664,28 +787,81 @@ class neupan(torch.nn.Module):
                     time_sec=float(times[t]), sample_index=int(t),
                     signed_clearance=float(distances[t, col]), component_index=component, kind=kind)
 
-    def _sweep_distances(self, dense, points, velocities, point_heights, point_scope, times, *, padding=0.0, witness_out=None):
+    def _sweep_distances(self, dense, points, velocities, point_heights, point_scope, times, *, padding=0.0, witness_out=None, point_error=None, yaw_arc=0., nearest_out=None):
         if points is None or not points.shape[1]:
             return None
+        geometry = getattr(self.pan, "dynamic_geometry", None)
+        error_radius = None
+        if point_error is not None:
+            if point_error.shape != (3, points.shape[1]) or not np.isfinite(point_error).all() or np.any(point_error[0] < 0.):
+                raise ValueError("invalid terminal obstacle uncertainty")
+            error_radius = point_error[0] + np.linalg.norm(point_error[1:], axis=0)
+            padding += float(error_radius.max(initial=0.))
+        if geometry is not None and yaw_arc:
+            padding += yaw_arc * max(np.linalg.norm(poly, axis=1).max() for poly in geometry.components)
         selected = np.ones(points.shape[1], dtype=bool)
-        geometry = getattr(self.pan, 'dynamic_geometry', None)
         if geometry is not None and velocities is None:
             selected = geometry.trajectory_collision_candidates(
                 dense, points, point_heights=point_heights, point_scope=point_scope,
                 sample_times=times, padding=padding)
         if not np.any(selected):
             return None
-        distances = self._candidate_distances(
+        heights = None if point_heights is None else point_heights[selected]
+        scopes = None if point_scope is None else point_scope[selected]
+        project = geometry is not None and error_radius is not None and (yaw_arc or np.any(error_radius[selected]))
+        evaluated = self._candidate_distances(
             dense, points[:, selected], None if velocities is None else velocities[:, selected],
-            sample_times=times,
-            point_heights=None if point_heights is None else point_heights[selected],
-            point_scope=None if point_scope is None else point_scope[selected])
+            sample_times=times, point_heights=heights, point_scope=scopes,
+            **({"with_normals": True} if project else {}))
+        if project:
+            distances, normals = evaluated
+            allowance = self._terminal_surface_error(dense, normals, heights, scopes, times,
+                                                      point_error[:, selected], error_radius[selected], geometry, yaw_arc)
+            distances -= allowance
+            if nearest_out is not None:
+                t, col = np.unravel_index(np.argmin(distances), distances.shape)
+                raw = distances[t:t + 1, col:col + 1] + allowance[t, col]
+                nearest_out.update(self._conflict_witness(
+                    raw, points, point_heights, point_scope, times[t:t + 1],
+                    np.flatnonzero(selected)[col:col + 1], geometry, dense[:, t:t + 1], velocities))
+                nearest_out.update(sample_index=int(t), kind="terminal_clearance",
+                                   surface_and_heading_allowance_m=float(allowance[t, col]),
+                                   adjusted_clearance_m=float(distances[t, col]))
+        else:
+            distances = evaluated
+            if error_radius is not None:
+                distances -= error_radius[selected]
         if (witness_out is not None and geometry is not None and np.min(distances) < 0. and
                 not self._candidate_feasibility(distances)[0]):
             witness_out.update(self._conflict_witness(
                 distances, points, point_heights, point_scope, times,
                 np.flatnonzero(selected), geometry, dense, velocities))
         return distances
+
+    @staticmethod
+    def _terminal_surface_error(dense, normals, heights, scopes, times, error, radius, geometry, yaw_arc):
+        # A convex component's supporting normal bounds distance along this
+        # surface. For a union, use the full radius wherever components can
+        # exchange which one is nearest as the observation shifts.
+        eligible = np.zeros(radius.size, dtype=int)
+        reaches = np.zeros(radius.size)
+        latest = float(times[-1]) + geometry.source_age_sec
+        for i, ((lo, hi), rate) in enumerate(zip(geometry.height_ranges, geometry.motion_rates)):
+            margin = (rate or 0.) * latest
+            matches = np.ones(radius.size, dtype=bool)
+            if heights is not None:
+                matches &= np.isnan(heights) | ((heights >= lo - margin) & (heights <= hi + margin))
+            if scopes is not None:
+                matches &= scopes != (1 if i else 2)
+            eligible += matches
+            if yaw_arc and np.any(matches):
+                component_reach = np.linalg.norm(geometry.components[i], axis=1).max()
+                reaches[matches] = np.maximum(reaches[matches], component_reach)
+        cosine, sine = np.cos(dense[2, :, None]), np.sin(dense[2, :, None])
+        x = cosine * error[1] + sine * error[2]
+        y = -sine * error[1] + cosine * error[2]
+        projected = error[0] + np.abs(normals[0] * x + normals[1] * y)
+        return np.where(eligible == 1, projected, radius) + yaw_arc * reaches
 
     def _rotation_trajectory(self, state, remaining, points, velocities, measured_velocity,
                              point_heights, point_scope, *, prediction_time=0.0, complete=False):
@@ -763,6 +939,7 @@ class neupan(torch.nn.Module):
                 diagnostic["remaining_yaw_rad"] > path.yaw_arrive_threshold):
             self.info["passed_turn_status"] = "rotation_unverified"
             return None
+        self.info["passed_turn_checked_angle_rad"] = float(pending[1])
         end_turn = turn
         turn_sign = np.sign(pending[1])
         while path._is_rotation(end_turn):
@@ -961,20 +1138,537 @@ class neupan(torch.nn.Module):
         return (np.all(advance >= -self.ipath.close_threshold * .25) and
                 np.all(advance <= travel + error[:-1] + error[1:] + 1.e-5))
 
-    def _goal_stop_rollout(self, state, target, goal, gear, measured):
+    def _ranked_goal_recovery_stops(self, state, goal, scene, radius, preferred):
+        # Sample inside the acceptance disk. The terminal footprint only
+        # orders the trials; every selected route still checks its whole sweep.
+        delta = goal[:2, 0] - state[:2, 0]
+        bearing = math.atan2(delta[1], delta[0])
+        if scene[0] is not None and scene[1] is None and scene[0].shape[1]:
+            offsets = goal[:2] - scene[0]
+            nearest = int(np.argmin(np.linalg.norm(offsets, axis=0)))
+            sampling_axis = math.atan2(offsets[1, nearest], offsets[0, nearest])
+        else:
+            sampling_axis = bearing + np.pi
+        inset = radius - min(self.ipath.close_threshold * .25, radius * .1)
+        angles = sampling_axis + np.arange(16) * (2. * np.pi / 16)
+        unit = np.vstack((np.cos(angles), np.sin(angles)))
+        stops = np.column_stack((goal[:2], *(goal[:2] + r * unit for r in (inset, .9 * inset, .8 * inset))))
+        end_poses = np.vstack((stops, np.repeat(goal[2, 0], stops.shape[1])))
+        if scene[1] is None:
+            terminal = self._sweep_distances(end_poses, *scene, np.zeros(stops.shape[1]),
+                                             padding=radius)
+        else:
+            terminal = None
+        clearance = terminal.min(axis=1) if terminal is not None else np.zeros(stops.shape[1])
+        bearings = np.arctan2(stops[1] - state[1, 0], stops[0] - state[0, 0])
+        moving_heading = float(state[2, 0]) + (np.pi if preferred < 0. else 0.)
+        steering = np.abs(np.arctan2(np.sin(bearings - moving_heading), np.cos(bearings - moving_heading)))
+        order = np.lexsort((steering, -clearance))
+        # Try both steering styles and some opposite-direction candidates
+        # within a bounded batch, even when the first direction is blocked.
+        alternatives = []
+        for start in range(0, len(order), 8):
+            group = order[start:start + 8]
+            for gear, arc, factor in ((preferred, False, .4), (preferred, True, .4),
+                                      (preferred, False, .25), (preferred, False, 1.),
+                                      (-preferred, False, .4), (-preferred, True, .4)):
+                alternatives.extend((stops[:, i], gear, arc, factor) for i in group)
+        offset = self._goal_recovery_cursor % len(alternatives)
+        return alternatives[offset:] + alternatives[:offset]
+
+    @staticmethod
+    def _goal_recovery_poses(state, linear, angular, dt):
+        step_angle = angular * dt
+        yaw = np.r_[float(state[2, 0]), state[2, 0] + np.cumsum(step_angle)]
+        distance = linear * dt * np.sinc(step_angle / (2. * np.pi))
+        mid = yaw[:-1] + step_angle / 2.
+        return np.vstack((state[0, 0] + np.r_[0., np.cumsum(distance * np.cos(mid))],
+                          state[1, 0] + np.r_[0., np.cumsum(distance * np.sin(mid))], yaw))
+
+    def _goal_recovery_sweep(self, state, controls, scene, reach, *, partial=False, point_error=None,
+                             intervals=None, witness_out=None, time_offset=0.):
+        """Evaluate the continuous diff-drive sweep with a sampled distance bound."""
+        yaw_arc = 2. * math.sin(min(self.goal_recovery_yaw_error, np.pi) / 2.)
+        geometry = getattr(self.pan, "dynamic_geometry", None)
+        component_yaw = yaw_arc if geometry is not None and point_error is not None else 0.
+        position_margin = self.goal_recovery_position_error + (yaw_arc - component_yaw) * reach
+        component_speed = (max((rate or 0. for rate in geometry.motion_rates), default=0.)
+                           if geometry is not None else 0.)
+        point_speed = np.linalg.norm(scene[1], axis=0).max(initial=0.) if scene[1] is not None else 0.
+        for subdivisions in (3, 12):
+            dt = (self.dt / subdivisions if intervals is None else
+                  np.repeat(intervals / subdivisions, subdivisions))
+            linear, angular = np.repeat(controls, subdivisions, axis=1)
+            dense = self._goal_recovery_poses(state, linear, angular, dt)
+            corner_speed = np.abs(linear) + reach * np.abs(angular)
+            interval_speed = np.maximum(np.r_[0., corner_speed], np.r_[corner_speed, 0.])
+            relative_speed = interval_speed + component_speed + point_speed
+            spans = (dt if intervals is None else np.maximum(np.r_[0., dt], np.r_[dt, 0.]))
+            margin = position_margin + relative_speed * (self.goal_recovery_timing_error + spans / 2.)
+            times = time_offset + (np.arange(dense.shape[1]) * dt if intervals is None else np.r_[0., np.cumsum(dt)])
+            distances = self._sweep_distances(dense, *scene, times, padding=float(margin.max()),
+                                              point_error=point_error, yaw_arc=component_yaw,
+                                              witness_out=witness_out, nearest_out=witness_out)
+            if distances is None:
+                return dense[:, ::subdivisions // 3], None, float("inf"), False
+            clearance = distances.min(axis=1)
+            remaining = clearance - margin
+            robust = float(remaining.min())
+            escaping = False
+            if robust < 0. and remaining[0] < 0.:
+                # If a new scan puts the current pose inside the uncertainty
+                # envelope, permit actively clearing it without getting any
+                # closer. The continuous nominal footprint must stay clear.
+                nominal = clearance - relative_speed * spans / 2.
+                improves = remaining[-1] > remaining[0] if partial else remaining[-1] >= 0.
+                if improves and nominal.min() >= 0. and robust >= remaining[0] - 1.e-6:
+                    robust = 0.
+                    escaping = True
+            if witness_out is not None and robust < 0.:
+                witness_out["terminal_margin_m"] = robust
+            if robust >= 0. or clearance.min() < -1.e-6:
+                stride = subdivisions // 3
+                return dense[:, ::stride], distances[::stride], robust, escaping
+        stride = subdivisions // 3
+        return dense[:, ::stride], distances[::stride], robust, escaping
+
+    def _refine_goal_recovery(self, state, goal, measured, scene, radius, yaw_limit, deadline, preferred, point_error,
+                              *, previous_controls=None, previous_change=None, turn_sign=0.):
+        geometry = getattr(self.pan, "dynamic_geometry", None)
+        if (geometry is None or scene[0] is None or not scene[0].size or scene[1] is not None
+                or point_error is None or not np.any(point_error) or radius <= 1.5 * self.goal_recovery_position_error):
+            return None
+        pts, _, heights, scope = scene
+        lo, hi = geometry.height_ranges[0]
+        if not np.isfinite([lo, hi]).all() or heights is None:
+            return None
+        relevant = np.isfinite(heights) & (heights >= lo) & (heights <= hi)
+        if scope is not None:
+            relevant &= scope != 2
+        vertices = self.robot.vertices
+        reach = np.linalg.norm(vertices, axis=0).max()
+        offset = pts - goal[:2]
+        direction = goal[:2, 0] - state[:2, 0]
+        length = np.linalg.norm(direction)
+        tangent = direction / max(length, 1.e-6)
+        station = np.clip((pts - state[:2]).T @ tangent, 0., length)
+        distance = np.linalg.norm(pts - state[:2] - tangent[:, None] * station, axis=0)
+        nearby = np.flatnonzero(relevant & (distance <= reach + radius) &
+                                (np.linalg.norm(offset, axis=0) <= reach + radius + length))
+        if not nearby.size:
+            return None
+        nearest = nearby[np.argmin(np.linalg.norm(offset[:, nearby], axis=0))]
+        away = -offset[:, nearest]
+        mag = np.linalg.norm(away)
+        if mag <= 1.e-6:
+            return None
+        point = goal[:2, 0] + away * (radius - self.goal_recovery_position_error) / mag
+        maximum = np.array([self.robot.max_speed[0, 0] if preferred > 0 else -self.robot.speed_lower_bound[0, 0],
+                            self.robot.max_speed[1, 0]])
+        if np.any(maximum <= 0.):
+            return None
+        seed = self._goal_stop_rollout(state, point, goal, preferred, measured, xy_tolerance=radius,
+                                      yaw_tolerance=yaw_limit, speed_factor=.4)
+        bearing = abs(self.ipath._angle_delta(float(state[2, 0]), float(goal[2, 0])))
+        target_yaw_limit = min(yaw_limit, self.ipath.terminal_heading_tolerance)
+        time_to_turn = max(0., bearing - target_yaw_limit) / maximum[1]
+        time_to_move = 2. * math.sqrt(max(0., length - radius) / (self.robot.acce_bound[0, 0] / self.dt))
+        count = max(self.T, math.ceil(max(time_to_turn, time_to_move) / self.dt) + 8)
+        if previous_controls is not None and previous_controls.shape[1] >= 3:
+            seed = previous_controls
+        if seed is None:
+            return None
+        seed = np.pad(seed[:, :count], ((0, 0), (0, max(0, count - seed.shape[1]))))
+        # The short optimizer uses a subset only to propose a candidate.
+        # All points and body sections are used by the usual verifier.
+        order = nearby[np.argsort(distance[nearby])]
+        selected = order[:12]
+        coverage = point_error[0, selected] + np.linalg.norm(point_error[1:, selected], axis=0)
+        from neupan.terminal_rollout import refine_terminal_controls
+        end = time.monotonic() + self.dt * .40
+        settings = dict(footprint=vertices, limits=maximum, step_limit=self.robot.acce_bound.ravel(), dt=self.dt,
+                        xy_limit=radius - 1.5 * self.goal_recovery_position_error, yaw_limit=target_yaw_limit,
+                        pose_error=self.goal_recovery_position_error + 2. * reach * math.sin(self.goal_recovery_yaw_error / 2.),
+                        timing_error=self.goal_recovery_timing_error, previous_change=previous_change, turn_sign=turn_sign,
+                        deadline=end if deadline is None else min(deadline, end))
+        nominal = refine_terminal_controls(state, goal, measured, seed, pts[:, selected], coverage, **settings)
+        candidates = [nominal] if nominal is not None else []
+        # The refined solution supplies a warm start for a shorter horizon.
+        # Both candidates still face the same complete-geometry check.
+        if nominal is not None and count >= self.T + 2 and time.monotonic() < settings["deadline"]:
+            shorter = refine_terminal_controls(
+                state, goal, measured, nominal[:, :-2], pts[:, selected], coverage, **settings)
+            if shorter is not None:
+                candidates.insert(0, shorter)
+        return candidates
+
+    def _terminal_handoff_prediction(self, observed, measured, handoff):
+        """Advance through TF age and the active command's remaining hold."""
+        target_v, target_w, pose_age, hold = map(float, handoff)
+        if not np.isfinite([target_v, target_w, pose_age, hold]).all() or min(pose_age, hold) < 0.:
+            raise ValueError("invalid terminal handoff")
+        current = np.asarray(measured, dtype=float).reshape(2)
+        start = self._goal_recovery_poses(observed, *current[:, None], pose_age)[:, -1:]
+        if hold == 0.:
+            return start, current[:, None]
+        target = np.array([target_v, target_w])
+        steps = max(1, math.ceil(hold / (self.dt / 12.)))
+        dt = hold / steps
+        velocities = []
+        for _ in range(steps):
+            decreasing = ((target * current < 0.) | (np.abs(target) < np.abs(current)))
+            rate = np.where(decreasing, self.robot.max_decel.ravel(), self.robot.max_accel.ravel())
+            nxt = current + np.clip(target - current, -rate * dt, rate * dt)
+            velocities.append((current + nxt) * .5)
+            current = nxt
+        dense = self._goal_recovery_poses(start, *np.asarray(velocities).T, dt)
+        return dense[:, -1:], current[:, None]
+
+    def _terminal_stop_window(self, dense, controls, goal, tolerances, scene, reach, point_error,
+                              *, stop_latency=0.):
+        """Check settling when the goal checker first sends zero."""
+        xy_limit, yaw_limit = tolerances
+        xy = np.linalg.norm(dense[:2] - goal[:2], axis=0)
+        theta = dense[2] - goal[2, 0]
+        yaw = np.abs(np.arctan2(np.sin(theta), np.cos(theta)))
+        inside = (xy <= xy_limit) & (yaw <= yaw_limit)
+        if not inside.any():
+            return None
+        first = int(np.argmax(inside))
+        spacing = self.dt / 3.
+        finish = first * spacing
+        checks = [(i * spacing, dense[:, i:i + 1], controls[:, min(max(0, i - 1) // 3, controls.shape[1] - 1)])
+                  for i in np.flatnonzero(inside[first:first + 4]) + first]
+        if first:
+            # Recover the first eligible instant inside the sampling interval.
+            # A live controller can observe the pose before the next knot.
+            origin = dense[:, first - 1:first]
+            speed = controls[:, (first - 1) // 3]
+            lo, hi = 0., spacing
+            for _ in range(7):
+                t = (lo + hi) / 2.
+                angle = speed[1] * t
+                travel = speed[0] * t * np.sinc(angle / (2. * np.pi))
+                mid = origin[2, 0] + angle / 2.
+                state = origin + np.array([[travel * np.cos(mid)], [travel * np.sin(mid)], [angle]])
+                err = self.ipath._angle_delta(float(state[2, 0]), float(goal[2, 0]))
+                if np.linalg.norm(state[:2] - goal[:2]) <= xy_limit and abs(err) <= yaw_limit:
+                    hi = t
+                else:
+                    lo = t
+            angle = speed[1] * hi
+            travel = speed[0] * hi * np.sinc(angle / (2. * np.pi))
+            mid = origin[2, 0] + angle / 2.
+            state = origin + np.array([[travel * np.cos(mid)], [travel * np.sin(mid)], [angle]])
+            checks.insert(0, ((first - 1) * spacing + hi, state, speed))
+
+        if not np.isfinite(stop_latency) or stop_latency < 0.:
+            raise ValueError("invalid terminal stop latency")
+        # Evaluate an immediate goal-checker response and a response that
+        # leaves the last knot active until the estimated command handoff.
+        stop_holds = (0., stop_latency) if stop_latency > 1.e-9 else (0.,)
+        decel_models = (self.robot.acce_bound.ravel() / self.dt, self.robot.max_decel.ravel())
+        for time_at_check, state, command in checks:
+            for decel in decel_models:
+                duration = float(np.max(np.abs(command) / decel))
+                for hold in stop_holds:
+                    if duration > 1.e-9:
+                        steps = max(1, math.ceil(duration / spacing))
+                        intervals = np.full(steps, duration / steps)
+                        mid = np.cumsum(intervals) - intervals * .5
+                        ramp = np.sign(command[:, None]) * np.maximum(
+                            0., np.abs(command[:, None]) - decel[:, None] * mid)
+                        if hold > 0.:
+                            intervals = np.r_[hold, intervals]
+                            ramp = np.column_stack((command, ramp))
+                        settled, _, margin, _ = self._goal_recovery_sweep(
+                            state, ramp, scene, reach, point_error=point_error,
+                            intervals=intervals, time_offset=time_at_check)
+                        if margin < 0.:
+                            return None
+                        stop = settled[:, -1:]
+                    else:
+                        stop = state
+                    position = np.linalg.norm(stop[:2] - goal[:2])
+                    angle = self.ipath._angle_delta(float(stop[2, 0]), float(goal[2, 0]))
+                    if (position + self.goal_recovery_position_error > xy_limit + 1.e-7
+                            or abs(angle) + self.goal_recovery_yaw_error > yaw_limit + 1.e-7):
+                        return None
+                    finish = max(finish, time_at_check + hold + duration)
+        horizon = math.ceil(first / 3.)
+        low_turn = np.count_nonzero((np.abs(controls[0, :horizon]) < .02) &
+                                     (np.abs(controls[1, :horizon]) > .08)) * self.dt
+        return finish, low_turn
+
+    def _near_goal_recovery(self, state, goal, measured, scene, tolerances, deadline, observed,
+                            *, observed_state=None, point_error=None, prefix_observed=None, stop_latency=0.,
+                            observation_motion=None):
+        """Check a complete local arrival when the remaining route cannot be rejoined."""
+        goal = np.asarray(goal, dtype=float).reshape(3, 1)
+        radius, yaw_limit = tolerances
+        delta = goal[:2, 0] - state[:2, 0]
+        observation = state if observed_state is None else observed_state
+        distance = np.linalg.norm(goal[:2] - observation[:2])
+        fixed = self._goal_stop
+        committed = fixed is not None and fixed.get("stalled_turn", False)
+        if (distance > self.ipath.terminal_handover_distance or measured is None
+                or (distance <= radius and not committed) or self.robot.kinematics != "diff"):
+            return None
+        preferred = np.sign(float(measured[0, 0]))
+        heading = float(state[2, 0])
+        if abs(float(measured[0, 0])) <= self.robot.acce_bound[0, 0]:
+            preferred = 1. if delta @ np.array([math.cos(heading), math.sin(heading)]) >= 0. else -1.
+        geometry = getattr(self.pan, "dynamic_geometry", None)
+        reach = (max(np.linalg.norm(poly, axis=1).max() for poly in geometry.components)
+                 if geometry is not None else np.linalg.norm(self.robot.vertices, axis=0).max())
+
+        previous_controls = None
+        if committed and "controls" in fixed:
+            ref = fixed["knots"]
+            error = ref[:2, :-1] - state[:2]
+            angle = ref[2, :-1] - heading
+            gap = np.linalg.norm(error, axis=0) + reach * np.abs(np.arctan2(np.sin(angle), np.cos(angle)))
+            knot = int(np.argmin(gap))
+            remaining = fixed["controls"][:, knot:]
+            if np.all(np.abs(remaining[:, 0] - measured.ravel()) <= self.robot.acce_bound.ravel() + 1.e-6):
+                previous_controls = remaining
+
+        observed_velocity, measured_at = observation_motion if observation_motion is not None else (measured, None)
+        observed_velocity = np.asarray(observed_velocity).reshape(2)
+        previous_change = None
+        if committed and "measured_velocity" in fixed:
+            previous_at = fixed.get("measured_at")
+            interval = self.dt if measured_at is None or previous_at is None else measured_at - previous_at
+            if 0. < interval <= 2. * self.dt:
+                delta = (observed_velocity - fixed["measured_velocity"]) * self.dt / interval
+                previous_change = np.clip(delta, -self.robot.acce_bound.ravel(), self.robot.acce_bound.ravel())
+        best = None
+        best_rank = None
+        prefix = None
+        trials_done = 0
+        alternatives = None
+        retained = int(previous_controls is not None)
+        fallback = retained + 2 if committed else -1
+        alternatives_start = retained + 2 + int(committed)
+        refined_options = ()
+        for trial in range(alternatives_start + 40):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            if retained <= trial < retained + 2:
+                if trial == retained:
+                    if committed and prefix_observed is not None:
+                        partial = self._goal_recovery_observed_prefix(
+                            state, goal, measured, scene, reach, point_error, fixed, previous_controls,
+                            prefix_observed, tolerances)
+                        if partial is not None:
+                            fixed["measured_velocity"] = observed_velocity.copy()
+                            fixed["measured_at"] = measured_at
+                            fixed["used_partial"] = True
+                            return self._record_checked_controls(*partial, "goal_recovery_prefix")
+                    if observed is None:
+                        break
+                    refined_options = self._refine_goal_recovery(
+                        state, goal, measured, scene, radius, yaw_limit, deadline, preferred, point_error,
+                        previous_controls=previous_controls, previous_change=previous_change,
+                        turn_sign=fixed["turn_sign"] if committed and fixed.get("used_partial") else 0.) or ()
+                slot = trial - retained
+                if slot >= len(refined_options):
+                    if best is not None:
+                        break
+                    continue
+                controls = refined_options[slot]
+                point, gear, arc, factor, refined = goal[:2, 0], preferred, False, 1., True
+            elif trial < retained or trial == fallback:
+                controls = previous_controls if trial < retained else None
+                point, gear = fixed["point"], fixed["gear"]
+                arc, factor = fixed.get("arc", False), fixed.get("speed_factor", 1.)
+                refined = controls is not None and fixed.get("refined", False)
+            else:
+                if alternatives is None:
+                    alternatives = self._ranked_goal_recovery_stops(state, goal, scene, radius, preferred)
+                point, gear, arc, factor = alternatives[trial - alternatives_start]
+                trials_done += 1
+                controls = None
+                refined = False
+            if controls is None:
+                controls = self._goal_stop_rollout(
+                    state, point, goal, gear, measured, xy_tolerance=radius, yaw_tolerance=yaw_limit,
+                    arc=arc, speed_factor=factor)
+            if controls is None or not np.any(np.abs(controls[:, 0]) > 1.e-6):
+                continue
+            duration = controls.shape[1]
+            if duration < self.T:
+                controls = np.pad(controls, ((0, 0), (0, self.T - duration)))
+            end = self._goal_recovery_poses(state, *controls, self.dt)[:, -1:]
+            finish_radius = radius - self.goal_recovery_position_error if refined else radius
+            finish_observed = (np.linalg.norm(end[:2] - goal[:2]) <= finish_radius + 1.e-6
+                               and abs(self.ipath._angle_delta(end[2, 0], goal[2, 0])) <= yaw_limit
+                               and observed is not None and observed(end))
+            # New candidates that end outside the observed region cannot
+            # be used. Still sweep the active plan to recover a brake prefix.
+            active_plan = trial < retained or trial == fallback
+            if not finish_observed and not active_plan:
+                continue
+            dense, distances, margin, escaping = self._goal_recovery_sweep(
+                state, controls, scene, reach, point_error=point_error)
+            if margin < 0. and active_plan and prefix is None and prefix_observed is None:
+                prefix = self._goal_recovery_brake_prefix(state, controls, scene, reach, point_error)
+            if margin < 0. or not finish_observed:
+                continue
+            terminal_metrics = None
+            if refined:
+                terminal_metrics = self._terminal_stop_window(
+                    dense, controls, goal, tolerances, scene, reach, point_error, stop_latency=stop_latency)
+                if terminal_metrics is None:
+                    continue
+                point = dense[:2, -1]
+            # Retain a checked maneuver between scans. Compare the two
+            # refined horizons using the earliest settled pose and turning dwell.
+            if terminal_metrics is None:
+                rank = (gear == preferred, False, min(margin, self.goal_recovery_position_error), -duration, margin)
+            else:
+                finish, low_turn = terminal_metrics
+                steps = min(4, duration)
+                change = np.diff(np.column_stack((measured.ravel(), controls[:, :steps])), axis=1)
+                reference = change[:, 0] if previous_change is None else previous_change
+                jerk = np.diff(np.column_stack((reference, change)), axis=1)
+                normalized = jerk / self.robot.acce_bound
+                # Favour a larger uncertainty reserve and a gentler command
+                # transition when candidates stop within the same time step.
+                reserve = np.clip(margin / max(self.goal_recovery_position_error, 1.e-6), 0., 1.)
+                transition = float(np.sum(normalized ** 2))
+                rank = (gear == preferred, True, -math.ceil(finish / self.dt),
+                        reserve - transition, -low_turn, -finish, margin)
+            if best_rank is None or rank > best_rank:
+                best_rank = rank
+                best = point, gear, arc, factor, dense, controls, distances, margin, duration, escaping, refined
+            if (active_plan or math.isinf(margin) or
+                    (refined and trial + 1 >= retained + len(refined_options))):
+                break
+        if best is None or (prefix is not None and best[1] != fixed["gear"]):
+            self._goal_recovery_cursor += trials_done
+            if prefix is not None:
+                return self._record_checked_controls(*prefix, "goal_recovery_prefix")
+            return None
+        point, gear, arc, factor, dense, controls, distances, margin, duration, escaping, refined = best
+        self._goal_stop = {"point": point.copy(), "gear": gear, "stalled_turn": True,
+                           "turn_sign": float(np.sign(self.ipath._angle_delta(state[2, 0], goal[2, 0]))),
+                           "reference": None, "arc": arc, "speed_factor": factor,
+                           "controls": controls[:, :duration].copy(), "knots": dense[:, :3 * duration + 1:3].copy(),
+                           "refined": refined, "measured_velocity": observed_velocity.copy(),
+                           "measured_at": measured_at}
+        self._goal_recovery_cursor = 0
+        result = self._record_checked_controls(dense, controls, distances, "goal_recovery")
+        self.info["route_tracking"].update(goal_recovery_arc=arc, goal_recovery_speed_factor=factor,
+                                           goal_recovery_margin_m=margin,
+                                           goal_recovery_escaping=escaping,
+                                           goal_recovery_refined=refined)
+        if point_error is not None and distances is not None:
+            nearest = {}
+            times = np.arange(dense.shape[1]) * self.dt / 3.
+            self._sweep_distances(dense, *scene, times, padding=self.goal_recovery_position_error,
+                                  point_error=point_error, yaw_arc=2. * math.sin(self.goal_recovery_yaw_error / 2.),
+                                  nearest_out=nearest)
+            if nearest:
+                nearest["position_allowance_m"] = self.goal_recovery_position_error
+                self.info["route_tracking"]["terminal_clearance_witness"] = nearest
+        return result
+
+    def _goal_recovery_observed_prefix(self, state, goal, measured, scene, reach, point_error,
+                                       fixed, remaining, observed, tolerances):
+        """Continue toward the same goal over the observable, brakeable part."""
+        velocity = measured.ravel()
+        step = self.robot.acce_bound.ravel()
+        if not np.isfinite(step).all():
+            return None
+        yaw_error = self.ipath._angle_delta(float(state[2, 0]), float(goal[2, 0]))
+        turn = float(np.sign(yaw_error))
+        # Let an existing turn finish smoothly through the uncertainty in
+        # when the arrival checker sees it.
+        target_turn = turn * min(self.robot.max_speed[1, 0],
+            stopping_speed(max(0., abs(yaw_error) - tolerances[1]), step[1], self.dt))
+        if remaining is not None:
+            target_turn = turn * min(abs(target_turn), max(0., turn * remaining[1, 0]))
+        rotation = np.clip(target_turn, velocity[1] - step[1], velocity[1] + step[1])
+        candidates = []
+        if remaining is not None and remaining.shape[1] >= 2:
+            pair = remaining[:, :2]
+            x = fixed["gear"] * pair[0]
+            speed = max(0., fixed["gear"] * velocity[0])
+            # Do not accelerate into an isolated linear pulse. The next
+            # certified knot must carry the new speed onward.
+            if (x[0] <= speed + 1.e-6 or x[1] + 1.e-6 >= x[0]) and np.all(pair[1] * turn >= -1.e-6):
+                candidates.append(pair)
+        linear = velocity[0]
+        for fraction in (.5, 1.):
+            speed = np.sign(linear) * max(0., abs(linear) - step[0] * fraction)
+            candidates.append(np.array([[speed], [rotation]]))
+        rows = np.arange(1, self.T)
+        best = None
+        best_score = None
+        for prefix in candidates:
+            if np.max(np.abs(prefix[:, 0])) <= 1.e-6:
+                continue
+            last = prefix[:, -1]
+            decel = np.sign(last[:, None]) * np.maximum(
+                0., np.abs(last[:, None]) - step[:, None] * rows[:self.T - prefix.shape[1]])
+            controls = np.column_stack((prefix, decel))
+            if np.any(np.abs(controls[:, -1]) > 1.e-6):
+                continue
+            dense, distances, margin, _ = self._goal_recovery_sweep(
+                state, controls, scene, reach, partial=True, point_error=point_error)
+            if margin < 0. or not observed(dense):
+                continue
+            action = prefix[:, 0]
+            progress = min(abs(yaw_error), turn * action[1] * self.dt) * reach
+            approach = goal[:2, 0] - state[:2, 0]
+            distance = np.linalg.norm(approach)
+            direction = np.array([np.cos(state[2, 0]), np.sin(state[2, 0])])
+            if distance > tolerances[0]:
+                progress += action[0] * (direction @ approach) * self.dt / distance
+            change = abs(action[0] - velocity[0]) + reach * abs(action[1] - velocity[1])
+            score = (progress - .5 * self.dt * change, margin)
+            if best_score is None or score > best_score:
+                best_score = score
+                best = dense, controls, distances
+        return best
+
+    def _goal_recovery_brake_prefix(self, state, controls, scene, reach, point_error):
+        """Keep the first reachable action if it can still brake in observed space."""
+        first = controls[:, 0]
+        if not np.any(np.abs(first) > 1.e-6):
+            return None
+        step = self.robot.acce_bound.ravel()
+        rows = np.arange(self.T - 1) + 1
+        braking = np.sign(first[:, None]) * np.maximum(0., np.abs(first[:, None]) - step[:, None] * rows)
+        continuation = np.column_stack((first, braking))
+        dense, distances, margin, _ = self._goal_recovery_sweep(
+            state, continuation, scene, reach, partial=True, point_error=point_error)
+        return (dense, continuation, distances) if margin >= 0. else None
+
+    def _goal_stop_rollout(self, state, target, goal, gear, measured, *, xy_tolerance=None,
+                           yaw_tolerance=None, arc=False, speed_factor=1.):
         """Roll out the reachable stop and turn with the ordinary drive limits."""
         path = self.ipath
+        position_limit = path.goal_xy_tolerance if xy_tolerance is None else xy_tolerance
         step = np.asarray(self.robot.acce_bound).reshape(2)
         if gear == 0. or np.any(step <= 0.):
             return None
         maximum = np.asarray(self.robot.max_speed).reshape(2)
         maximum_speed = (float(maximum[0]) if gear > 0 else
                          -float(self.robot.speed_lower_bound[0, 0]))
+        maximum_speed *= speed_factor
+        yaw_stop = path.yaw_arrive_threshold * .5
+        if yaw_tolerance is not None:
+            yaw_stop = max(yaw_stop, min(path.terminal_heading_tolerance,
+                yaw_tolerance - self.goal_recovery_yaw_error - maximum[1] * self.goal_recovery_timing_error))
         pose = state.copy()
         speed = np.asarray(measured).reshape(2).copy()
-        position_epsilon = min(path.close_threshold * .2, path.goal_xy_tolerance * .1)
+        position_epsilon = min(path.close_threshold * .2, position_limit * .1)
         drive = target - pose[:2, 0]
         direction = drive / max(np.linalg.norm(drive), 1.e-8)
+        center = goal[:2, 0] - pose[:2, 0]
+        lead = np.sign(center[0] * direction[1] - center[1] * direction[0]) * path.terminal_bearing_tolerance
         controls = []
         turning = False
         turn_remaining = None
@@ -984,7 +1678,7 @@ class neupan(torch.nn.Module):
             delta = target - pose[:2, 0]
             distance = float(np.linalg.norm(delta))
             goal_error = float(np.linalg.norm(goal[:2] - pose[:2]))
-            if not turning and goal_error <= path.goal_xy_tolerance and (
+            if not turning and goal_error <= position_limit and (
                     distance <= position_epsilon or float(delta @ direction) <= 0.):
                 turning = True
                 turn_remaining = path._angle_delta(yaw, float(goal[2, 0]))
@@ -992,26 +1686,41 @@ class neupan(torch.nn.Module):
                         and self._goal_stop["turn_sign"] * turn_remaining < 0.):
                     turn_remaining += self._goal_stop["turn_sign"] * 2. * np.pi
             if turning:
-                if goal_error > path.goal_xy_tolerance + 1.e-6:
+                if goal_error > position_limit + 1.e-6:
                     return None
-                angle = turn_remaining
-                if abs(angle) <= path.yaw_arrive_threshold * .5 and np.all(np.abs(speed) <= 1.e-6):
+                angle = (turn_remaining if yaw_tolerance is None else
+                         np.sign(turn_remaining) * max(0., abs(turn_remaining) - yaw_stop))
+                if abs(turn_remaining) <= yaw_stop + 1.e-6 and np.all(np.abs(speed) <= 1.e-6):
                     return np.asarray(controls).T if controls else None
                 linear = 0.
-                if abs(speed[0]) > step[0]:
+                if not arc and abs(speed[0]) > step[0]:
                     angle = 0.
             else:
                 desired = math.atan2(delta[1], delta[0]) + (np.pi if gear < 0. else 0.)
+                if arc:
+                    desired += lead * min(1., distance / position_limit)
                 angle = path._angle_delta(yaw, desired)
                 remaining = distance - max(0., gear * speed[0]) * self.dt * .5
-                linear = (gear * min(maximum_speed, stopping_speed(remaining, step[0], self.dt))
-                          if abs(angle) <= path.terminal_bearing_tolerance else 0.)
+                if arc:
+                    scale = max(0., 1. - abs(angle) / (2. * path.terminal_bearing_tolerance))
+                    turn_speed = distance * maximum[1] / max(abs(angle), 1.e-8)
+                    linear = gear * scale * min(maximum_speed, turn_speed, stopping_speed(remaining, step[0], self.dt))
+                else:
+                    bearing_limit = path.terminal_bearing_tolerance * (.5 if speed_factor < 1. else 1.)
+                    linear = (gear * min(maximum_speed, stopping_speed(remaining, step[0], self.dt))
+                              if abs(angle) <= bearing_limit else 0.)
             angle_budget = max(0., abs(angle) - max(0., np.sign(angle) * speed[1]) * self.dt * .5)
             angular = np.sign(angle) * min(maximum[1], stopping_speed(angle_budget, step[1], self.dt))
             speed = np.clip([linear, angular], speed - step, speed + step)
             controls.append(speed.copy())
             previous_yaw = yaw
-            pose = path.motion_predict_model(pose, speed[:, None], self.robot.L, self.dt)
+            if yaw_tolerance is None:
+                pose = path.motion_predict_model(pose, speed[:, None], self.robot.L, self.dt)
+            else:
+                dyaw = speed[1] * self.dt
+                step_distance = speed[0] * self.dt * np.sinc(dyaw / (2. * np.pi))
+                pose[:, 0] += [step_distance * math.cos(yaw + dyaw / 2.),
+                               step_distance * math.sin(yaw + dyaw / 2.), dyaw]
             if turning:
                 turn_remaining -= path._angle_delta(previous_yaw, float(pose[2, 0]))
         return None
@@ -1085,6 +1794,10 @@ class neupan(torch.nn.Module):
         scales = (1., 1.5, 2., 3., 4.) if curved else (3., 4., 2., 1.5, 1.)
         candidates = tuple(dict.fromkeys(float(progress[0]) + min(lead * scale, available * .88)
                                          for scale in scales))
+        if self._route_rejoin is not None:
+            # After a detour, first test whether the recently cleared
+            # section admits a nearer capture than the retained connection.
+            candidates = tuple(sorted(candidates))
 
         def connections():
             if self._route_rejoin is not None and self._route_rejoin[0] == gear:
@@ -1130,6 +1843,8 @@ class neupan(torch.nn.Module):
         cutoff = time.monotonic() + self.dt * .65
         cutoff = cutoff if deadline is None else min(deadline, cutoff)
         attempts = 0
+        retained_winner = None
+        retained_peak = None
         for join, anchor, joined, joined_speeds, preview in connections():
             if time.monotonic() >= cutoff:
                 break
@@ -1162,12 +1877,23 @@ class neupan(torch.nn.Module):
                 deficit = max(0., desired_clearance - clearance)
                 rank = (rank[0] + deficit / max(abs(float(speeds[0])), self.ipath.close_threshold),
                         *rank[1:])
-            if winner is None or rank < winner[0]:
-                winner = rank, anchor, joined, joined_speeds, preview, dense, controls, distances
+            result = rank, anchor, joined, joined_speeds, preview, dense, controls, distances
             if self._route_rejoin is not None and joined is self._route_rejoin[2]:
-                break
-        if winner is not None:
-            rank, anchor, joined, joined_speeds, preview, dense, controls, distances = winner
+                retained_winner = result
+                retained_peak = float(np.max(deviation))
+                continue
+            if retained_winner is not None:
+                old_rank = retained_winner[0]
+                if (capture_time + self.dt > old_rank[1] or rank[0] > old_rank[0] + self.dt
+                        or np.max(deviation) > retained_peak + self.goal_recovery_position_error):
+                    continue
+                winner = result
+                break  # A materially earlier, fully checked connection.
+            if winner is None or rank < winner[0]:
+                winner = result
+        result = winner if winner is not None else retained_winner
+        if result is not None:
+            rank, anchor, joined, joined_speeds, preview, dense, controls, distances = result
             self._route_rejoin = (gear, anchor, joined, joined_speeds, preview)
             result = self._record_checked_controls(dense, controls, distances, "rejoin_route")
             self.info["route_tracking"].update(join_point=anchor.tolist(), join_arc_m=rank[2],
@@ -2174,6 +2900,14 @@ class neupan(torch.nn.Module):
             self.last_valid_avoidance_seed = None
             self.preferred_avoidance_side = 0
             self.preferred_avoidance_mode = None
+        # Check a connection while the robot still has room to steer. A
+        # brake-only prefix remains available if the bypass cannot be proved.
+        if sign < 0:
+            connection = self._reverse_corner_connection(state, reference, measured, scene, conflict)
+            if connection is not None:
+                self._blocked_route = dict(blocked, conflict=conflict, resuming=sign, state=state.copy(),
+                                           reverse_corner=conflict.copy())
+                return self._record_checked_controls(*connection, "reverse_corner_connection")
         result = self._resume_opened_route(state, reference, measured, scene, desired)
         if result is not None:
             self._blocked_route = dict(blocked, conflict=conflict, resuming=sign, state=state.copy(),
@@ -2188,6 +2922,100 @@ class neupan(torch.nn.Module):
                     committed_stop=not np.any(np.abs(tensor_to_np(result[1])[:, 0]) > 1.e-6))
                 return result
         return None
+
+    def _continue_reverse_corner(self, state, nominal, measured, scene):
+        """Release an active shoulder bypass when straight tracking has usable reserve."""
+        reference = self._translation_prefix(nominal[2], nominal[3])
+        if reference is None or reference[1][0] >= 0.:
+            self._blocked_route.pop("reverse_corner")
+            return None
+        ref, speeds = reference
+        control = self._reference_controls(state, ref, speeds, measured, self.T)
+        desired = float(self.pan.nrmp_layer.d_min.detach().cpu().item())
+        if control is not None:
+            dense = self._rollout_controls(state, control, subdivisions=3)
+            distances = self._sweep_distances(
+                dense, *scene, np.arange(dense.shape[1]) * self.dt / 3., padding=desired)
+            if distances is None or np.min(distances) >= desired:
+                self._blocked_route = None
+                return None
+        connection = self._reverse_corner_connection(
+            state, reference, measured, scene, self._blocked_route["reverse_corner"])
+        if connection is None:
+            self._blocked_route.pop("reverse_corner")
+            return None
+        return self._record_checked_controls(*connection, "reverse_corner_connection")
+
+    def _reverse_corner_connection(self, state, reference, measured, scene, conflict):
+        """Check a small in-gear lateral connection before consuming the braking tail."""
+        ref, speeds = reference
+        if scene[1] is not None:
+            return None
+        start, stop = ref[:2, 0], ref[:2, -1]
+        span = float(np.linalg.norm(stop - start))
+        if span <= self.ipath.close_threshold:
+            return None
+        direction = (stop - start) / span
+        normal = np.array([-direction[1], direction[0]])
+        lateral = float(normal @ (conflict - start))
+        dimensions = np.ptp(self.robot.vertices, axis=1)
+        half_length, half_width = dimensions * .5
+        # The general solver handles an obstacle covering the center of the
+        # lane. This is a local connection around a shoulder intruding on it.
+        if abs(lateral) < half_width * .5:
+            return None
+        gear = -1.
+        stop_yaw = float(ref[2, -1])
+        base_yaw = math.atan2(-direction[1], -direction[0])
+        if abs(self.ipath._angle_delta(stop_yaw, base_yaw)) > self.ipath.terminal_bearing_tolerance:
+            return None
+        remaining = float(direction @ (stop - state[:2, 0]))
+        obstacle = float(direction @ (conflict - state[:2, 0]))
+        if remaining <= self.ipath.close_threshold or obstacle + half_length <= 0.:
+            return None
+        present = float(normal @ (state[:2, 0] - start))
+        away = -float(np.sign(lateral))
+        standoff = max(0., half_width - abs(lateral))
+        resolution = self.ipath.close_threshold
+        # The endpoint stays inside the existing goal allowance. A longer
+        # reference can absorb the same offset and rejoin beyond the corner.
+        reserve = float(self.pan.nrmp_layer.d_min.detach().cpu().item())
+        reach = np.linalg.norm(self.robot.vertices, axis=0).max()
+        geometry = getattr(self.pan, "dynamic_geometry", None)
+        if geometry is not None:
+            reach = max(np.linalg.norm(poly, axis=1).max() for poly in geometry.components)
+        best = None
+        for amount in (standoff + resolution, standoff + 1.5 * resolution,
+                       min(self.ipath.goal_xy_tolerance, standoff + reserve)):
+            offset = max(away * present, amount) * away
+            # Follow the current tangent and then carry the offset through
+            # the obstacle. The standard reference rollout handles speed.
+            lead = min(remaining, max(half_length, obstacle - half_length * .5))
+            anchor = state[:2, 0] + direction * lead + normal * (offset - present)
+            curve = self._rejoin_curve(state, anchor, np.r_[anchor, base_yaw][:, None], gear)
+            if curve is None:
+                continue
+            branch, limits = curve
+            tail = stop + normal * offset
+            if np.linalg.norm(tail - anchor) > 1.e-6:
+                count = max(1, math.ceil(np.linalg.norm(tail - anchor) / resolution))
+                tail_xy = np.linspace(anchor, tail, count + 1)[1:].T
+                branch = np.column_stack((branch, np.vstack((tail_xy, np.full(count, base_yaw)))))
+                limits = np.r_[limits, np.full(count, speeds[0])]
+            controls = self._reference_controls(state, branch, limits, measured, 2 * self.T,
+                                                follow_tangent=True)
+            if (controls is None or controls[0, 0] >= -1.e-6 or
+                    np.any(controls[0] > 1.e-6)):
+                continue
+            dense, distances, margin, _ = self._goal_recovery_sweep(state, controls, scene, reach)
+            advance = direction @ (dense[:2, -1] - state[:2, 0])
+            if (margin < 0. or advance < min(remaining, obstacle + half_length) - resolution or
+                    np.linalg.norm(dense[:2, -1] - tail) > resolution):
+                continue
+            score = (min(margin, reserve) - abs(offset) * .35, margin, -abs(offset))
+            if best is None or score > best[0]:
+                best = score, dense, controls, distances
+        return None if best is None else best[1:]
 
     def _resume_opened_route(self, state, reference, measured, scene, clearance):
         """Follow the newly available route arc and brake before the remaining obstacle."""
@@ -3141,6 +3969,7 @@ class neupan(torch.nn.Module):
     def reset(self):
         self._explicit_escape_preference = None
         self._goal_stop = None
+        self._goal_recovery_cursor = 0
         self._route_rejoin = None
         self._blocked_route = None
         self.ipath.point_index = 0
@@ -3164,6 +3993,7 @@ class neupan(torch.nn.Module):
 
         self._explicit_escape_preference = None
         self._goal_stop = None
+        self._goal_recovery_cursor = 0
         self._route_rejoin = None
         self._blocked_route = None
         self.info["arrive"] = False

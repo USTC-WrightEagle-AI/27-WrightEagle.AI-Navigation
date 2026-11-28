@@ -144,3 +144,26 @@ def test_visibility_window_keeps_only_past_rays_with_an_exact_fusion_anchor():
         assert not worker.visibility_window((102 * 10**9, 102 * 10**9), 10**9)
     finally:
         assert worker.close()
+
+
+def test_beam_support_respects_surface_height_source_and_recent_geometry():
+    from r1_neupan_integration.obstacle_scene import beam_edge_uncertainty, extend_beam_edges
+
+    points = np.array([[0., .01, .02, .03, .08], [0., 0., 0., 0., 0.]])
+    heights = np.array([.20, .20, .40, .40, .40])
+    origins = np.array([2, 2, 2, 3, 3])
+    values = beam_edge_uncertainty(points, heights, np.arange(5), origins, np.ones(5), .01)
+    assert values[1, 0] > .009
+    assert values[1, 1] > .009
+    assert not np.any(values[1:, 2:])
+    assert np.all(values[0, 2:] > .004)
+
+    observations = np.zeros((8, 4))
+    observations[3] = [-.016, -.018, -.019, -.019]
+    observations[5] = [.20, .20, .40, .20]
+    observations[6] = [-.05, -.4, -.05, -.05]
+    observations[7, 3] = 1
+    adjusted = extend_beam_edges(points, heights, origins, values, observations, .15)
+    np.testing.assert_allclose(adjusted[1, 0], .016)
+    np.testing.assert_array_equal(adjusted[1:, 2:], values[1:, 2:])
+    np.testing.assert_array_equal(points[0], [0., .01, .02, .03, .08])

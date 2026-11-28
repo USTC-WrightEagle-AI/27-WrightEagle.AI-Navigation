@@ -355,6 +355,120 @@ def test_continuation_rechecks_new_rear_wall_and_does_not_renew_horizon():
     assert core.validate_remaining_trajectory(state,controls,.1,None) is None
 
 
+def test_terminal_continuation_rechecks_the_beam_surface_envelope():
+    core = planner()
+    core.set_dynamic_geometry([], chassis_height=(-.08, .25))
+    state = np.zeros((3, 1))
+    points = np.array([[.39], [0.]])
+    controls = np.array([[.15] * 3, [0.] * 3])
+    scene = dict(duration_sec=.25, point_heights=np.array([.2]), with_reason=True)
+    action, outcome = core.validate_remaining_trajectory(state, controls, 0., points, **scene)
+    assert action is not None and outcome == "validated"
+    witness = {}
+    covered = np.array([[0.], [.02], [0.]])
+    action, outcome = core.validate_remaining_trajectory(
+        state, controls, 0., points, **scene, point_error=covered, witness_out=witness)
+    assert action is None and outcome == "obstacle_conflict"
+    assert witness["point_index"] == 0
+
+
+def test_terminal_continuation_shares_the_planner_pose_and_timing_margin():
+    core = planner()
+    core.set_dynamic_geometry([], chassis_height=(-.08, .25))
+    state = np.zeros((3, 1))
+    controls = np.array([[.15], [0.]])
+    points = np.array([[.392], [0.]])
+    heights = np.array([.2])
+    scope = np.zeros(1, dtype=np.uint8)
+    edge = np.array([[.004], [0.], [0.]])
+    reach = np.linalg.norm(core.robot.vertices, axis=0).max()
+    _, _, margin, _ = core._goal_recovery_sweep(state, controls, (points, None, heights, scope),
+                                              reach, point_error=edge)
+    witness = {}
+    action, reason = core.validate_remaining_trajectory(
+        state, controls, 0., points, duration_sec=.25, point_heights=heights,
+        point_scope=scope, point_error=edge, terminal=True, with_reason=True, witness_out=witness)
+    assert margin == pytest.approx(-.01336, abs=1.e-4)
+    assert action is None and reason == "obstacle_conflict"
+    assert witness["terminal_margin_m"] == pytest.approx(margin)
+
+
+def test_terminal_stop_window_rejects_a_candidate_that_would_turn_past_tolerance():
+    core = planner()
+    goal = np.array([[.30], [0.], [0.]])
+    scene = (None, None, None, None)
+    reach = np.linalg.norm(core.robot.vertices, axis=0).max()
+    tolerances = (.15, np.pi / 12.)
+    for yaw, angular, expected in ((0., .07, True), (.13, .20, False)):
+        start = np.array([[0.], [0.], [yaw]])
+        controls = np.array([[.35, .35, .275, .2, .125, .05, 0.],
+                             [angular, angular, angular - .10, -.05, -.1, -.1, 0.]])
+        dense, _, _, _ = core._goal_recovery_sweep(start, controls, scene, reach)
+        metrics = core._terminal_stop_window(dense, controls, goal, tolerances, scene, reach, None)
+        assert (metrics is not None) is expected
+
+
+def test_terminal_prefix_skips_an_isolated_forward_pulse():
+    core = planner()
+    state = np.zeros((3, 1))
+    goal = np.array([[.32], [0.], [1.]])
+    measured = np.array([[0.], [.24]])
+    remaining = np.array([[.075, 0.], [.20, .18]])
+    reach = np.linalg.norm(core.robot.vertices, axis=0).max()
+    scene = (None, None, None, None)
+    setup = (state, goal, measured, scene, reach, None, {"gear": 1.}, remaining)
+    result = core._goal_recovery_observed_prefix(*setup, lambda _: True, (.15, np.pi / 12.))
+    assert result is not None
+    assert result[1][:, 0].tolist() == pytest.approx([0., .20])
+    assert core._goal_recovery_observed_prefix(*setup, lambda _: False, (.15, np.pi / 12.)) is None
+
+
+def test_terminal_handoff_advances_with_the_previous_output_and_drive_limits():
+    core = planner()
+    state = np.zeros((3, 1))
+    start, velocity = core._terminal_handoff_prediction(state, [[.2], [0.]], (.30, 0., .05, .10))
+    assert velocity[:, 0] == pytest.approx([.24, 0.])
+    assert start[:, 0] == pytest.approx([.032, 0., 0.])
+
+
+def test_terminal_stop_window_accounts_for_a_delayed_zero_command():
+    core = planner()
+    state = np.array([[0.], [0.], [.218]])
+    goal = np.zeros((3, 1))
+    controls = np.array([[0., 0., 0.], [.07, 0., 0.]])
+    reach = np.linalg.norm(core.robot.vertices, axis=0).max()
+    scene = (None, None, None, None)
+    dense, _, _, _ = core._goal_recovery_sweep(state, controls, scene, reach)
+    args = (dense, controls, goal, (.15, np.pi / 12.), scene, reach, None)
+    assert core._terminal_stop_window(*args) is not None
+    assert core._terminal_stop_window(*args, stop_latency=.10) is None
+
+
+def test_terminal_continuation_only_certifies_a_prefix_with_room_to_brake():
+    from r1_neupan_integration.trajectory_continuation import TrajectoryContinuation
+    core = planner()
+    core.set_dynamic_geometry([], chassis_height=(-.08, .25))
+    validation = TrajectoryContinuation(core, clock=lambda: 0.)
+    controls = np.array([[.2] * 4, [0.] * 4])
+    reference = np.array([[0., .05, .10, .15, .20], [0.] * 5, [0.] * 5])
+    validation.install(context=("task",), request_id=1, scan_counter=1, started_monotonic=10.,
+                       controls=controls, reference_states=reference)
+    options = dict(context=("task",), scan_counter=2, scan_received_monotonic=10.249,
+                   pose_received_monotonic=10.249, now=10.25, input_timeout=.75,
+                   state=reference[:, 1:2], points=np.array([[.558], [0.]]),
+                   measured_velocity=controls[:, 0], terminal=True, point_heights=np.array([.20]))
+    proof, reason = validation.validate_detailed(**options)
+    assert reason == "validated"
+    assert proof is not None and proof.phase_valid_until == pytest.approx(10.50)
+    assert proof.linear_x == pytest.approx(.2)
+    _, reason = validation.validate_detailed(**{**options, "scan_counter": 3,
+                                                "points": np.array([[.552], [0.]])})
+    assert reason == "obstacle_conflict"
+    _, reason = validation.validate_detailed(**{**options, "scan_counter": 4,
+                                                "measured_velocity": np.array([.2, .25])})
+    assert reason == "motion_phase_unverified"
+
+
 def test_continuation_rollout_uses_remaining_fraction_of_first_knot():
     from unittest.mock import patch
     core=planner();state=np.zeros((3,1))
@@ -814,10 +928,12 @@ def test_passed_turn_requires_complete_turn_and_checked_forward_rejoin():
     assert core.ipath._is_rotation(core.ipath.point_index)
     core.ipath.point_index = before
     import time
-    _, info = core(state, clear[0], measured_velocity=still, observed_state=state,
-                   search_deadline=time.monotonic() - 1.)
+    action, info = core(state, clear[0], measured_velocity=still, observed_state=state,
+                       search_deadline=time.monotonic() - 1.)
     assert info['passed_turn_status'] == 'search_budget'
     assert info['candidate_search_deferred']
+    assert info['route_tracking']['decision'] == 'passed_turn_checked_prefix'
+    assert action[1, 0] > 0.
     assert core.ipath.point_index == before
     downstream_wall = (np.vstack((np.full(15, 2.25), np.linspace(-.2, .8, 15))), None, None, None)
     assert core._recover_passed_turn(state, still, downstream_wall) is None
@@ -1021,3 +1137,84 @@ def test_partial_observation_keeps_a_shorter_verified_translation():
     assert action[0, 0] > 0.
     assert observed_arcs[0] > maximum_observed_arc >= observed_arcs[-1]
     assert info['vel_tensor'][0, -1].item() == pytest.approx(0., abs=1.e-5)
+
+
+def test_goal_region_clearance_accounts_for_all_yaws_and_chassis_height():
+    core = planner()
+    core.set_dynamic_geometry([], chassis_height=(-.08278, .2525))
+    goal = np.array([[3.0777], [-.3264], [-3.0363]])
+    post = np.array([[3.13], [-.219]])
+    geometry = core.pan.dynamic_geometry
+    tolerances = (.15, np.pi / 12)
+    assert geometry.chassis_blocks_goal_region(goal, *tolerances, post, np.array([.20]), np.array([0]))
+    assert geometry.chassis_blocks_goal_region(goal, *tolerances, post, np.array([.267]), np.array([0])) is None
+    assert geometry.chassis_blocks_goal_region(goal, *tolerances, post, np.array([np.nan]), np.array([0])) is None
+    assert geometry.chassis_blocks_goal_region(goal, *tolerances, post, np.array([.20]), np.array([2])) is None
+    state = np.array([[3.1803], [-.7965], [1.4790]])
+    action, info = core(state, post, point_heights=np.array([.2]), observed_state=state,
+                        measured_velocity=np.zeros((2, 1)), completion_goal=goal,
+                        completion_tolerances=tolerances)
+    assert info['stop_reason'] == 'goal_region_blocked' and not info['arrive']
+    assert info['goal_region_witness']['point_xy'] == [3.13, -.219]
+    np.testing.assert_array_equal(action, np.zeros((2, 1)))
+
+
+def test_separate_low_points_can_cover_the_goal_region_together():
+    core = planner()
+    core.set_dynamic_geometry([], chassis_height=(-.08278, .2525))
+    geometry = core.pan.dynamic_geometry
+    goal = np.zeros((3, 1))
+    tolerances = (.15, np.pi / 12)
+    points = np.array([[-.22, .22], [0., 0.]])
+    heights = np.full(2, .2)
+    assert geometry.chassis_blocks_goal_region(goal, *tolerances, points[:, :1], heights[:1], None) is None
+    assert geometry.chassis_blocks_goal_region(goal, *tolerances, points[:, 1:], heights[1:], None) is None
+    covered = geometry.chassis_blocks_goal_region(goal, *tolerances, points, heights, None)
+    assert covered["covered_by_point_indices"] == [0, 1]
+    assert geometry.chassis_blocks_goal_region(goal, *tolerances, points, [0.2, 0.3], None) is None
+
+
+def test_near_goal_recovery_commits_a_verified_pose_and_direction():
+    core = planner()
+    core.set_dynamic_geometry([])
+    state = np.array([[0.], [0.], [0.]])
+    goal = np.array([[.36], [0.], [np.pi / 3]])
+    points = (np.array([[10.], [10.]]), None, None, None)
+    measured = np.zeros((2, 1))
+    arguments = (goal, measured, points, (.15, np.pi / 12), None)
+    assert core._near_goal_recovery(state, *arguments, lambda end: False) is None
+    result = core._near_goal_recovery(state, *arguments, lambda end: True)
+    assert result is not None
+    candidate = core._goal_stop.copy()
+    assert core._near_goal_recovery(state, *arguments, lambda end: True) is not None
+    assert candidate['gear'] == core._goal_stop['gear']
+    np.testing.assert_array_equal(candidate['point'], core._goal_stop['point'])
+
+    # Being within the position tolerance must not replace a maneuver that
+    # still needs to brake and finish its verified final heading.
+    inside = np.array([[.23], [0.], [0.]])
+    assert core._near_goal_recovery(inside, *arguments, lambda end: True) is not None
+    assert candidate["gear"] == core._goal_stop["gear"]
+    np.testing.assert_array_equal(candidate["point"], core._goal_stop["point"])
+
+
+def test_continuation_proof_cannot_cross_an_unobserved_reversal():
+    from r1_neupan_integration.trajectory_continuation import TrajectoryContinuation
+    core = planner()
+    engine = TrajectoryContinuation(core, clock=lambda: 0.)
+    controls = np.array([[-.075, -.150, -.075, 0., .075, .15], [0.] * 6])
+    state = np.zeros((3, 1))
+    route = core._rollout_controls(state, controls)
+    engine.install(context=('attempt',), request_id=10, scan_counter=20,
+                   started_monotonic=10., controls=controls, reference_states=route)
+    common = dict(context=('attempt',), input_timeout=.75, points=np.empty((2, 0)),
+                  measured_velocity=np.zeros((2, 1)))
+    proof, reason = engine.validate_detailed(**common, scan_counter=21, scan_received_monotonic=10.40,
+        pose_received_monotonic=10.40, now=10.5, state=route[:, 2:3])
+    assert reason == 'validated' and proof.phase_valid_until == 11.
+    proof, reason = engine.validate_detailed(**common, scan_counter=22, scan_received_monotonic=10.99,
+        pose_received_monotonic=10.99, now=11.01, state=state)
+    assert proof is None and reason == 'motion_phase_unverified'
+    proof, reason = engine.validate_detailed(**common, scan_counter=23, scan_received_monotonic=11.015,
+        pose_received_monotonic=11.015, now=11.02, state=route[:, 4:5])
+    assert reason == 'validated' and proof.linear_x == pytest.approx(.075)

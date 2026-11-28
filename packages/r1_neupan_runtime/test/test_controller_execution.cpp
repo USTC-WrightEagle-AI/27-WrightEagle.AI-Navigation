@@ -801,3 +801,25 @@ TEST(ControllerContinuation, CandidateTimeoutStagesAndRestoreVsOldObstacle) {
     EXPECT_EQ(runtime.handoverSource()->context.path, 1);
   }
 }
+
+TEST(LocalRouteRecovery, AcknowledgedZeroContinuationIsNotMovement)
+{
+  using Recovery = r1_neupan_runtime::LocalRouteRecovery;
+  EXPECT_FALSE(Recovery::movingContinuation(std::nullopt));
+  EXPECT_FALSE(Recovery::movingContinuation(std::array<double, 2>{0.0, 0.0}));
+  EXPECT_TRUE(Recovery::movingContinuation(std::array<double, 2>{0.0, .1}));
+  EXPECT_TRUE(Recovery::movingContinuation(std::array<double, 2>{-.1, 0.0}));
+}
+
+TEST(LocalRouteRecovery, FreshZeroResultsDoNotExtendTheRecoveryWindow)
+{
+  r1_neupan_runtime::LocalRouteRecovery recovery;
+  EXPECT_FALSE(recovery.expired(true, 10., 5.));
+  EXPECT_FALSE(recovery.expired(true, 12., 5.));
+  EXPECT_FALSE(recovery.expired(false, 14., 5.));
+  EXPECT_TRUE(recovery.expired(true, 15., 5.));
+  recovery.progress();
+  EXPECT_FALSE(recovery.expired(true, 15., 5.));
+  EXPECT_FALSE(recovery.expired(true, 19.99, 5.));
+  EXPECT_TRUE(recovery.expired(true, 20., 5.));
+}

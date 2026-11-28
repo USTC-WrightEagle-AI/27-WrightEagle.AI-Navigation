@@ -274,8 +274,10 @@ void NeuPANController::configure(
     [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
       std::shared_ptr<std_srvs::srv::Trigger::Response> response) {
       std::lock_guard<std::mutex> lock(mutex_);
-      response->success = active_ && !shadow_mode_ && execution_->retryAllowed(monotonicNow());
-      response->message = response->success ? "neupan_retry_permitted" : "neupan_retry_denied";
+      response->success = active_ && !shadow_mode_ && !requested_goal_blocked_ &&
+        execution_->retryAllowed(monotonicNow());
+      response->message = requested_goal_blocked_ ? "goal_region_blocked" :
+        (response->success ? "neupan_retry_permitted" : "neupan_retry_denied");
     });
   // Deny-only, idempotent run-wide latch: a late/duplicate request may stop a
   // newer execution, but can never authorize one or clear the original fault.
@@ -384,6 +386,8 @@ void NeuPANController::beginExecution(const std::string & authority, const std::
   completion_tolerances_.reset();
   path_published_ = false; goal_published_ = false; plan_valid_ = false;
   terminal_approach_active_ = false;
+  local_recovery_.progress();
+  requested_goal_blocked_ = false;
   route_timeout_diagnostic_sent_ = false;
   pending_route_.reset(); route_preview_.reset(); committed_route_version_ = -1;
   envelope_ = Envelope{}; handover_envelope_ = Envelope{};
@@ -712,6 +716,7 @@ void NeuPANController::updateRoute(const geometry_msgs::msg::PoseStamped & pose)
     remaining += route_update::distance(segment.start, segment.end);
   }
   if (remaining + grid * .4 < best_route_remaining_) {
+    if (std::isfinite(best_route_remaining_)) {local_recovery_.progress();}
     best_route_remaining_ = remaining;
     last_route_progress_ = now;
   }
@@ -725,19 +730,32 @@ void NeuPANController::updateRoute(const geometry_msgs::msg::PoseStamped & pose)
     const auto error = std::abs(route_update::normalizeAngle(
       turns.front().end_yaw - route_update::yaw(route_pose.pose.orientation)));
     if (error + 0.02 < best_route_turn_error_) {
+      if (std::isfinite(best_route_turn_error_)) {local_recovery_.progress();}
       best_route_turn_error_ = error;
       last_route_progress_ = now;
     }
   }
 
-  // Only start a preview after sustained lack of progress. The idle
-  // goal-only placeholder can be replaced as soon as a route validates.
+  const bool observed_block = envelope_.valid && !envelope_.local_recovery_reason.empty() &&
+    envelope_.path_version == path_version_ && envelope_.goal_version == goal_version_ &&
+    now - envelope_.planner_result_monotonic <= envelope_timeout_sec_ &&
+    now - envelope_.planner_input_monotonic <= planner_input_timeout_sec_;
+  const bool region_blocked = observed_block && envelope_.local_recovery_reason == "goal_region_blocked";
+  using Recovery = r1_neupan_runtime::LocalRouteRecovery;
+  const bool local_block = observed_block && (region_blocked ||
+    (!Recovery::movingContinuation(execution_->continuationAction(now)) &&
+    !Recovery::movingContinuation(execution_->handoverContinuationAction(now))));
+  const bool local_recovery_expired = local_recovery_.expired(local_block, now, envelope_recovery_timeout_sec_);
+  // Let an explicit local obstruction trigger the existing route preview.
+  // An enclosed goal region cannot be reopened by changing the route.
   const bool terminal_preview = published_path_.poses.size() == 2 &&
     published_path_.poses.front().pose == published_path_.poses.back().pose;
   constexpr double kRouteProgressWindowSec = 3.0;
-  if ((!terminal_preview &&
+  if (region_blocked) {
+    route_preview_.reset();
+  } else if (!local_block && ((!terminal_preview &&
     (!observed_route_source_ || now - last_route_progress_ < kRouteProgressWindowSec)) ||
-    terminal_approach_active_)
+    terminal_approach_active_))
   {
     route_preview_.reset();
     return;
@@ -759,7 +777,13 @@ void NeuPANController::updateRoute(const geometry_msgs::msg::PoseStamped & pose)
     publishPlanLocked(candidate);
     return;
   }
-  if (!route_preview_ && pending_route_ &&
+  if (local_recovery_expired) {
+    requested_goal_blocked_ = region_blocked;
+    const auto & reason = envelope_.local_recovery_reason;
+    publishDiagnostic("error", reason);
+    throw nav2_core::PlannerException(reason);
+  }
+  if (!region_blocked && !route_preview_ && pending_route_ &&
     routeChangesAhead(*pending_route_, published_path_, route_pose.pose, grid, lookahead))
   {
     route_preview_ = RoutePreview{*pending_route_, ++route_preview_id_, now};
@@ -1287,6 +1311,13 @@ void NeuPANController::envelopeCallback(const std_msgs::msg::String::SharedPtr m
           envelope_.planner_input_monotonic = source.input;
           envelope_.worker_generation = source.context.generation;
           envelope_.path_version = source.context.path; envelope_.goal_version = source.context.goal;
+          envelope_.local_recovery_reason.clear();
+          const auto reason = payload.find("local_recovery_reason");
+          if (source.linear == 0. && source.angular == 0. && reason != payload.end() && reason->is_string()) {
+            const auto & value = reason->get_ref<const std::string &>();
+            if (value == "goal_region_blocked" || value == "passed_turn_rejoin_unverified" ||
+              value == "route_blocked_no_progress") {envelope_.local_recovery_reason = value;}
+          }
           envelope_.valid = true; envelope_.received_at = std::chrono::steady_clock::now();
         }
       }

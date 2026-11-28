@@ -70,6 +70,76 @@ class DynamicGeometry:
         poly.setflags(write=False)
         return poly
 
+    def chassis_blocks_goal_region(self, goal, xy_tolerance, yaw_tolerance, points, heights, scope):
+        """Prove every permitted stop pose contains an observed low obstacle."""
+        if (points is None or heights is None or self.motion_rates[0] != 0.
+                or not np.isfinite(self.height_ranges[0]).all()):
+            return None
+        poly = self.components[0]
+        z_min, z_max = self.height_ranges[0]
+        heights = np.asarray(heights, dtype=float)
+        eligible = np.isfinite(heights) & (heights >= z_min) & (heights <= z_max)
+        if scope is not None:
+            eligible &= scope != 2
+        positions = points.T - goal[:2, 0]
+        reach = np.linalg.norm(poly, axis=1).max()
+        eligible &= np.linalg.norm(positions, axis=1) <= reach + xy_tolerance
+        indices = np.flatnonzero(eligible)
+        if not indices.size:
+            return None
+        positions = positions[indices]
+        _, _, _, _, outward = self._polygon_cache[0]
+        edge_limit = np.einsum("ij,ij->i", poly, outward)
+
+        def enclosed(offsets, heading, yaw_half_span, translation_radius):
+            x, y = offsets.T
+            nx, ny = outward.T[:, :, None]
+            ac, bs = x * nx + y * ny, y * nx - x * ny
+            start, end = heading - yaw_half_span, heading + yaw_half_span
+            maximum = np.maximum(ac * np.cos(start) + bs * np.sin(start),
+                                 ac * np.cos(end) + bs * np.sin(end))
+            peak = start + (np.arctan2(bs, ac) - start) % (2 * np.pi)
+            maximum = np.where(peak <= end, np.hypot(ac, bs), maximum)
+            return np.flatnonzero(np.all(maximum + translation_radius < edge_limit[:, None] - 1.e-6, axis=0))
+
+        heading = float(goal[2, 0])
+        whole = enclosed(positions, heading, yaw_tolerance, xy_tolerance)
+        if whole.size:
+            index = int(indices[whole[0]])
+            return {"component_index": 0, "point_index": index, "point_xy": points[:, index].tolist(),
+                    "height": float(heights[index])}
+        if indices.size < 2:
+            return None
+
+        # The position disk is covered by cells. A cell is blocked only when
+        # an actual height-relevant point is inside the chassis for its *entire*
+        # translation and yaw interval. A finite search may leave it unknown.
+        outstanding = [(np.zeros(3), np.array([xy_tolerance, xy_tolerance, yaw_tolerance]), 0)]
+        witnesses = set()
+        while outstanding:
+            center, extent, depth = outstanding.pop()
+            if np.linalg.norm(np.maximum(np.abs(center[:2]) - extent[:2], 0.)) > xy_tolerance:
+                continue
+            offsets = positions - center[:2]
+            yaw = heading + center[2]
+            cover = enclosed(offsets, yaw, extent[2], np.linalg.norm(extent[:2]))
+            if cover.size:
+                witnesses.add(int(indices[cover[0]]))
+                continue
+            if depth >= 9 or (np.linalg.norm(center[:2]) <= xy_tolerance and
+                              not enclosed(offsets, yaw, 0., 0.).size):
+                return None
+            axis = int(np.argmax(extent * np.array([1., 1., reach])))
+            child_extent = extent.copy()
+            child_extent[axis] *= .5
+            offset = np.zeros(3)
+            offset[axis] = child_extent[axis]
+            outstanding.extend(((center - offset, child_extent, depth + 1),
+                                (center + offset, child_extent, depth + 1)))
+        index = min(witnesses)
+        return {"component_index": 0, "point_index": index, "point_xy": points[:, index].tolist(),
+                "height": float(heights[index]), "covered_by_point_indices": sorted(witnesses)}
+
     def trajectory_collision_candidates(self, states, points, point_heights=None, point_scope=None, padding=0., sample_times=None):
         """Return points inside any component's swept AABB at sampled poses.
 

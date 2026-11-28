@@ -354,6 +354,11 @@ class ProductionWholeCoreClient:
         terminal_extents: tuple[float, float] | None = None,
         completion_tolerances: tuple[float, float] | None = None,
         component_rays: np.ndarray | None = None,
+        terminal_point_error: np.ndarray | None = None,
+        terminal_fused_count: int = 0,
+        terminal_stop_latency: float = 0.,
+        terminal_handoff: tuple[float, float, float, float] | None = None,
+        terminal_observed_at: float | None = None,
         search_deadline: float | None = None,
     ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
         if self.health.fault is not None:
@@ -377,6 +382,11 @@ class ProductionWholeCoreClient:
             "terminal_extents": terminal_extents,
             "completion_tolerances": completion_tolerances,
             "component_rays": None if component_rays is None else _pack_array(component_rays),
+            "terminal_point_error": None if terminal_point_error is None else _pack_array(terminal_point_error),
+            "terminal_fused_count": terminal_fused_count,
+            "terminal_stop_latency": terminal_stop_latency,
+            "terminal_handoff": terminal_handoff,
+            "terminal_observed_at": terminal_observed_at,
             "search_deadline": search_deadline,
             "request_id": request_id,
             "cycle_id": int(cycle_id),
@@ -545,8 +555,14 @@ class ProductionWholeCoreClient:
             "outputs": {key: {"shape": list(value.shape), "dtype": str(value.dtype)}
                         for key, value in outputs.items()},
         }
+        goal_region_witness = record["info"].get("goal_region_witness")
+        if goal_region_witness:
+            describe_obstacle_witness(goal_region_witness, point_sources or (), dynamic_geometry)
         candidates = record["info"].get("avoidance_candidates", ())
         tracking = record["info"].get("route_tracking") or {}
+        nearest = tracking.get("terminal_clearance_witness")
+        if nearest:
+            describe_obstacle_witness(nearest, point_sources or (), dynamic_geometry)
         for candidate in (*candidates, tracking):
             witness = candidate.get("conflict_witness")
             if witness:
